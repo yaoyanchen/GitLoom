@@ -1,0 +1,1712 @@
+use chrono::{DateTime, Local};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
+
+#[derive(Clone, Debug)]
+pub enum ContextMenuKind {
+    Branch {
+        position: Point<Pixels>,
+        branch_name: String,
+        is_remote: bool,
+        is_head: bool,
+        upstream: Option<String>,
+        current_branch: Option<String>,
+    },
+    BranchesHeader {
+        position: Point<Pixels>,
+    },
+    RemotesHeader {
+        position: Point<Pixels>,
+    },
+    TagsHeader {
+        position: Point<Pixels>,
+    },
+    TagItem {
+        position: Point<Pixels>,
+        tag_name: String,
+        oid: String,
+    },
+    Commit {
+        position: Point<Pixels>,
+        oid: String,
+        short_oid: String,
+        summary: String,
+        author: String,
+        timestamp: i64,
+        current_branch: Option<String>,
+    },
+    WorkingTreeItem {
+        position: Point<Pixels>,
+        rel_path: String,
+        is_dir: bool,
+        staged: bool,
+        items: Vec<(String, bool)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum InputModalKind {
+    NewBranch {
+        start_point: Option<String>,
+        base_label: String,
+    },
+    NewTag {
+        target: Option<String>,
+        base_label: String,
+    },
+    RenameBranch {
+        old_name: String,
+    },
+    AddRemote,
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfirmModalKind {
+    DiscardFile {
+        path: String,
+        is_untracked: bool,
+    },
+    DiscardPaths {
+        label: String,
+        items: Vec<(String, bool)>,
+    },
+    DeleteBranch {
+        branch_name: String,
+    },
+    DeleteTag {
+        tag_name: String,
+    },
+    ResetCommit {
+        oid: String,
+        short_oid: String,
+        branch_label: String,
+    },
+}
+
+/// 统一管理全局右键菜单、轻量级输入弹窗与危险操作二次确认弹窗
+#[derive(Default)]
+pub struct UiOverlayState {
+    pub menu: Option<ContextMenuKind>,
+    pub modal: Option<InputModalKind>,
+    pub confirm: Option<ConfirmModalKind>,
+}
+
+impl UiOverlayState {
+    pub fn has_any_open(&self) -> bool {
+        self.menu.is_some() || self.modal.is_some() || self.confirm.is_some()
+    }
+
+    pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
+        self.menu = Some(menu);
+        cx.notify();
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.menu = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_modal(
+        &mut self,
+        modal: InputModalKind,
+        initial_value: &str,
+        modal_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.confirm = None;
+        self.modal = Some(modal);
+        modal_input.update(cx, |input, cx| {
+            input.set_value(initial_value.to_string(), window, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            self.modal = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_confirm(&mut self, confirm: ConfirmModalKind, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = Some(confirm);
+        cx.notify();
+    }
+
+    pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.confirm.is_some() {
+            self.confirm = None;
+            cx.notify();
+        }
+    }
+
+    pub fn close_all(&mut self, cx: &mut Context<Self>) {
+        if self.has_any_open() {
+            self.menu = None;
+            self.modal = None;
+            self.confirm = None;
+            cx.notify();
+        }
+    }
+}
+
+fn menu_divider(theme: &gpui_kit::component::theme::Theme) -> impl IntoElement {
+    div().w_full().h(px(1.0)).my(px(4.0)).bg(theme.border)
+}
+
+fn menu_item(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    disabled: bool,
+    danger: bool,
+    theme: &gpui_kit::component::theme::Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if disabled {
+        theme.muted_foreground.opacity(0.45)
+    } else if danger {
+        rgb(0xEF4444).into()
+    } else {
+        theme.foreground
+    };
+
+    h_flex()
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(5.0))
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .text_size(px(13.0))
+        .text_color(fg)
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(|h| h.bg(theme.secondary))
+                .on_click(on_click)
+        })
+        .child(div().child(label.into()))
+        .when_some(shortcut, |el, sc| {
+            el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child(sc),
+            )
+        })
+}
+
+/// 渲染浮动右键菜单（点击菜单外区域自动关闭，并自动夹紧在视口内避免裁切）
+pub fn render_context_menu_overlay(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    modal_input: &Entity<InputState>,
+    viewport: Size<Pixels>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let menu = overlay.read(cx).menu.clone()?;
+    let theme = cx.theme();
+    let overlay_bg = overlay.clone();
+
+    let (pos, items): (Point<Pixels>, Vec<AnyElement>) = match menu {
+        ContextMenuKind::Branch {
+            position,
+            branch_name,
+            is_remote,
+            is_head,
+            upstream,
+            current_branch,
+        } => {
+            let current_label = current_branch.clone().unwrap_or_else(|| "HEAD".to_string());
+            let upstream_ref = upstream.clone().unwrap_or_else(|| {
+                if is_remote {
+                    branch_name.clone()
+                } else {
+                    format!("origin/{branch_name}")
+                }
+            });
+            let (remote_name, remote_branch) = upstream_ref
+                .split_once('/')
+                .map(|(r, b)| (r.to_string(), b.to_string()))
+                .unwrap_or_else(|| ("origin".to_string(), branch_name.clone()));
+
+            let mut list: Vec<AnyElement> = Vec::new();
+
+            // 检出分支
+            let (r1, o1, bn1) = (repo.clone(), overlay.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-checkout",
+                    "检出分支 (Checkout)...",
+                    None,
+                    is_head,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o1.update(cx, |s, cx| s.close_menu(cx));
+                        r1.update(cx, |r, cx| r.run_checkout_branch(bn1.clone(), is_remote, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 快进到远端
+            let (r2, o2, up2) = (repo.clone(), overlay.clone(), upstream_ref.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-ff",
+                    format!("快进到 '{upstream_ref}'"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o2.update(cx, |s, cx| s.close_menu(cx));
+                        r2.update(cx, |r, cx| r.run_fast_forward(up2.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 拉取远端分支
+            let (r3, o3, rn3, rb3) = (
+                repo.clone(),
+                overlay.clone(),
+                remote_name.clone(),
+                remote_branch.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-branch-pull",
+                    format!("拉取 '{upstream_ref}'..."),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o3.update(cx, |s, cx| s.close_menu(cx));
+                        r3.update(cx, |r, cx| {
+                            r.run_pull_remote_branch(rn3.clone(), rb3.clone(), cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 推送到远端
+            let (r4, o4, rn4, bn4) = (
+                repo.clone(),
+                overlay.clone(),
+                remote_name.clone(),
+                if is_remote {
+                    remote_branch.clone()
+                } else {
+                    branch_name.clone()
+                },
+            );
+            list.push(
+                menu_item(
+                    "ctx-branch-push",
+                    format!("推送到 '{remote_name}'..."),
+                    None,
+                    is_remote,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o4.update(cx, |s, cx| s.close_menu(cx));
+                        r4.update(cx, |r, cx| r.run_push_branch(rn4.clone(), bn4.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 合并到当前分支
+            let (r5, o5, bn5) = (repo.clone(), overlay.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-merge",
+                    format!("合并到 '{current_label}'..."),
+                    None,
+                    is_head,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o5.update(cx, |s, cx| s.close_menu(cx));
+                        r5.update(cx, |r, cx| r.run_merge_branch(bn5.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 变基到该分支
+            let (r6, o6, bn6) = (repo.clone(), overlay.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-rebase",
+                    format!("将 '{current_label}' 变基到此分支..."),
+                    None,
+                    is_head,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o6.update(cx, |s, cx| s.close_menu(cx));
+                        r6.update(cx, |r, cx| r.run_rebase_branch(bn6.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 新建分支
+            let (o7, mi7, bn7) = (overlay.clone(), modal_input.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-new",
+                    "新建分支...",
+                    Some("Ctrl+Shift+B"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o7.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewBranch {
+                                    start_point: Some(bn7.clone()),
+                                    base_label: format!("基于分支 {bn7} 创建新分支"),
+                                },
+                                "",
+                                &mi7,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 新建标签
+            let (o8, mi8, bn8) = (overlay.clone(), modal_input.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-tag",
+                    "新建标签...",
+                    Some("Ctrl+Shift+G"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o8.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewTag {
+                                    target: Some(bn8.clone()),
+                                    base_label: format!("在分支 {bn8} 上创建标签"),
+                                },
+                                "",
+                                &mi8,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 重命名（仅本地分支）
+            let (o9, mi9, bn9) = (overlay.clone(), modal_input.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-rename",
+                    "重命名...",
+                    Some("F2"),
+                    is_remote,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o9.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::RenameBranch {
+                                    old_name: bn9.clone(),
+                                },
+                                &bn9,
+                                &mi9,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 删除分支（非 HEAD 本地分支，弹二次确认防误删）
+            let (o10, bn10) = (overlay.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-delete",
+                    "删除分支...",
+                    Some("Delete"),
+                    is_head || is_remote,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o10.update(cx, |s, cx| {
+                            s.open_confirm(
+                                ConfirmModalKind::DeleteBranch {
+                                    branch_name: bn10.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 复制分支名
+            let (r11, o11, bn11) = (repo.clone(), overlay.clone(), branch_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-branch-copy",
+                    "复制分支名",
+                    Some("Ctrl+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o11.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(bn11.clone()));
+                        r11.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制分支名：{bn11}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            (position, list)
+        }
+        ContextMenuKind::Commit {
+            position,
+            oid,
+            short_oid,
+            summary,
+            author,
+            timestamp,
+            current_branch,
+        } => {
+            let current_label = current_branch.unwrap_or_else(|| "HEAD".to_string());
+            let mut list: Vec<AnyElement> = Vec::new();
+
+            // 基于此提交新建分支
+            let (o1, mi1, oid1, short1) = (
+                overlay.clone(),
+                modal_input.clone(),
+                oid.clone(),
+                short_oid.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-new-branch",
+                    "新建分支...",
+                    Some("Ctrl+Shift+B"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewBranch {
+                                    start_point: Some(oid1.clone()),
+                                    base_label: format!("基于提交 {short1} 创建新分支"),
+                                },
+                                "",
+                                &mi1,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 新建标签
+            let (o2, mi2, oid2, short2) = (
+                overlay.clone(),
+                modal_input.clone(),
+                oid.clone(),
+                short_oid.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-new-tag",
+                    "新建标签...",
+                    Some("Ctrl+Shift+G"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o2.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewTag {
+                                    target: Some(oid2.clone()),
+                                    base_label: format!("在提交 {short2} 上创建标签"),
+                                },
+                                "",
+                                &mi2,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 重置当前分支到此提交（弹二次确认防误操作）
+            let (o3, oid3, short3, br3) = (
+                overlay.clone(),
+                oid.clone(),
+                short_oid.clone(),
+                current_label.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-reset",
+                    format!("重置 '{current_label}' 到此处 (Mixed)..."),
+                    None,
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o3.update(cx, |s, cx| {
+                            s.open_confirm(
+                                ConfirmModalKind::ResetCommit {
+                                    oid: oid3.clone(),
+                                    short_oid: short3.clone(),
+                                    branch_label: br3.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 检出此提交
+            let (r4, o4, oid4) = (repo.clone(), overlay.clone(), oid.clone());
+            list.push(
+                menu_item(
+                    "ctx-commit-checkout",
+                    "检出此提交 (Detached HEAD)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o4.update(cx, |s, cx| s.close_menu(cx));
+                        r4.update(cx, |r, cx| r.run_checkout_commit(oid4.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 遴选此提交 (Cherry-pick)
+            let (r5, o5, oid5) = (repo.clone(), overlay.clone(), oid.clone());
+            list.push(
+                menu_item(
+                    "ctx-commit-cherry-pick",
+                    "遴选此提交 (Cherry-pick)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o5.update(cx, |s, cx| s.close_menu(cx));
+                        r5.update(cx, |r, cx| r.run_cherry_pick(oid5.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 撤销此提交 (Revert)
+            let (r6, o6, oid6) = (repo.clone(), overlay.clone(), oid.clone());
+            list.push(
+                menu_item(
+                    "ctx-commit-revert",
+                    "撤销此提交 (Revert)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o6.update(cx, |s, cx| s.close_menu(cx));
+                        r6.update(cx, |r, cx| r.run_revert_commit(oid6.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 复制 Commit SHA
+            let (r7, o7, oid7, short7) = (
+                repo.clone(),
+                overlay.clone(),
+                oid.clone(),
+                short_oid.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-copy-sha",
+                    "复制 Commit SHA",
+                    Some("Ctrl+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o7.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(oid7.clone()));
+                        r7.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制 SHA：{short7}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 复制提交信息
+            let (r8, o8) = (repo.clone(), overlay.clone());
+            let dt = DateTime::from_timestamp(timestamp, 0)
+                .map(|utc| {
+                    let local: DateTime<Local> = utc.with_timezone(&Local);
+                    local.format("%Y-%m-%d %H:%M:%S").to_string()
+                })
+                .unwrap_or_default();
+            let info_text = format!("{oid}\nAuthor: {author}\nDate: {dt}\n\n{summary}");
+            list.push(
+                menu_item(
+                    "ctx-commit-copy-info",
+                    "复制提交信息",
+                    Some("Ctrl+Shift+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o8.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(info_text.clone()));
+                        r8.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                "✓ 已复制完整提交信息到剪贴板",
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            (position, list)
+        }
+        ContextMenuKind::BranchesHeader { position } => {
+            let current_sort = repo.read(cx).branch_sort;
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (o1, mi1) = (overlay.clone(), modal_input.clone());
+            list.push(
+                menu_item(
+                    "ctx-hdr-new-branch",
+                    "新建分支...",
+                    Some("Ctrl+Shift+B"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewBranch {
+                                    start_point: None,
+                                    base_label: "基于当前 HEAD 创建新分支".to_string(),
+                                },
+                                "",
+                                &mi1,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            list.push(
+                div()
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child("分支排序方式：")
+                    .into_any_element(),
+            );
+            for (id, label, ord) in [
+                ("ctx-bsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
+                ("ctx-bsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
+                ("ctx-bsort-recent", "按最近提交", SortOrder::Recent),
+            ] {
+                let (r, o) = (repo.clone(), overlay.clone());
+                let prefix = if current_sort == ord { "✓ " } else { "   " };
+                list.push(
+                    menu_item(
+                        id,
+                        format!("{prefix}{label}"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            r.update(cx, |r, cx| {
+                                r.set_branch_sort(ord, cx);
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 分支已切换为「{label}」"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
+        ContextMenuKind::RemotesHeader { position } => {
+            let current_sort = repo.read(cx).branch_sort;
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (o1, mi1) = (overlay.clone(), modal_input.clone());
+            list.push(
+                menu_item(
+                    "ctx-hdr-add-remote",
+                    "添加远程仓库...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_modal(InputModalKind::AddRemote, "", &mi1, window, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r2, o2) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-hdr-fetch-all",
+                    "抓取全部远端 (Fetch All)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o2.update(cx, |s, cx| s.close_menu(cx));
+                        r2.update(cx, |r, cx| r.run_fetch(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            list.push(
+                div()
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child("分支排序方式：")
+                    .into_any_element(),
+            );
+            for (id, label, ord) in [
+                ("ctx-rsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
+                ("ctx-rsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
+                ("ctx-rsort-recent", "按最近提交", SortOrder::Recent),
+            ] {
+                let (r, o) = (repo.clone(), overlay.clone());
+                let prefix = if current_sort == ord { "✓ " } else { "   " };
+                list.push(
+                    menu_item(
+                        id,
+                        format!("{prefix}{label}"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            r.update(cx, |r, cx| {
+                                r.set_branch_sort(ord, cx);
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 分支已切换为「{label}」"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
+        ContextMenuKind::TagsHeader { position } => {
+            let current_sort = repo.read(cx).tag_sort;
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (o1, mi1) = (overlay.clone(), modal_input.clone());
+            list.push(
+                menu_item(
+                    "ctx-hdr-new-tag",
+                    "新建标签...",
+                    Some("Ctrl+Shift+G"),
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewTag {
+                                    target: None,
+                                    base_label: "在当前 HEAD 上创建标签".to_string(),
+                                },
+                                "",
+                                &mi1,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            list.push(
+                div()
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.muted_foreground)
+                    .child("标签排序方式：")
+                    .into_any_element(),
+            );
+            for (id, label, ord) in [
+                ("ctx-tsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
+                ("ctx-tsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
+                ("ctx-tsort-recent", "按最近提交", SortOrder::Recent),
+            ] {
+                let (r, o) = (repo.clone(), overlay.clone());
+                let prefix = if current_sort == ord { "✓ " } else { "   " };
+                list.push(
+                    menu_item(
+                        id,
+                        format!("{prefix}{label}"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            r.update(cx, |r, cx| {
+                                r.set_tag_sort(ord, cx);
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 标签已切换为「{label}」"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
+        ContextMenuKind::TagItem {
+            position,
+            tag_name,
+            oid,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (r1, o1, oid1) = (repo.clone(), overlay.clone(), oid.clone());
+            list.push(
+                menu_item(
+                    "ctx-tag-checkout",
+                    "检出此标签 (Detached HEAD)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o1.update(cx, |s, cx| s.close_menu(cx));
+                        r1.update(cx, |r, cx| r.run_checkout_commit(oid1.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            let (o2, mi2, tn2) = (overlay.clone(), modal_input.clone(), tag_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-tag-new-branch",
+                    "基于此标签新建分支...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o2.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::NewBranch {
+                                    start_point: Some(tn2.clone()),
+                                    base_label: format!("基于标签 {tn2} 创建新分支"),
+                                },
+                                "",
+                                &mi2,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r3, o3, tn3) = (repo.clone(), overlay.clone(), tag_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-tag-push",
+                    "推送标签到 'origin'",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o3.update(cx, |s, cx| s.close_menu(cx));
+                        r3.update(cx, |r, cx| {
+                            r.run_push_tag("origin".to_string(), tn3.clone(), cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            let (o4, tn4) = (overlay.clone(), tag_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-tag-delete",
+                    "删除本地标签...",
+                    Some("Delete"),
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o4.update(cx, |s, cx| {
+                            s.open_confirm(
+                                ConfirmModalKind::DeleteTag {
+                                    tag_name: tn4.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r5, o5, tn5) = (repo.clone(), overlay.clone(), tag_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-tag-copy",
+                    "复制标签名",
+                    Some("Ctrl+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o5.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(tn5.clone()));
+                        r5.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制标签名：{tn5}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::WorkingTreeItem {
+            position,
+            rel_path,
+            is_dir,
+            staged,
+            items: target_items,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let file_count = target_items.len();
+            let target_paths: Vec<String> = target_items.iter().map(|(p, _)| p.clone()).collect();
+            let leaf_name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string();
+            let repo_root = repo.read(cx).repo_path.clone();
+
+            // 在文件资源管理器中显示
+            let (r_exp, o_exp, rp_exp) = (repo.clone(), overlay.clone(), rel_path.clone());
+            list.push(
+                menu_item(
+                    "ctx-wt-explorer",
+                    "在文件资源管理器中显示",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_exp.update(cx, |s, cx| s.close_menu(cx));
+                        r_exp.update(cx, |r, cx| r.run_reveal_in_explorer(rp_exp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 暂存 / 取消暂存（单文件或整个文件夹）
+            let (r_stg, o_stg, paths_stg, rp_stg) = (
+                repo.clone(),
+                overlay.clone(),
+                target_paths.clone(),
+                rel_path.clone(),
+            );
+            let stg_label = if staged {
+                if is_dir {
+                    format!("取消暂存此文件夹 ({file_count} 个文件)")
+                } else {
+                    "取消暂存".to_string()
+                }
+            } else if is_dir {
+                format!("暂存此文件夹 ({file_count} 个文件)")
+            } else {
+                "暂存".to_string()
+            };
+            list.push(
+                menu_item(
+                    "ctx-wt-toggle-stage",
+                    stg_label,
+                    Some("双击"),
+                    target_paths.is_empty(),
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_stg.update(cx, |s, cx| s.close_menu(cx));
+                        if staged {
+                            let lbl = format!("取消暂存 {rp_stg}");
+                            r_stg.update(cx, |r, cx| r.run_unstage_paths(paths_stg.clone(), lbl, cx));
+                        } else {
+                            let lbl = format!("暂存 {rp_stg}");
+                            r_stg.update(cx, |r, cx| r.run_stage_paths(paths_stg.clone(), lbl, cx));
+                        }
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 丢弃更改（未暂存项，弹二次确认防误删）
+            if !staged {
+                let (o_dis, items_dis, rp_dis) =
+                    (overlay.clone(), target_items.clone(), rel_path.clone());
+                let dis_label = if is_dir {
+                    format!("丢弃此文件夹更改 ({file_count} 个文件)...")
+                } else {
+                    "丢弃更改...".to_string()
+                };
+                list.push(
+                    menu_item(
+                        "ctx-wt-discard",
+                        dis_label,
+                        Some("Delete"),
+                        target_items.is_empty(),
+                        true,
+                        theme,
+                        move |_, _, cx| {
+                            o_dis.update(cx, |s, cx| {
+                                if items_dis.len() == 1 && !is_dir {
+                                    let (p, u) = items_dis[0].clone();
+                                    s.open_confirm(
+                                        ConfirmModalKind::DiscardFile {
+                                            path: p,
+                                            is_untracked: u,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    s.open_confirm(
+                                        ConfirmModalKind::DiscardPaths {
+                                            label: rp_dis.clone(),
+                                            items: items_dis.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            // 全部暂存 / 全部取消暂存
+            let (r_all, o_all) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-wt-stage-all",
+                    if staged { "全部取消暂存" } else { "全部暂存" },
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_all.update(cx, |s, cx| s.close_menu(cx));
+                        if staged {
+                            r_all.update(cx, |r, cx| r.run_unstage_all(cx));
+                        } else {
+                            r_all.update(cx, |r, cx| r.run_stage_all(cx));
+                        }
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 忽略文件或文件夹（写入 .gitignore）
+            let ignore_pattern = if is_dir {
+                format!("{rel_path}/")
+            } else {
+                rel_path.clone()
+            };
+            let (r_ign, o_ign, pat_ign) = (repo.clone(), overlay.clone(), ignore_pattern.clone());
+            list.push(
+                menu_item(
+                    "ctx-wt-ignore-exact",
+                    if is_dir {
+                        format!("忽略文件夹「{leaf_name}/」(.gitignore)")
+                    } else {
+                        format!("忽略文件「{leaf_name}」(.gitignore)")
+                    },
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_ign.update(cx, |s, cx| s.close_menu(cx));
+                        r_ign.update(cx, |r, cx| r.run_add_to_gitignore(pat_ign.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            if !is_dir {
+                if let Some((_, ext)) = leaf_name.rsplit_once('.') {
+                    if !ext.is_empty() && ext != leaf_name {
+                        let ext_pat = format!("*.{ext}");
+                        let (r_ext, o_ext, pat_ext) =
+                            (repo.clone(), overlay.clone(), ext_pat.clone());
+                        list.push(
+                            menu_item(
+                                "ctx-wt-ignore-ext",
+                                format!("忽略所有 {ext_pat} 文件 (.gitignore)"),
+                                None,
+                                false,
+                                false,
+                                theme,
+                                move |_, _, cx| {
+                                    o_ext.update(cx, |s, cx| s.close_menu(cx));
+                                    r_ext.update(cx, |r, cx| {
+                                        r.run_add_to_gitignore(pat_ext.clone(), cx)
+                                    });
+                                },
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
+            }
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 储藏此文件 / 此文件夹
+            let (r_stash, o_stash, paths_stash, rp_stash) = (
+                repo.clone(),
+                overlay.clone(),
+                target_paths.clone(),
+                rel_path.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-wt-stash",
+                    format!("储藏 {file_count} 个文件 (Stash)..."),
+                    None,
+                    target_paths.is_empty(),
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_stash.update(cx, |s, cx| s.close_menu(cx));
+                        let lbl = format!("储藏 {rp_stash} ({file_count} 个文件)");
+                        r_stash.update(cx, |r, cx| r.run_stash_paths(paths_stash.clone(), lbl, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 复制相对路径
+            let (r_cp1, o_cp1, rp_cp1) = (repo.clone(), overlay.clone(), rel_path.clone());
+            list.push(
+                menu_item(
+                    "ctx-wt-copy-rel",
+                    "复制相对路径",
+                    Some("Ctrl+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp1.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(rp_cp1.clone()));
+                        r_cp1.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制路径：{rp_cp1}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 复制完整路径
+            let full_str = repo_root
+                .join(rel_path.replace('/', "\\"))
+                .display()
+                .to_string();
+            let (r_cp2, o_cp2, full_cp2) = (repo.clone(), overlay.clone(), full_str);
+            list.push(
+                menu_item(
+                    "ctx-wt-copy-full",
+                    "复制完整路径",
+                    Some("Ctrl+Shift+C"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp2.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(full_cp2.clone()));
+                        r_cp2.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制完整路径：{full_cp2}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            (position, list)
+        }
+    };
+
+    // 按窗口实际视口尺寸夹紧坐标，避免右键靠近右侧/底部边缘时菜单被裁切
+    let est_w = px(270.0);
+    let est_h = px((items.len() as f32) * 29.0 + 18.0);
+    let max_left = (viewport.width - est_w - px(8.0)).max(px(8.0));
+    let max_top = (viewport.height - est_h - px(8.0)).max(px(8.0));
+    let menu_left = (pos.x - px(4.0)).clamp(px(8.0), max_left);
+    let menu_top = (pos.y - px(4.0)).clamp(px(8.0), max_top);
+
+    Some(
+        div()
+            .id("tine-context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                overlay_bg.update(cx, |s, cx| s.close_menu(cx));
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let overlay_r = overlay.clone();
+                move |_, _, cx| {
+                    overlay_r.update(cx, |s, cx| s.close_menu(cx));
+                }
+            })
+            .child(
+                v_flex()
+                    .id("tine-context-menu-card")
+                    .absolute()
+                    .left(menu_left)
+                    .top(menu_top)
+                    .min_w(px(240.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(items),
+            )
+            .into_any_element(),
+    )
+}
+
+/// 提交当前打开的输入弹窗（供确认按钮与回车键共用）
+pub fn submit_input_modal(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    modal_input: &Entity<InputState>,
+    cx: &mut App,
+) {
+    let Some(modal) = overlay.read(cx).modal.clone() else {
+        return;
+    };
+    let value = modal_input.read(cx).value().trim().to_string();
+    if value.is_empty() {
+        repo.update(cx, |r, cx| {
+            r.show_feedback(StatusBannerKind::Error, "名称不能为空", cx);
+        });
+        return;
+    }
+    overlay.update(cx, |s, cx| s.close_modal(cx));
+    match modal {
+        InputModalKind::NewBranch { start_point, .. } => {
+            repo.update(cx, |r, cx| r.run_create_branch(value, start_point, cx));
+        }
+        InputModalKind::NewTag { target, .. } => {
+            repo.update(cx, |r, cx| r.run_create_tag(value, target, cx));
+        }
+        InputModalKind::RenameBranch { old_name } => {
+            repo.update(cx, |r, cx| r.run_rename_branch(old_name, value, cx));
+        }
+        InputModalKind::AddRemote => {
+            let mut parts = value.splitn(2, char::is_whitespace);
+            let r_name = parts.next().unwrap_or("").trim().to_string();
+            let r_url = parts.next().unwrap_or("").trim().to_string();
+            repo.update(cx, |r, cx| r.run_add_remote(r_name, r_url, cx));
+        }
+    }
+}
+
+/// 渲染居中轻量输入弹窗（新建分支 / 新建标签 / 重命名分支 / 添加远端）
+pub fn render_input_modal_overlay(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    modal_input: &Entity<InputState>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let modal = overlay.read(cx).modal.clone()?;
+    let theme = cx.theme();
+
+    let (title, subtitle, confirm_label) = match &modal {
+        InputModalKind::NewBranch { base_label, .. } => {
+            ("新建分支", base_label.clone(), "创建并检出")
+        }
+        InputModalKind::NewTag { base_label, .. } => ("新建标签", base_label.clone(), "创建标签"),
+        InputModalKind::RenameBranch { old_name } => (
+            "重命名分支",
+            format!("将本地分支 {old_name} 重命名为："),
+            "确认重命名",
+        ),
+        InputModalKind::AddRemote => (
+            "添加远程仓库",
+            "输入「名称 地址」（空格分隔，例如：upstream git@github.com:user/repo.git）".to_string(),
+            "添加远端",
+        ),
+    };
+
+    let overlay_cancel = overlay.clone();
+    let overlay_bg = overlay.clone();
+    let overlay_ok = overlay.clone();
+    let repo_ok = repo.clone();
+    let input_ok = modal_input.clone();
+
+    Some(
+        div()
+            .id("tine-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                overlay_bg.update(cx, |s, cx| s.close_modal(cx));
+            })
+            .child(
+                v_flex()
+                    .id("tine-modal-card")
+                    .w(px(380.0))
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        v_flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(Input::new(modal_input).small())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("modal-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(move |_, _, cx| {
+                                        overlay_cancel.update(cx, |s, cx| s.close_modal(cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("modal-confirm")
+                                    .primary()
+                                    .small()
+                                    .label(confirm_label)
+                                    .on_click(move |_, _, cx| {
+                                        submit_input_modal(&overlay_ok, &repo_ok, &input_ok, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// 渲染危险操作二次确认弹窗（丢弃工作区更改 / 删除分支 / 删除标签 / 重置分支）
+pub fn render_confirm_modal_overlay(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let confirm = overlay.read(cx).confirm.clone()?;
+    let theme = cx.theme();
+
+    let (title, message, confirm_label) = match &confirm {
+        ConfirmModalKind::DiscardFile { path, is_untracked } => (
+            if *is_untracked {
+                "确认删除未跟踪文件"
+            } else {
+                "确认丢弃文件更改"
+            },
+            if *is_untracked {
+                format!("将永久删除未跟踪文件「{path}」，此操作不可撤销。")
+            } else {
+                format!("将丢弃「{path}」中所有未暂存的修改并还原至上次提交状态，此操作不可撤销。")
+            },
+            if *is_untracked { "确认删除" } else { "确认丢弃" },
+        ),
+        ConfirmModalKind::DiscardPaths { label, items } => (
+            "确认丢弃文件夹更改",
+            format!(
+                "将丢弃「{label}」下的 {} 个文件修改（未跟踪文件将被永久删除），此操作不可撤销。",
+                items.len()
+            ),
+            "确认丢弃",
+        ),
+        ConfirmModalKind::DeleteBranch { branch_name } => (
+            "确认删除本地分支",
+            format!("确定删除本地分支「{branch_name}」吗？"),
+            "删除分支",
+        ),
+        ConfirmModalKind::DeleteTag { tag_name } => (
+            "确认删除本地标签",
+            format!("确定删除本地标签「{tag_name}」吗？"),
+            "删除标签",
+        ),
+        ConfirmModalKind::ResetCommit {
+            short_oid,
+            branch_label,
+            ..
+        } => (
+            "确认重置当前分支",
+            format!("将分支「{branch_label}」重置（Mixed）到提交 {short_oid}，当前之后的提交将变为工作区未暂存更改。"),
+            "确认重置",
+        ),
+    };
+
+    let overlay_bg = overlay.clone();
+    let overlay_cancel = overlay.clone();
+    let overlay_ok = overlay.clone();
+    let repo_ok = repo.clone();
+
+    Some(
+        div()
+            .id("tine-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                overlay_bg.update(cx, |s, cx| s.close_confirm(cx));
+            })
+            .child(
+                v_flex()
+                    .id("tine-confirm-card")
+                    .w(px(400.0))
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        v_flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(message),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("confirm-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(move |_, _, cx| {
+                                        overlay_cancel.update(cx, |s, cx| s.close_confirm(cx));
+                                    }),
+                            )
+                            .child(
+                                Button::new("confirm-danger-ok")
+                                    .danger()
+                                    .small()
+                                    .label(confirm_label)
+                                    .on_click(move |_, _, cx| {
+                                        overlay_ok.update(cx, |s, cx| s.close_confirm(cx));
+                                        match &confirm {
+                                            ConfirmModalKind::DiscardFile {
+                                                path,
+                                                is_untracked,
+                                            } => {
+                                                let p = path.clone();
+                                                let u = *is_untracked;
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_discard_file(p, u, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DiscardPaths { label, items } => {
+                                                let lbl = format!("丢弃 {label}");
+                                                let its = items.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_discard_paths(its, lbl, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DeleteBranch { branch_name } => {
+                                                let b = branch_name.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_delete_branch(b, false, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DeleteTag { tag_name } => {
+                                                let t = tag_name.clone();
+                                                repo_ok.update(cx, |r, cx| r.run_delete_tag(t, cx));
+                                            }
+                                            ConfirmModalKind::ResetCommit { oid, .. } => {
+                                                let o = oid.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_reset_to_commit(o, "mixed", cx)
+                                                });
+                                            }
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}

@@ -1,0 +1,30 @@
+[package]
+name = "tine"
+version = "0.1.0"
+edition = "2024"
+description = "基于 Rust + GPUI 的轻量级中文 Git 图形客户端"
+
+[dependencies]
+# UI 框架：gpui-kit 1.1.0 统一封装官方 gpui 0.3.0 + gpui-component 1.1.0 + 内置图标资源
+gpui-kit = "1.1.0"
+
+# Git 只读层（禁用默认 https/ssh 特性，网络与写操作统一走本机 git.exe）
+git2 = { version = "0.20", default-features = false }
+
+# 文件监听与防抖（内置重导出 notify）
+notify-debouncer-mini = "0.5"
+
+# 配置持久化与基础工具
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+directories = "6"
+anyhow = "1"
+chrono = "0.4"
+
+[profile.dev]
+# 加速依赖编译后的增量检查
+opt-level = 0
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

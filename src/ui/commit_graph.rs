@@ -1,0 +1,451 @@
+use chrono::{DateTime, Local};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::*;
+
+use crate::git::types::RefBadge;
+use crate::graph::layout::{EdgeKind, GraphRow};
+use crate::state::repo_state::{BranchScope, RepoState};
+use crate::ui::avatar::render_author_avatar;
+use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
+
+const ROW_HEIGHT: f32 = 30.0;
+const LANE_WIDTH: f32 = 16.0;
+const GRAPH_LEFT_PAD: f32 = 10.0;
+
+/// 8 色泳道调色板（高对比、深浅主题均清晰）
+const LANE_COLORS: [u32; 8] = [
+    0xF59E0B, // 暖橙（主干）
+    0x3B82F6, // 蓝
+    0x10B981, // 绿
+    0xA855F7, // 紫
+    0xEC4899, // 粉
+    0x06B6D4, // 青
+    0xEF4444, // 红
+    0x84CC16, // 黄绿
+];
+
+fn lane_color(color_index: usize) -> Hsla {
+    rgb(LANE_COLORS[color_index % LANE_COLORS.len()]).into()
+}
+
+fn lane_x(origin_x: Pixels, lane: usize) -> Pixels {
+    origin_x + px(GRAPH_LEFT_PAD + (lane as f32) * LANE_WIDTH + LANE_WIDTH * 0.5)
+}
+
+fn format_timestamp(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .map(|utc| {
+            let local: DateTime<Local> = utc.with_timezone(&Local);
+            local.format("%Y-%m-%d %H:%M").to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 柔和色调的分支/标签胶囊（对标参考图，适配深浅双主题）
+pub fn render_ref_badge(badge: &RefBadge, is_dark: bool) -> impl IntoElement {
+    let (bg, border, fg, prefix) = if badge.is_tag {
+        if is_dark {
+            (rgba(0x581C8766), rgba(0x9333EA99), rgb(0xE9D5FF), "")
+        } else {
+            (rgba(0xF3E8FFFF), rgba(0xD8B4FEFF), rgb(0x7E22CE), "")
+        }
+    } else if badge.is_head {
+        if is_dark {
+            (rgba(0x78350F66), rgba(0xD9770699), rgb(0xFDE68A), "✓ ")
+        } else {
+            (rgba(0xFEF3C7FF), rgba(0xFCD34DFF), rgb(0x92400E), "✓ ")
+        }
+    } else if badge.is_remote {
+        if is_dark {
+            (rgba(0x33415566), rgba(0x475569AA), rgb(0xCBD5E1), "")
+        } else {
+            (rgba(0xF1F5F9FF), rgba(0xCBD5E1FF), rgb(0x475569), "")
+        }
+    } else if is_dark {
+        (rgba(0x0C4A6E66), rgba(0x0284C799), rgb(0xBAE6FD), "")
+    } else {
+        (rgba(0xE0F2FEFF), rgba(0x7DD3FCFF), rgb(0x0369A1), "")
+    };
+
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .flex_none()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .child(format!("{prefix}{}", badge.name))
+}
+
+fn render_graph_canvas(row: GraphRow, graph_width: f32, bg_color: Hsla) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _state, window, _cx| {
+            let top_y = bounds.origin.y;
+            let mid_y = bounds.origin.y + bounds.size.height * 0.5;
+            let bot_y = bounds.origin.y + bounds.size.height;
+            let commit_x = lane_x(bounds.origin.x, row.commit_lane);
+            let node_color = lane_color(row.color_index);
+
+            // 1. 若有上方泳道连入当前提交，无缝补齐顶边到圆心的上半段竖线
+            if row.has_incoming_straight {
+                let mut top_seg = PathBuilder::stroke(px(2.0));
+                top_seg.move_to(point(commit_x, top_y));
+                top_seg.line_to(point(commit_x, mid_y));
+                if let Ok(path) = top_seg.build() {
+                    window.paint_path(path, node_color);
+                }
+            }
+
+            // 2. 绘制本行所有泳道连线（直通竖线 + 平滑三次贝塞尔合并/分叉曲线）
+            for edge in &row.edges {
+                let color = lane_color(edge.color_index);
+                let mut builder = PathBuilder::stroke(px(2.0));
+
+                match edge.kind {
+                    EdgeKind::Straight => {
+                        let x = lane_x(bounds.origin.x, edge.from_lane);
+                        if edge.from_lane == row.commit_lane {
+                            builder.move_to(point(x, mid_y));
+                            builder.line_to(point(x, bot_y));
+                        } else {
+                            builder.move_to(point(x, top_y));
+                            builder.line_to(point(x, bot_y));
+                        }
+                    }
+                    EdgeKind::MergeLeft | EdgeKind::MergeRight => {
+                        let start = point(lane_x(bounds.origin.x, edge.from_lane), top_y);
+                        let end = point(lane_x(bounds.origin.x, edge.to_lane), mid_y);
+                        let ctrl_a = point(start.x, top_y + (mid_y - top_y) * 0.65);
+                        let ctrl_b = point(end.x, top_y + (mid_y - top_y) * 0.35);
+                        builder.move_to(start);
+                        builder.cubic_bezier_to(end, ctrl_a, ctrl_b);
+                    }
+                    EdgeKind::BranchLeft | EdgeKind::BranchRight => {
+                        let start = point(lane_x(bounds.origin.x, edge.from_lane), mid_y);
+                        let end = point(lane_x(bounds.origin.x, edge.to_lane), bot_y);
+                        let ctrl_a = point(start.x, mid_y + (bot_y - mid_y) * 0.35);
+                        let ctrl_b = point(end.x, mid_y + (bot_y - mid_y) * 0.65);
+                        builder.move_to(start);
+                        builder.cubic_bezier_to(end, ctrl_a, ctrl_b);
+                    }
+                }
+
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
+
+            // 3. 绘制提交节点圆点（背景色外环防穿线 + 实心彩色圆点）
+            let outer_r = px(5.0);
+            let inner_r = px(3.6);
+            let center = point(commit_x, mid_y);
+
+            window.paint_quad(
+                fill(
+                    Bounds::centered_at(center, size(outer_r * 2.0, outer_r * 2.0)),
+                    bg_color,
+                )
+                .corner_radii(Corners::all(outer_r)),
+            );
+            window.paint_quad(
+                fill(
+                    Bounds::centered_at(center, size(inner_r * 2.0, inner_r * 2.0)),
+                    node_color,
+                )
+                .corner_radii(Corners::all(inner_r)),
+            );
+        },
+    )
+    .w(px(graph_width))
+    .h(px(ROW_HEIGHT))
+    .flex_none()
+}
+
+pub fn render_commit_graph(
+    repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
+    cx: &App,
+) -> impl IntoElement {
+    let state = repo.read(cx);
+    let total_commits = state.commits.len();
+    let visible_count = state.filtered_indices.len();
+    let is_loading = state.is_loading;
+    let last_error = state.last_error.clone();
+    let scope = state.branch_scope;
+    let scroll_handle = state.list_scroll_handle.clone();
+
+    let max_lanes = state
+        .graph_rows
+        .iter()
+        .map(|r| r.max_lanes)
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 12);
+    let graph_width = (GRAPH_LEFT_PAD * 2.0 + (max_lanes as f32) * LANE_WIDTH).max(60.0);
+
+    let theme = cx.theme();
+    let repo_for_scope = repo.clone();
+    let repo_for_list = repo.clone();
+    let overlay_for_list = overlay.clone();
+
+    v_flex()
+        .id("tine-commit-graph")
+        .size_full()
+        .bg(theme.background)
+        .child(
+            // 顶部表头：图形 | 提交信息 | 作者 | SHA | 时间
+            h_flex()
+                .w_full()
+                .h(px(30.0))
+                .px(px(12.0))
+                .gap(px(8.0))
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .text_size(px(12.0))
+                .text_color(theme.muted_foreground)
+                .child(div().w(px(graph_width)).flex_none().child("图形"))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(format!(
+                            "提交信息（{}{}）",
+                            visible_count,
+                            if visible_count != total_commits {
+                                format!(" / {total_commits}")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .child(
+                            Button::new("btn-branch-scope")
+                                .ghost()
+                                .xsmall()
+                                .label(match scope {
+                                    BranchScope::AllBranches => "全部分支",
+                                    BranchScope::CurrentBranch => "当前分支",
+                                })
+                                .on_click(move |_, _, cx| {
+                                    repo_for_scope.update(cx, |r, cx| r.toggle_branch_scope(cx));
+                                }),
+                        ),
+                )
+                .child(div().w(px(145.0)).flex_none().child("作者"))
+                .child(div().w(px(74.0)).flex_none().child("SHA"))
+                .child(div().w(px(132.0)).flex_none().child("时间")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .child(if let Some(err) = last_error {
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p(px(16.0))
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0xEF4444))
+                                .child("读取仓库失败"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(err),
+                        )
+                        .into_any_element()
+                } else if is_loading && visible_count == 0 {
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("正在加载提交历史与泳道…")
+                        .into_any_element()
+                } else if visible_count == 0 {
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("没有匹配的提交记录")
+                        .into_any_element()
+                } else {
+                    uniform_list(
+                        "tine-commit-uniform-list",
+                        visible_count,
+                        move |range, _window, cx| {
+                            let state = repo_for_list.read(cx);
+                            let theme = cx.theme();
+                            let is_dark = theme.is_dark();
+                            let selected_oid = state.selected_commit.as_deref();
+                            let selected_bg: Hsla = if is_dark {
+                                rgba(0x1E3A8A66).into()
+                            } else {
+                                rgba(0xDBEAFEFF).into()
+                            };
+                            let mut items = Vec::with_capacity(range.len());
+
+                            for row_pos in range {
+                                let Some(&commit_idx) = state.filtered_indices.get(row_pos) else {
+                                    continue;
+                                };
+                                let Some(commit) = state.commits.get(commit_idx) else {
+                                    continue;
+                                };
+                                let graph_row = state
+                                    .graph_rows
+                                    .get(commit_idx)
+                                    .cloned()
+                                    .unwrap_or_default();
+
+                                let is_selected = selected_oid == Some(commit.oid.as_str());
+                                let row_bg = if is_selected {
+                                    selected_bg
+                                } else {
+                                    theme.background
+                                };
+                                let repo_click = repo_for_list.clone();
+                                let repo_rclick = repo_for_list.clone();
+                                let overlay_rclick = overlay_for_list.clone();
+                                let oid_for_click = commit.oid.clone();
+                                let oid_for_ctx = commit.oid.clone();
+                                let short_for_ctx = commit.short_oid.clone();
+                                let summary_for_ctx = commit.summary.clone();
+                                let author_for_ctx = commit.author.clone();
+                                let ts_for_ctx = commit.timestamp;
+                                let current_br = state.current_branch_name().map(ToOwned::to_owned);
+                                let time_str = format_timestamp(commit.timestamp);
+
+                                items.push(
+                                    h_flex()
+                                        .id(("commit-row", commit_idx))
+                                        .w_full()
+                                        .h(px(ROW_HEIGHT))
+                                        .px(px(12.0))
+                                        .gap(px(8.0))
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .bg(row_bg)
+                                        .border_b_1()
+                                        .border_color(theme.border.opacity(0.25))
+                                        .hover(|h| h.bg(theme.secondary.opacity(0.65)))
+                                        .on_click(move |_, _, cx| {
+                                            repo_click.update(cx, |r, cx| {
+                                                r.select_commit(oid_for_click.clone(), cx);
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                            cx.stop_propagation();
+                                            repo_rclick.update(cx, |r, cx| {
+                                                r.select_commit(oid_for_ctx.clone(), cx);
+                                            });
+                                            overlay_rclick.update(cx, |o, cx| {
+                                                o.open_menu(
+                                                    ContextMenuKind::Commit {
+                                                        position: event.position,
+                                                        oid: oid_for_ctx.clone(),
+                                                        short_oid: short_for_ctx.clone(),
+                                                        summary: summary_for_ctx.clone(),
+                                                        author: author_for_ctx.clone(),
+                                                        timestamp: ts_for_ctx,
+                                                        current_branch: current_br.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(render_graph_canvas(graph_row, graph_width, row_bg))
+                                        .child(
+                                            // 柔和胶囊标签 + 提交标题
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .overflow_hidden()
+                                                .children(
+                                                    commit
+                                                        .refs
+                                                        .iter()
+                                                        .map(|b| render_ref_badge(b, is_dark)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(13.0))
+                                                        .text_color(theme.foreground)
+                                                        .child(commit.summary.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            // 作者头像 + 作者名
+                                            h_flex()
+                                                .w(px(145.0))
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .overflow_hidden()
+                                                .child(render_author_avatar(
+                                                    &commit.author,
+                                                    &commit.author_email,
+                                                    18.0,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(commit.author.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            // 短 Hash
+                                            div()
+                                                .w(px(74.0))
+                                                .flex_none()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(12.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child(commit.short_oid.clone()),
+                                        )
+                                        .child(
+                                            // 时间
+                                            div()
+                                                .w(px(132.0))
+                                                .flex_none()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child(time_str),
+                                        ),
+                                );
+                            }
+                            items
+                        },
+                    )
+                    .size_full()
+                    .track_scroll(&scroll_handle)
+                    .into_any_element()
+                }),
+        )
+}

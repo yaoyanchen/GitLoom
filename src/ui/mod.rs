@@ -1,0 +1,9 @@
+pub mod avatar;
+pub mod changes_view;
+pub mod commit_graph;
+pub mod context_menu;
+pub mod diff_view;
+pub mod sidebar;
+pub mod toolbar;
+pub mod win_theme;
+pub mod workspace;

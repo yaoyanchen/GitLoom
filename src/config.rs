@@ -1,0 +1,119 @@
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TabPosition {
+    Top,
+    #[default]
+    Left,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub theme: AppThemeMode,
+    #[serde(default)]
+    pub tab_position: TabPosition,
+    #[serde(default)]
+    pub recent_paths: Vec<PathBuf>,
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+    /// 可选：Gravatar / Cravatar 头像 URL 模板（含 `{md5}` 占位符）
+    #[serde(default = "default_avatar_gravatar_template")]
+    pub avatar_gravatar_template: Option<String>,
+    /// 可选：GitHub noreply 数字 ID 头像 URL 模板（含 `{id}` 占位符）
+    #[serde(default = "default_avatar_github_id_template")]
+    pub avatar_github_id_template: Option<String>,
+    /// 可选：GitHub 用户名头像 URL 模板（含 `{user}` 占位符，仅用于 noreply 邮箱用户名；留空字符串可禁用内置地址）
+    #[serde(default)]
+    pub avatar_github_user_template: Option<String>,
+}
+
+fn default_avatar_gravatar_template() -> Option<String> {
+    Some("https://gravatar.com/avatar/{md5}?s=64&d=404".to_string())
+}
+
+fn default_avatar_github_id_template() -> Option<String> {
+    Some("https://avatars.githubusercontent.com/u/{id}?s=64&v=4".to_string())
+}
+
+fn default_window_width() -> f32 {
+    1280.0
+}
+
+fn default_window_height() -> f32 {
+    820.0
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: AppThemeMode::Dark,
+            tab_position: TabPosition::Left,
+            recent_paths: Vec::new(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            avatar_gravatar_template: default_avatar_gravatar_template(),
+            avatar_github_id_template: default_avatar_github_id_template(),
+            avatar_github_user_template: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "tine", "Tine").map(|dirs| dirs.config_dir().join("config.toml"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str(&content).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = Self::config_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self)?;
+        fs::write(path, content)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_defaults_keep_user_template_opt_in() {
+        let cfg: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.avatar_github_user_template, None);
+        assert_eq!(
+            cfg.avatar_github_user_template,
+            AppConfig::default().avatar_github_user_template
+        );
+    }
+}

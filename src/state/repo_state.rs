@@ -1,0 +1,800 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::*;
+
+use crate::config::AppConfig;
+use crate::git::cli;
+use crate::git::reader::GitReader;
+use crate::git::types::{
+    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffViewMode, MainViewMode, TagInfo,
+    WorkingTreeStatus,
+};
+use crate::git::watcher::RepoWatcher;
+use crate::graph::layout::{GraphRow, compute_graph_rows};
+use crate::ui::avatar::prefetch_avatars;
+
+const MAX_COMMITS_LIMIT: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BranchScope {
+    #[default]
+    AllBranches,
+    CurrentBranch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailTab {
+    #[default]
+    Details,
+    Changes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    AlphaAsc,
+    AlphaDesc,
+    Recent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBannerKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusBanner {
+    pub kind: StatusBannerKind,
+    pub text: String,
+    pub seq: u64,
+}
+
+struct RepoSnapshot {
+    branches: Vec<BranchInfo>,
+    tags: Vec<TagInfo>,
+    commits: Vec<CommitSummary>,
+    graph_rows: Vec<GraphRow>,
+    working_tree: WorkingTreeStatus,
+}
+
+pub struct RepoState {
+    pub repo_path: PathBuf,
+    pub active_view: MainViewMode,
+    pub detail_tab: DetailTab,
+    pub diff_mode: DiffViewMode,
+    pub branch_scope: BranchScope,
+    pub branch_sort: SortOrder,
+    pub tag_sort: SortOrder,
+    pub branches: Vec<BranchInfo>,
+    pub tags: Vec<TagInfo>,
+    pub commits: Vec<CommitSummary>,
+    pub graph_rows: Vec<GraphRow>,
+    pub search_query: String,
+    pub branch_filter: String,
+    pub collapsed_groups: HashSet<String>,
+    pub filtered_indices: Vec<usize>,
+    pub selected_commit: Option<String>,
+    pub selected_diff: Option<CommitDetail>,
+    pub selected_file_index: usize,
+    pub working_tree: WorkingTreeStatus,
+    pub selected_wt_file: Option<(String, bool)>,
+    pub selected_wt_diff: Option<DiffFile>,
+    pub is_loading: bool,
+    pub is_loading_diff: bool,
+    pub is_busy: bool,
+    pub last_error: Option<String>,
+    pub status_banner: Option<StatusBanner>,
+    banner_seq: u64,
+    pub list_scroll_handle: UniformListScrollHandle,
+    _load_task: Option<Task<()>>,
+    _diff_task: Option<Task<()>>,
+    _wt_diff_task: Option<Task<()>>,
+    _action_task: Option<Task<()>>,
+    _avatar_task: Option<Task<()>>,
+    _watcher_task: Option<Task<()>>,
+    _banner_clear_task: Option<Task<()>>,
+}
+
+impl RepoState {
+    pub fn new(repo_path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut state = Self {
+            repo_path,
+            active_view: MainViewMode::History,
+            detail_tab: DetailTab::Details,
+            diff_mode: DiffViewMode::Unified,
+            branch_scope: BranchScope::AllBranches,
+            branch_sort: SortOrder::AlphaAsc,
+            tag_sort: SortOrder::AlphaAsc,
+            branches: Vec::new(),
+            tags: Vec::new(),
+            commits: Vec::new(),
+            graph_rows: Vec::new(),
+            search_query: String::new(),
+            branch_filter: String::new(),
+            collapsed_groups: HashSet::new(),
+            filtered_indices: Vec::new(),
+            selected_commit: None,
+            selected_diff: None,
+            selected_file_index: 0,
+            working_tree: WorkingTreeStatus::default(),
+            selected_wt_file: None,
+            selected_wt_diff: None,
+            is_loading: false,
+            is_loading_diff: false,
+            is_busy: false,
+            last_error: None,
+            status_banner: None,
+            banner_seq: 0,
+            list_scroll_handle: UniformListScrollHandle::new(),
+            _load_task: None,
+            _diff_task: None,
+            _wt_diff_task: None,
+            _action_task: None,
+            _avatar_task: None,
+            _watcher_task: None,
+            _banner_clear_task: None,
+        };
+        state.start_watcher(cx);
+        state.reload(cx);
+        state
+    }
+
+    fn start_watcher(&mut self, cx: &mut Context<Self>) {
+        let path = self.repo_path.clone();
+        let Some(watcher) = RepoWatcher::start(&path) else {
+            return;
+        };
+        let timer = cx.background_executor().clone();
+        self._watcher_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(Duration::from_millis(1000)).await;
+                if watcher.take_dirty() {
+                    let ok = this.update(cx, |state, cx| {
+                        if !state.is_busy && !state.is_loading {
+                            state.reload(cx);
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    pub fn display_name(&self) -> String {
+        self.repo_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.repo_path.display().to_string())
+    }
+
+    pub fn current_branch_name(&self) -> Option<&str> {
+        self.branches
+            .iter()
+            .find(|b| !b.is_remote && b.is_head)
+            .map(|b| b.name.as_str())
+    }
+
+    /// 返回当前 HEAD 分支相对上游远端的 (ahead, behind) 提交数
+    pub fn head_ahead_behind(&self) -> (usize, usize) {
+        self.branches
+            .iter()
+            .find(|b| !b.is_remote && b.is_head)
+            .map(|b| (b.ahead, b.behind))
+            .unwrap_or((0, 0))
+    }
+
+    /// 获取当前选中提交的引用标签列表（用于在提交详情区展示 REFS）
+    pub fn selected_commit_refs(&self) -> Vec<crate::git::types::RefBadge> {
+        let Some(oid) = self.selected_commit.as_deref() else {
+            return Vec::new();
+        };
+        self.commits
+            .iter()
+            .find(|c| c.oid == oid)
+            .map(|c| c.refs.clone())
+            .unwrap_or_default()
+    }
+
+    /// 展示即时操作反馈横幅（Success 自动 4 秒后消失，Error 保持至手动关闭或下次操作）
+    pub fn show_feedback(&mut self, kind: StatusBannerKind, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.banner_seq += 1;
+        let seq = self.banner_seq;
+        self.status_banner = Some(StatusBanner {
+            kind,
+            text: text.into(),
+            seq,
+        });
+        cx.notify();
+
+        if matches!(kind, StatusBannerKind::Success) {
+            let timer = cx.background_executor().clone();
+            self._banner_clear_task = Some(cx.spawn(async move |this, cx| {
+                timer.timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.status_banner.as_ref().is_some_and(|b| b.seq == seq) {
+                        state.status_banner = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            self._banner_clear_task = None;
+        }
+    }
+
+    pub fn clear_banner(&mut self, cx: &mut Context<Self>) {
+        self.status_banner = None;
+        cx.notify();
+    }
+
+    /// 后台线程异步加载仓库分支、Tag、提交历史、泳道与工作区状态
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.is_loading = true;
+        self.last_error = None;
+        cx.notify();
+
+        let path = self.repo_path.clone();
+        let scope = self.branch_scope;
+        let bg = cx.background_executor().clone();
+
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<RepoSnapshot> = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&path)?;
+                    let branches = reader.load_branches()?;
+                    let tags = reader.load_tags()?;
+                    let branch_ref = match scope {
+                        BranchScope::AllBranches => None,
+                        BranchScope::CurrentBranch => Some("HEAD"),
+                    };
+                    let commits = reader.load_commits(branch_ref, MAX_COMMITS_LIMIT)?;
+                    let graph_rows = compute_graph_rows(&commits);
+                    let working_tree = reader.load_working_tree_status()?;
+                    Ok(RepoSnapshot {
+                        branches,
+                        tags,
+                        commits,
+                        graph_rows,
+                        working_tree,
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.is_loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        state.branches = snapshot.branches;
+                        state.tags = snapshot.tags;
+                        state.commits = snapshot.commits;
+                        state.graph_rows = snapshot.graph_rows;
+                        state.working_tree = snapshot.working_tree;
+                        state.last_error = None;
+                        state.recompute_filtered_indices();
+
+                        // 后台按去重邮箱预取真实头像
+                        state.trigger_avatar_prefetch(cx);
+
+                        let next_oid = state
+                            .selected_commit
+                            .clone()
+                            .filter(|oid| state.commits.iter().any(|c| &c.oid == oid))
+                            .or_else(|| state.commits.first().map(|c| c.oid.clone()));
+                        if let Some(oid) = next_oid {
+                            state.select_commit(oid, cx);
+                        } else {
+                            state.selected_commit = None;
+                            state.selected_diff = None;
+                        }
+
+                        // 若当前在「本地更改」视图，同步刷新选中的工作区文件 Diff
+                        if let Some((wt_path, staged)) = state.selected_wt_file.clone() {
+                            let still_exists = if staged {
+                                state.working_tree.staged.iter().any(|f| f.path == wt_path)
+                            } else {
+                                state.working_tree.unstaged.iter().any(|f| f.path == wt_path)
+                            };
+                            if still_exists {
+                                state.select_working_tree_file(wt_path, staged, cx);
+                            } else {
+                                state.selected_wt_file = None;
+                                state.selected_wt_diff = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state.last_error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn trigger_avatar_prefetch(&mut self, cx: &mut Context<Self>) {
+        let mut seen = HashSet::new();
+        let mut authors = Vec::new();
+        for c in self.commits.iter().take(300) {
+            let email = c.author_email.trim().to_lowercase();
+            if !email.is_empty() && seen.insert(email) {
+                authors.push((c.author.clone(), c.author_email.clone()));
+            }
+        }
+        if authors.is_empty() {
+            return;
+        }
+        let cfg = AppConfig::load();
+        let bg = cx.background_executor().clone();
+        self._avatar_task = Some(cx.spawn(async move |this, cx| {
+            let changed = bg
+                .spawn(async move {
+                    prefetch_avatars(
+                        authors,
+                        cfg.avatar_gravatar_template,
+                        cfg.avatar_github_id_template,
+                        cfg.avatar_github_user_template,
+                    )
+                })
+                .await;
+            if changed {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        }));
+    }
+
+    /// 选中提交并在后台线程异步加载文件变更与 Diff
+    pub fn select_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.selected_commit = Some(oid.clone());
+        self.is_loading_diff = true;
+        self.selected_file_index = 0;
+        cx.notify();
+
+        let path = self.repo_path.clone();
+        let target_oid = oid.clone();
+        let bg = cx.background_executor().clone();
+
+        self._diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&path)?;
+                    reader.load_commit_detail(&target_oid)
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_commit.as_deref() != Some(oid.as_str()) {
+                    return;
+                }
+                state.is_loading_diff = false;
+                match result {
+                    Ok(detail) => {
+                        state.selected_diff = Some(detail);
+                        state.selected_file_index = 0;
+                    }
+                    Err(err) => {
+                        state.last_error = Some(format!("加载提交详情失败: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 键盘上下方向键切换选中提交并自动滚动到可见区
+    pub fn step_selected_commit(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        let current_pos = self.selected_commit.as_deref().and_then(|oid| {
+            self.filtered_indices
+                .iter()
+                .position(|&idx| self.commits.get(idx).is_some_and(|c| c.oid == oid))
+        });
+        let next_pos = match current_pos {
+            Some(pos) => {
+                let target = pos as isize + delta;
+                target.clamp(0, (self.filtered_indices.len() - 1) as isize) as usize
+            }
+            None => 0,
+        };
+        if let Some(oid) = self
+            .filtered_indices
+            .get(next_pos)
+            .and_then(|&idx| self.commits.get(idx))
+            .map(|c| c.oid.clone())
+        {
+            self.list_scroll_handle
+                .scroll_to_item(next_pos, ScrollStrategy::Center);
+            self.select_commit(oid, cx);
+        }
+    }
+
+    /// 选中工作区文件并在后台加载其 Diff
+    pub fn select_working_tree_file(
+        &mut self,
+        file_path: String,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_wt_file = Some((file_path.clone(), staged));
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let target = file_path.clone();
+        let bg = cx.background_executor().clone();
+
+        self._wt_diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_working_tree_file_diff(&target, staged)
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_wt_file.as_ref() != Some(&(file_path, staged)) {
+                    return;
+                }
+                match result {
+                    Ok(diff) => state.selected_wt_diff = diff,
+                    Err(err) => {
+                        state.selected_wt_diff = None;
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("读取工作区 Diff 失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 统一异步执行 Git 写操作/网络命令并提供即时反馈
+    fn run_git_action<F>(&mut self, label: impl Into<String>, cx: &mut Context<Self>, op: F)
+    where
+        F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+    {
+        let label = label.into();
+        self.is_busy = true;
+        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+
+        let path = self.repo_path.clone();
+        let bg = cx.background_executor().clone();
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg.spawn(async move { op(path) }).await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_busy = false;
+                match result {
+                    Ok(output) => {
+                        let brief = output
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| l.trim())
+                            .unwrap_or("");
+                        let msg = if brief.is_empty() || brief.len() > 80 {
+                            format!("✓ {label}完成")
+                        } else {
+                            format!("✓ {label}完成：{brief}")
+                        };
+                        state.show_feedback(StatusBannerKind::Success, msg, cx);
+                        state.reload(cx);
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("{label}失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn run_fetch(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("抓取 (Fetch)", cx, |p| cli::fetch(&p));
+    }
+
+    pub fn run_pull(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("拉取 (Pull)", cx, |p| cli::pull(&p));
+    }
+
+    pub fn run_pull_remote_branch(&mut self, remote: String, branch: String, cx: &mut Context<Self>) {
+        let label = format!("拉取 {remote}/{branch}");
+        self.run_git_action(label, cx, move |p| cli::pull_remote_branch(&p, &remote, &branch));
+    }
+
+    pub fn run_push(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("推送 (Push)", cx, |p| cli::push(&p));
+    }
+
+    pub fn run_push_branch(&mut self, remote: String, branch: String, cx: &mut Context<Self>) {
+        let label = format!("推送 {branch} 到 {remote}");
+        self.run_git_action(label, cx, move |p| cli::push_branch(&p, &remote, &branch));
+    }
+
+    pub fn run_fast_forward(&mut self, target_ref: String, cx: &mut Context<Self>) {
+        let label = format!("快进到 {target_ref}");
+        self.run_git_action(label, cx, move |p| cli::fast_forward(&p, &target_ref));
+    }
+
+    pub fn run_stage_file(&mut self, file: String, cx: &mut Context<Self>) {
+        let label = format!("暂存 {file}");
+        self.run_git_action(label, cx, move |p| cli::stage_file(&p, &file));
+    }
+
+    pub fn run_stage_paths(&mut self, paths: Vec<String>, label: String, cx: &mut Context<Self>) {
+        self.run_git_action(label, cx, move |p| cli::stage_paths(&p, &paths));
+    }
+
+    pub fn run_stage_all(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("全部暂存", cx, |p| cli::stage_all(&p));
+    }
+
+    pub fn run_unstage_file(&mut self, file: String, cx: &mut Context<Self>) {
+        let label = format!("取消暂存 {file}");
+        self.run_git_action(label, cx, move |p| cli::unstage_file(&p, &file));
+    }
+
+    pub fn run_unstage_paths(&mut self, paths: Vec<String>, label: String, cx: &mut Context<Self>) {
+        self.run_git_action(label, cx, move |p| cli::unstage_paths(&p, &paths));
+    }
+
+    pub fn run_unstage_all(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("全部取消暂存", cx, |p| cli::unstage_all(&p));
+    }
+
+    pub fn run_discard_file(&mut self, file: String, is_untracked: bool, cx: &mut Context<Self>) {
+        let label = format!("丢弃更改 {file}");
+        self.run_git_action(label, cx, move |p| cli::discard_file(&p, &file, is_untracked));
+    }
+
+    pub fn run_discard_paths(
+        &mut self,
+        items: Vec<(String, bool)>,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_git_action(label, cx, move |p| cli::discard_paths(&p, &items));
+    }
+
+    pub fn run_stash_paths(&mut self, paths: Vec<String>, label: String, cx: &mut Context<Self>) {
+        self.run_git_action(label, cx, move |p| cli::stash_paths(&p, &paths));
+    }
+
+    pub fn run_add_to_gitignore(&mut self, pattern: String, cx: &mut Context<Self>) {
+        let label = format!("忽略 {pattern}");
+        self.run_git_action(label, cx, move |p| cli::add_to_gitignore(&p, &pattern));
+    }
+
+    pub fn run_reveal_in_explorer(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        match cli::reveal_in_explorer(&self.repo_path, &rel_path) {
+            Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("{err}"), cx),
+        }
+    }
+
+    pub fn run_commit(&mut self, subject: String, body: String, cx: &mut Context<Self>) {
+        self.run_git_action("提交 (Commit)", cx, move |p| cli::commit(&p, &subject, &body));
+    }
+
+    pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {
+        let label = format!("检出分支 {branch}");
+        self.run_git_action(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
+    }
+
+    pub fn run_create_branch(
+        &mut self,
+        name: String,
+        start_point: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("新建分支 {name}");
+        self.run_git_action(label, cx, move |p| {
+            cli::create_branch(&p, &name, start_point.as_deref())
+        });
+    }
+
+    pub fn run_delete_branch(&mut self, name: String, force: bool, cx: &mut Context<Self>) {
+        let label = format!("删除分支 {name}");
+        self.run_git_action(label, cx, move |p| cli::delete_branch(&p, &name, force));
+    }
+
+    pub fn run_rename_branch(&mut self, old_name: String, new_name: String, cx: &mut Context<Self>) {
+        let label = format!("重命名分支 {old_name} → {new_name}");
+        self.run_git_action(label, cx, move |p| cli::rename_branch(&p, &old_name, &new_name));
+    }
+
+    pub fn run_merge_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let label = format!("合并分支 {branch}");
+        self.run_git_action(label, cx, move |p| cli::merge_branch(&p, &branch));
+    }
+
+    pub fn run_rebase_branch(&mut self, onto: String, cx: &mut Context<Self>) {
+        let label = format!("变基到 {onto}");
+        self.run_git_action(label, cx, move |p| cli::rebase_branch(&p, &onto));
+    }
+
+    pub fn run_create_tag(
+        &mut self,
+        tag_name: String,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("创建标签 {tag_name}");
+        self.run_git_action(label, cx, move |p| {
+            cli::create_tag(&p, &tag_name, target.as_deref())
+        });
+    }
+
+    pub fn run_delete_tag(&mut self, tag_name: String, cx: &mut Context<Self>) {
+        let label = format!("删除标签 {tag_name}");
+        self.run_git_action(label, cx, move |p| cli::delete_tag(&p, &tag_name));
+    }
+
+    pub fn run_push_tag(&mut self, remote: String, tag_name: String, cx: &mut Context<Self>) {
+        let label = format!("推送标签 {tag_name} 到 {remote}");
+        self.run_git_action(label, cx, move |p| cli::push_tag(&p, &remote, &tag_name));
+    }
+
+    pub fn run_add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        let label = format!("添加远程仓库 {name}");
+        self.run_git_action(label, cx, move |p| cli::add_remote(&p, &name, &url));
+    }
+
+    pub fn set_branch_sort(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.branch_sort = order;
+        cx.notify();
+    }
+
+    pub fn set_tag_sort(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.tag_sort = order;
+        cx.notify();
+    }
+
+    pub fn run_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        let short: String = oid.chars().take(7).collect();
+        let label = format!("检出提交 {short}");
+        self.run_git_action(label, cx, move |p| cli::checkout_commit(&p, &oid));
+    }
+
+    pub fn run_cherry_pick(&mut self, oid: String, cx: &mut Context<Self>) {
+        let short: String = oid.chars().take(7).collect();
+        let label = format!("遴选提交 {short}");
+        self.run_git_action(label, cx, move |p| cli::cherry_pick(&p, &oid));
+    }
+
+    pub fn run_revert_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        let short: String = oid.chars().take(7).collect();
+        let label = format!("撤销提交 {short}");
+        self.run_git_action(label, cx, move |p| cli::revert_commit(&p, &oid));
+    }
+
+    pub fn run_reset_to_commit(&mut self, oid: String, mode: &'static str, cx: &mut Context<Self>) {
+        let short: String = oid.chars().take(7).collect();
+        let label = format!("重置到 {short} (--{mode})");
+        self.run_git_action(label, cx, move |p| cli::reset_to_commit(&p, &oid, mode));
+    }
+
+    /// 点击左侧分支、标签或父提交 Hash 时，在主提交历史列表中快速定位并滚动到该提交
+    pub fn jump_to_oid(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.active_view = MainViewMode::History;
+        if oid.is_empty() {
+            cx.notify();
+            return;
+        }
+        let mut target_row = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.commits.get(idx).is_some_and(|c| c.oid == oid));
+
+        if target_row.is_none() && !self.search_query.is_empty() {
+            self.search_query.clear();
+            self.recompute_filtered_indices();
+            target_row = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| self.commits.get(idx).is_some_and(|c| c.oid == oid));
+        }
+
+        if let Some(row_idx) = target_row {
+            self.list_scroll_handle
+                .scroll_to_item(row_idx, ScrollStrategy::Center);
+        }
+        self.select_commit(oid, cx);
+    }
+
+    pub fn set_active_view(&mut self, view: MainViewMode, cx: &mut Context<Self>) {
+        if self.active_view != view {
+            self.active_view = view;
+            cx.notify();
+        }
+    }
+
+    pub fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        if self.detail_tab != tab {
+            self.detail_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn open_file_diff(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_file_index = index;
+        self.detail_tab = DetailTab::Changes;
+        cx.notify();
+    }
+
+    pub fn set_diff_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        if self.diff_mode != mode {
+            self.diff_mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_branch_scope(&mut self, cx: &mut Context<Self>) {
+        self.branch_scope = match self.branch_scope {
+            BranchScope::AllBranches => BranchScope::CurrentBranch,
+            BranchScope::CurrentBranch => BranchScope::AllBranches,
+        };
+        self.reload(cx);
+    }
+
+    pub fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.selected_file_index != index {
+            self.selected_file_index = index;
+            cx.notify();
+        }
+    }
+
+    pub fn set_branch_filter(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.branch_filter != query {
+            self.branch_filter = query;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_group(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.collapsed_groups.remove(&key) {
+            self.collapsed_groups.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.search_query != query {
+            self.search_query = query;
+            self.recompute_filtered_indices();
+            cx.notify();
+        }
+    }
+
+    fn recompute_filtered_indices(&mut self) {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            self.filtered_indices = (0..self.commits.len()).collect();
+            return;
+        }
+        self.filtered_indices = self
+            .commits
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let matched = c.summary.to_lowercase().contains(&q)
+                    || c.author.to_lowercase().contains(&q)
+                    || c.author_email.to_lowercase().contains(&q)
+                    || c.oid.to_lowercase().starts_with(&q)
+                    || c.refs.iter().any(|r| r.name.to_lowercase().contains(&q));
+                matched.then_some(idx)
+            })
+            .collect();
+    }
+}
