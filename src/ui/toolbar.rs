@@ -9,6 +9,7 @@ use crate::config::{AppThemeMode, TabPosition};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
 use crate::ui::context_menu::{InputModalKind, UiOverlayState};
+use crate::ui::push_dialog::PushDialogState;
 use crate::ui::win_theme::sync_native_window_chrome;
 
 pub fn apply_tine_theme(mode: AppThemeMode, window: Option<&mut Window>, cx: &mut App) {
@@ -281,6 +282,7 @@ pub fn render_toolbar(
     let repo_for_push = active_repo.clone();
     let repo_for_refresh = active_repo.clone();
     let overlay_for_branch = overlay.clone();
+    let overlay_for_push = overlay.clone();
     let modal_input_for_branch = modal_input.clone();
     let has_active_repo = active_repo.is_some();
 
@@ -340,7 +342,16 @@ pub fn render_toolbar(
                             cx,
                             move |_, _, cx| {
                                 if let Some(repo) = &repo_for_push {
-                                    repo.update(cx, |r, cx| r.run_push(cx));
+                                    let (branches, remotes) = {
+                                        let r = repo.read(cx);
+                                        (r.branches.clone(), r.remotes.clone())
+                                    };
+                                    overlay_for_push.update(cx, |o, cx| {
+                                        o.open_push_dialog(
+                                            PushDialogState::new(branches, remotes, None, None),
+                                            cx,
+                                        );
+                                    });
                                 }
                             },
                         ))

@@ -54,12 +54,49 @@ pub fn pull_remote_branch(repo_path: &Path, remote: &str, branch: &str) -> Resul
     run_git(repo_path, &["pull", remote, branch])
 }
 
-pub fn push(repo_path: &Path) -> Result<String> {
-    run_git(repo_path, &["push"])
+fn push_args(
+    local_branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    set_upstream: bool,
+    all_tags: bool,
+    force: bool,
+) -> Vec<String> {
+    let mut args = vec!["push".to_string()];
+    if set_upstream {
+        args.push("-u".to_string());
+    }
+    if all_tags {
+        args.push("--tags".to_string());
+    }
+    if force {
+        // 比 --force 更安全：远端已被他人更新时拒绝覆盖
+        args.push("--force-with-lease".to_string());
+    }
+    args.push(remote.to_string());
+    args.push(format!("{local_branch}:{remote_branch}"));
+    args
 }
 
-pub fn push_branch(repo_path: &Path, remote: &str, branch: &str) -> Result<String> {
-    run_git(repo_path, &["push", "-u", remote, branch])
+pub fn push_with_options(
+    repo_path: &Path,
+    local_branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    set_upstream: bool,
+    all_tags: bool,
+    force: bool,
+) -> Result<String> {
+    let args = push_args(
+        local_branch,
+        remote,
+        remote_branch,
+        set_upstream,
+        all_tags,
+        force,
+    );
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(repo_path, &arg_refs)
 }
 
 pub fn fast_forward(repo_path: &Path, target_ref: &str) -> Result<String> {
@@ -385,7 +422,7 @@ pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::{explorer_full_path, explorer_select_arg};
+    use super::{explorer_full_path, explorer_select_arg, push_args};
     use std::path::Path;
 
     #[test]
@@ -406,5 +443,27 @@ mod tests {
         let arg = explorer_select_arg(r"D:\Code\my repo\src\a b.txt");
         assert_eq!(arg, r#"/select,"D:\Code\my repo\src\a b.txt""#);
         assert!(!arg.starts_with('"'));
+    }
+
+    #[test]
+    fn test_push_args_sets_tracking_for_branch_mapping() {
+        assert_eq!(
+            push_args("feature/a", "origin", "feature/a", true, false, false),
+            vec!["push", "-u", "origin", "feature/a:feature/a"]
+        );
+    }
+
+    #[test]
+    fn test_push_args_supports_renamed_target_tags_and_force_with_lease() {
+        assert_eq!(
+            push_args("main", "upstream", "trunk", false, true, true),
+            vec![
+                "push",
+                "--tags",
+                "--force-with-lease",
+                "upstream",
+                "main:trunk"
+            ]
+        );
     }
 }

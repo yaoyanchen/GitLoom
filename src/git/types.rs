@@ -22,6 +22,8 @@ pub struct BranchInfo {
     pub target_oid: String,
     pub ahead: usize,
     pub behind: usize,
+    /// 本地分支的上游跟踪分支（如 `origin/main`），未设置时为 None
+    pub upstream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

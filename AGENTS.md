@@ -18,7 +18,7 @@ Tine 是一款运行在 Windows 平台、基于 Rust + GPUI 的轻量级中文 G
 - 多分支 Commit Graph：拓扑排序、彩色泳道与贝塞尔连线、胶囊引用标签、虚拟滚动、搜索过滤
 - 提交详情与 Diff 视图：Unified / Side-by-Side 切换、行号与增删高亮
 - 本地更改：Staged / Unstaged 分组、暂存 / 取消暂存 / 丢弃、Commit、工作区文件 Diff 预览
-- 常用 Git 操作：Fetch / Pull / Push、新建/切换/删除/重命名分支、合并/变基、创建/删除/推送 Tag、Cherry-pick / Revert / Reset
+- 常用 Git 操作：Fetch / Pull、Push 弹窗（分支与远端目标下拉、跟踪引用、推送所有标签、强制推送）、新建/切换/删除/重命名分支、合并/变基、创建/删除/推送 Tag、Cherry-pick / Revert / Reset
 - 作者头像：Gravatar / GitHub 模板 + 本地磁盘缓存 + 首字母彩色回退
 - 深色（默认）/ 浅色双主题，同步 Windows 原生标题栏深浅色
 
@@ -49,6 +49,7 @@ src/
     diff_view.rs       提交详情与 Unified / Side-by-Side Diff
     changes_view.rs    本地更改视图（暂存区、提交区、Diff 预览）
     context_menu.rs    右键菜单、输入弹窗、危险操作二次确认（UiOverlayState）
+    push_dialog.rs     Push 弹窗状态推导与渲染
     avatar.rs          头像下载与缓存
     win_theme.rs       Windows 原生标题栏深浅色与窗口图标（直接调用 user32/dwmapi/kernel32）
 build.rs               编译期调用 rc.exe 将 tine.rc / assets/tine.ico 嵌入 exe
@@ -69,7 +70,7 @@ cargo build --release    # 发布构建（strip symbols + thin LTO），产物 t
 cargo test               # 运行单元测试
 ```
 
-- 单元测试位于 `src/graph/layout.rs`、`src/git/reader.rs`、`src/ui/avatar.rs` 的 `#[cfg(test)] mod tests` 中。
+- 单元测试内嵌在各模块的 `#[cfg(test)] mod tests` 中（如 `graph/layout.rs`、`git/reader.rs`、`git/cli.rs`、`ui/avatar.rs`、`ui/push_dialog.rs`、`config.rs`）。
 - `build.rs` 会自动在 `PATH` 或 `C:\Program Files (x86)\Windows Kits\10\bin` 下查找 `rc.exe` 嵌入图标，无需手动加载 `vcvars64.bat`；找不到时仅输出 cargo warning 并跳过嵌入，不阻断构建。
 
 ## 代码规范

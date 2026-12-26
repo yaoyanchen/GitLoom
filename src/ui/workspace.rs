@@ -16,6 +16,7 @@ use crate::ui::context_menu::{
     render_input_modal_overlay, submit_input_modal,
 };
 use crate::ui::diff_view::render_diff_view;
+use crate::ui::push_dialog::render_push_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
 
@@ -168,6 +169,9 @@ impl Render for WorkspaceView {
         let confirm_el = active_repo
             .as_ref()
             .and_then(|repo| render_confirm_modal_overlay(&self.overlay, repo, cx));
+        let push_el = active_repo
+            .as_ref()
+            .and_then(|repo| render_push_dialog_overlay(&self.overlay, repo, cx));
 
         let overlay_kb = self.overlay.clone();
         let repo_kb = active_repo.clone();
@@ -426,5 +430,6 @@ impl Render for WorkspaceView {
             .when_some(context_menu_el, |root, menu| root.child(menu))
             .when_some(modal_el, |root, modal| root.child(modal))
             .when_some(confirm_el, |root, confirm| root.child(confirm))
+            .when_some(push_el, |root, push| root.child(push))
     }
 }

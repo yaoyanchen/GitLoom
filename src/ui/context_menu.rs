@@ -5,7 +5,9 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::git::types::BranchInfo;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
+use crate::ui::push_dialog::PushDialogState;
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuKind {
@@ -94,11 +96,15 @@ pub struct UiOverlayState {
     pub menu: Option<ContextMenuKind>,
     pub modal: Option<InputModalKind>,
     pub confirm: Option<ConfirmModalKind>,
+    pub push: Option<PushDialogState>,
 }
 
 impl UiOverlayState {
     pub fn has_any_open(&self) -> bool {
-        self.menu.is_some() || self.modal.is_some() || self.confirm.is_some()
+        self.menu.is_some()
+            || self.modal.is_some()
+            || self.confirm.is_some()
+            || self.push.is_some()
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -123,6 +129,7 @@ impl UiOverlayState {
     ) {
         self.menu = None;
         self.confirm = None;
+        self.push = None;
         self.modal = Some(modal);
         modal_input.update(cx, |input, cx| {
             input.set_value(initial_value.to_string(), window, cx);
@@ -141,6 +148,7 @@ impl UiOverlayState {
     pub fn open_confirm(&mut self, confirm: ConfirmModalKind, cx: &mut Context<Self>) {
         self.menu = None;
         self.modal = None;
+        self.push = None;
         self.confirm = Some(confirm);
         cx.notify();
     }
@@ -152,11 +160,27 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_push_dialog(&mut self, push: PushDialogState, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.push = Some(push);
+        cx.notify();
+    }
+
+    pub fn close_push(&mut self, cx: &mut Context<Self>) {
+        if self.push.is_some() {
+            self.push = None;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
             self.modal = None;
             self.confirm = None;
+            self.push = None;
             cx.notify();
         }
     }
@@ -210,6 +234,40 @@ fn menu_item(
         })
 }
 
+fn resolve_branch_upstream_ref(
+    branch_name: &str,
+    is_remote: bool,
+    upstream: Option<&str>,
+    branches: &[BranchInfo],
+    remotes: &[String],
+) -> (String, String, String) {
+    let resolved_upstream = branches
+        .iter()
+        .find(|b| !b.is_remote && b.name == branch_name)
+        .and_then(|b| b.upstream.clone())
+        .or_else(|| upstream.map(str::to_string));
+    let fallback_remote = if remotes.iter().any(|r| r == "origin") {
+        "origin".to_string()
+    } else {
+        remotes
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "origin".to_string())
+    };
+    let upstream_ref = resolved_upstream.unwrap_or_else(|| {
+        if is_remote {
+            branch_name.to_string()
+        } else {
+            format!("{fallback_remote}/{branch_name}")
+        }
+    });
+    let (remote_name, remote_branch) = upstream_ref
+        .split_once('/')
+        .map(|(r, b)| (r.to_string(), b.to_string()))
+        .unwrap_or_else(|| (fallback_remote, branch_name.to_string()));
+    (upstream_ref, remote_name, remote_branch)
+}
+
 /// 渲染浮动右键菜单（点击菜单外区域自动关闭，并自动夹紧在视口内避免裁切）
 pub fn render_context_menu_overlay(
     overlay: &Entity<UiOverlayState>,
@@ -232,17 +290,17 @@ pub fn render_context_menu_overlay(
             current_branch,
         } => {
             let current_label = current_branch.clone().unwrap_or_else(|| "HEAD".to_string());
-            let upstream_ref = upstream.clone().unwrap_or_else(|| {
-                if is_remote {
-                    branch_name.clone()
-                } else {
-                    format!("origin/{branch_name}")
-                }
-            });
-            let (remote_name, remote_branch) = upstream_ref
-                .split_once('/')
-                .map(|(r, b)| (r.to_string(), b.to_string()))
-                .unwrap_or_else(|| ("origin".to_string(), branch_name.clone()));
+            let (branches, remotes) = {
+                let r = repo.read(cx);
+                (r.branches.clone(), r.remotes.clone())
+            };
+            let (upstream_ref, remote_name, remote_branch) = resolve_branch_upstream_ref(
+                &branch_name,
+                is_remote,
+                upstream.as_deref(),
+                &branches,
+                &remotes,
+            );
 
             let mut list: Vec<AnyElement> = Vec::new();
 
@@ -329,8 +387,17 @@ pub fn render_context_menu_overlay(
                     false,
                     theme,
                     move |_, _, cx| {
-                        o4.update(cx, |s, cx| s.close_menu(cx));
-                        r4.update(cx, |r, cx| r.run_push_branch(rn4.clone(), bn4.clone(), cx));
+                        let (branches, remotes) = {
+                            let r = r4.read(cx);
+                            (r.branches.clone(), r.remotes.clone())
+                        };
+                        let dialog = PushDialogState::new(
+                            branches,
+                            remotes,
+                            Some(bn4.clone()),
+                            Some(rn4.clone()),
+                        );
+                        o4.update(cx, |s, cx| s.open_push_dialog(dialog, cx));
                     },
                 )
                 .into_any_element(),
@@ -1709,4 +1776,47 @@ pub fn render_confirm_modal_overlay(
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_branch_upstream_ref;
+    use crate::git::types::BranchInfo;
+
+    fn local_branch(name: &str, upstream: Option<&str>) -> BranchInfo {
+        BranchInfo {
+            name: name.to_string(),
+            is_head: false,
+            is_remote: false,
+            target_oid: "abc".to_string(),
+            ahead: 0,
+            behind: 0,
+            upstream: upstream.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn test_branch_menu_target_prefers_real_upstream_over_origin() {
+        let branches = vec![local_branch("feature", Some("gitlab/feature"))];
+        let remotes = vec!["origin".to_string(), "gitlab".to_string()];
+        assert_eq!(
+            resolve_branch_upstream_ref("feature", false, None, &branches, &remotes),
+            ("gitlab/feature".to_string(), "gitlab".to_string(), "feature".to_string())
+        );
+    }
+
+    #[test]
+    fn test_branch_menu_target_fallback_uses_configured_remote_when_no_origin() {
+        let branches = vec![local_branch("feature", None)];
+        let remotes = vec!["gitlab".to_string(), "mirror".to_string()];
+        assert_eq!(
+            resolve_branch_upstream_ref("feature", false, None, &branches, &remotes),
+            ("gitlab/feature".to_string(), "gitlab".to_string(), "feature".to_string())
+        );
+        let with_origin = vec!["gitlab".to_string(), "origin".to_string()];
+        assert_eq!(
+            resolve_branch_upstream_ref("feature", false, None, &branches, &with_origin),
+            ("origin/feature".to_string(), "origin".to_string(), "feature".to_string())
+        );
+    }
 }

@@ -69,6 +69,15 @@ impl GitReader {
                     (0, 0)
                 };
 
+                let upstream = if kind == BranchType::Local {
+                    branch
+                        .upstream()
+                        .ok()
+                        .and_then(|u| u.name().ok().flatten().map(ToOwned::to_owned))
+                } else {
+                    None
+                };
+
                 result.push(BranchInfo {
                     name,
                     is_head,
@@ -76,6 +85,7 @@ impl GitReader {
                     target_oid,
                     ahead,
                     behind,
+                    upstream,
                 });
             }
         }
@@ -126,6 +136,19 @@ impl GitReader {
         }
         tags.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(tags)
+    }
+
+    /// 读取所有已配置的远端仓库名称（即使尚无远端跟踪分支引用）
+    pub fn load_remotes(&self) -> Result<Vec<String>> {
+        let mut remotes: Vec<String> = self
+            .repo
+            .remotes()?
+            .iter()
+            .flatten()
+            .map(ToOwned::to_owned)
+            .collect();
+        remotes.sort();
+        Ok(remotes)
     }
 
     /// 收集所有引用（HEAD / 本地分支 / 远端分支 / Tag）到 Commit OID 的映射
@@ -543,6 +566,14 @@ mod tests {
             .unwrap();
         repo.branch("feat/ui", &c1, false).unwrap();
 
+        // 设置 feat/ui 的上游跟踪分支为 origin/main
+        repo.remote("origin", "https://example.com/test.git")
+            .unwrap();
+        repo.reference("refs/remotes/origin/main", c2_oid, true, "remote ref")
+            .unwrap();
+        let mut feature_branch = repo.find_branch("feat/ui", BranchType::Local).unwrap();
+        feature_branch.set_upstream(Some("origin/main")).unwrap();
+
         // 4. Create unstaged untracked file
         fs::write(dir.join("notes.md"), "draft").unwrap();
 
@@ -550,9 +581,26 @@ mod tests {
 
         // Branches
         let branches = reader.load_branches().unwrap();
-        assert_eq!(branches.len(), 2);
+        assert_eq!(branches.len(), 3);
         assert!(branches.iter().any(|b| b.is_head));
         assert!(branches.iter().any(|b| b.name == "feat/ui" && !b.is_head));
+        assert_eq!(
+            branches
+                .iter()
+                .find(|b| b.name == "feat/ui")
+                .and_then(|b| b.upstream.as_deref()),
+            Some("origin/main")
+        );
+        assert_eq!(
+            branches
+                .iter()
+                .find(|b| b.is_head)
+                .and_then(|b| b.upstream.as_deref()),
+            None
+        );
+
+        // Configured remotes
+        assert_eq!(reader.load_remotes().unwrap(), vec!["origin".to_string()]);
 
         // Tags
         let tags = reader.load_tags().unwrap();

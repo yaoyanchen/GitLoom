@@ -56,6 +56,7 @@ pub struct StatusBanner {
 struct RepoSnapshot {
     branches: Vec<BranchInfo>,
     tags: Vec<TagInfo>,
+    remotes: Vec<String>,
     commits: Vec<CommitSummary>,
     graph_rows: Vec<GraphRow>,
     working_tree: WorkingTreeStatus,
@@ -71,6 +72,7 @@ pub struct RepoState {
     pub tag_sort: SortOrder,
     pub branches: Vec<BranchInfo>,
     pub tags: Vec<TagInfo>,
+    pub remotes: Vec<String>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
     pub search_query: String,
@@ -111,6 +113,7 @@ impl RepoState {
             tag_sort: SortOrder::AlphaAsc,
             branches: Vec::new(),
             tags: Vec::new(),
+            remotes: Vec::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
             search_query: String::new(),
@@ -249,6 +252,7 @@ impl RepoState {
                     let reader = GitReader::open(&path)?;
                     let branches = reader.load_branches()?;
                     let tags = reader.load_tags()?;
+                    let remotes = reader.load_remotes()?;
                     let branch_ref = match scope {
                         BranchScope::AllBranches => None,
                         BranchScope::CurrentBranch => Some("HEAD"),
@@ -259,6 +263,7 @@ impl RepoState {
                     Ok(RepoSnapshot {
                         branches,
                         tags,
+                        remotes,
                         commits,
                         graph_rows,
                         working_tree,
@@ -272,6 +277,7 @@ impl RepoState {
                     Ok(snapshot) => {
                         state.branches = snapshot.branches;
                         state.tags = snapshot.tags;
+                        state.remotes = snapshot.remotes;
                         state.commits = snapshot.commits;
                         state.graph_rows = snapshot.graph_rows;
                         state.working_tree = snapshot.working_tree;
@@ -513,13 +519,28 @@ impl RepoState {
         self.run_git_action(label, cx, move |p| cli::pull_remote_branch(&p, &remote, &branch));
     }
 
-    pub fn run_push(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("推送 (Push)", cx, |p| cli::push(&p));
-    }
-
-    pub fn run_push_branch(&mut self, remote: String, branch: String, cx: &mut Context<Self>) {
-        let label = format!("推送 {branch} 到 {remote}");
-        self.run_git_action(label, cx, move |p| cli::push_branch(&p, &remote, &branch));
+    pub fn run_push_with_options(
+        &mut self,
+        local_branch: String,
+        remote: String,
+        remote_branch: String,
+        set_upstream: bool,
+        all_tags: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("推送 {local_branch} 到 {remote}/{remote_branch}");
+        self.run_git_action(label, cx, move |p| {
+            cli::push_with_options(
+                &p,
+                &local_branch,
+                &remote,
+                &remote_branch,
+                set_upstream,
+                all_tags,
+                force,
+            )
+        });
     }
 
     pub fn run_fast_forward(&mut self, target_ref: String, cx: &mut Context<Self>) {
