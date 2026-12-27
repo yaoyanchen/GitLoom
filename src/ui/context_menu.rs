@@ -59,6 +59,12 @@ pub enum ContextMenuKind {
         timestamp: i64,
         current_branch: Option<String>,
     },
+    CommitFile {
+        position: Point<Pixels>,
+        path: String,
+        commit_oid: String,
+        in_file_tree: bool,
+    },
     WorkingTreeItem {
         position: Point<Pixels>,
         rel_path: String,
@@ -2022,6 +2028,180 @@ pub fn render_context_menu_overlay(
                     move |_, _, cx| {
                         o_exp.update(cx, |s, cx| s.close_menu(cx));
                         r_exp.update(cx, |r, cx| r.run_reveal_in_explorer(p_exp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            (position, list)
+        }
+        ContextMenuKind::CommitFile {
+            position,
+            path,
+            commit_oid,
+            in_file_tree,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let repo_root = repo.read(cx).repo_path.clone();
+
+            // 打开文件（使用系统默认程序）
+            let (r_open, o_open, p_open) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-cf-open",
+                    "打开文件",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_open.update(cx, |s, cx| s.close_menu(cx));
+                        r_open.update(cx, |r, cx| r.run_open_file_in_default_app(p_open.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 在文件资源管理器中显示
+            let (r_exp, o_exp, p_exp) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-cf-explorer",
+                    "在文件资源管理器中显示",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_exp.update(cx, |s, cx| s.close_menu(cx));
+                        r_exp.update(cx, |r, cx| r.run_reveal_in_explorer(p_exp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 查看文件历史
+            let (r_fh, o_fh, p_fh) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-cf-history",
+                    "查看文件历史 (History)...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_fh.update(cx, |s, cx| s.close_menu(cx));
+                        r_fh.update(cx, |r, cx| {
+                            r.open_file_inspector(p_fh.clone(), None, FileInspectorMode::History, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 逐行追溯 (Git Blame)
+            let (r_bl, o_bl, p_bl, oid_bl) = (
+                repo.clone(),
+                overlay.clone(),
+                path.clone(),
+                commit_oid.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-cf-blame",
+                    "逐行追溯 (Blame)...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_bl.update(cx, |s, cx| s.close_menu(cx));
+                        r_bl.update(cx, |r, cx| {
+                            r.open_file_inspector(
+                                p_bl.clone(),
+                                Some(oid_bl.clone()),
+                                FileInspectorMode::Blame,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            if !in_file_tree {
+                let (r_tree, o_tree, p_tree) = (repo.clone(), overlay.clone(), path.clone());
+                list.push(
+                    menu_item(
+                        "ctx-cf-tree",
+                        "在文件树中显示",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_tree.update(cx, |s, cx| s.close_menu(cx));
+                            r_tree.update(cx, |r, cx| r.show_file_in_commit_tree(p_tree.clone(), cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            list.push(menu_divider(theme).into_any_element());
+
+            // 复制相对路径
+            let (r_cp, o_cp, p_cp) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-cf-copy-rel",
+                    "复制相对路径",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(p_cp.clone()));
+                        r_cp.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制路径：{p_cp}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 复制完整路径
+            let full_path = repo_root
+                .join(path.replace('/', "\\"))
+                .display()
+                .to_string();
+            let (r_cf, o_cf) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-cf-copy-full",
+                    "复制完整路径",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cf.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+                        r_cf.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制完整路径：{full_path}"),
+                                cx,
+                            );
+                        });
                     },
                 )
                 .into_any_element(),

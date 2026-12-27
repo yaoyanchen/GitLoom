@@ -17,7 +17,7 @@ use crate::git::types::{
 use crate::state::repo_state::{DetailTab, RepoState, StatusBannerKind};
 use crate::ui::avatar::render_author_avatar;
 use crate::ui::commit_graph::render_ref_badge;
-use crate::ui::context_menu::{ConfirmModalKind, UiOverlayState};
+use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::syntax::{
     build_styled_line, compute_intraline_diff, detect_language, find_search_matches,
 };
@@ -93,6 +93,7 @@ fn render_details_tab(
     detail: &CommitDetail,
     refs: &[RefBadge],
     repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -348,6 +349,9 @@ fn render_details_tab(
                 .children(detail.files.iter().enumerate().map(|(idx, f)| {
                     let (badge_txt, badge_bg, badge_fg) = file_kind_badge(f.kind, is_dark);
                     let repo_open = repo.clone();
+                    let overlay_ctx = overlay.clone();
+                    let ctx_path = f.path.clone();
+                    let ctx_oid = detail.oid.clone();
                     h_flex()
                         .id(("detail-file-row", idx))
                         .w_full()
@@ -360,6 +364,23 @@ fn render_details_tab(
                         .hover(|h| h.bg(theme.secondary))
                         .on_click(move |_, _, cx| {
                             repo_open.update(cx, |r, cx| r.open_file_diff(idx, cx));
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                            cx.stop_propagation();
+                            let pos = event.position;
+                            let path = ctx_path.clone();
+                            let oid = ctx_oid.clone();
+                            overlay_ctx.update(cx, |o, cx| {
+                                o.open_menu(
+                                    ContextMenuKind::CommitFile {
+                                        position: pos,
+                                        path,
+                                        commit_oid: oid,
+                                        in_file_tree: false,
+                                    },
+                                    cx,
+                                );
+                            });
                         })
                         .child(
                             div()
@@ -1533,7 +1554,9 @@ fn render_file_tree_tab(
     preview: Option<&FilePreviewContent>,
     is_loading_tree: bool,
     is_loading_preview: bool,
+    commit_oid: &str,
     repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1670,10 +1693,35 @@ fn render_file_tree_tab(
                                     .when(!is_sel, |el| {
                                         el.hover(|h| h.bg(theme.secondary.opacity(0.7)))
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        repo_sel.update(cx, |r, cx| {
-                                            r.select_tree_file(full_path.clone(), cx);
-                                        });
+                                    .on_click({
+                                        let full_path = full_path.clone();
+                                        move |_, _, cx| {
+                                            repo_sel.update(cx, |r, cx| {
+                                                r.select_tree_file(full_path.clone(), cx);
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let overlay_ctx = overlay.clone();
+                                        let ctx_path = full_path.clone();
+                                        let ctx_oid = commit_oid.to_string();
+                                        move |event, _, cx| {
+                                            cx.stop_propagation();
+                                            let pos = event.position;
+                                            let path = ctx_path.clone();
+                                            let oid = ctx_oid.clone();
+                                            overlay_ctx.update(cx, |o, cx| {
+                                                o.open_menu(
+                                                    ContextMenuKind::CommitFile {
+                                                        position: pos,
+                                                        path,
+                                                        commit_oid: oid,
+                                                        in_file_tree: true,
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                     })
                                     .child(
                                         Icon::new(IconName::File)
@@ -1884,6 +1932,7 @@ fn render_file_tree_tab(
 
 pub fn render_diff_view(
     repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
     diff_search_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
@@ -2035,7 +2084,7 @@ pub fn render_diff_view(
                 })
                 .into_any_element(),
             Some(d) => match detail_tab {
-                DetailTab::Details => render_details_tab(d, &refs, repo, cx),
+                DetailTab::Details => render_details_tab(d, &refs, repo, overlay, cx),
                 DetailTab::Changes => h_flex()
                     .size_full()
                     .child(
@@ -2054,6 +2103,9 @@ pub fn render_diff_view(
                                     file_kind_badge(f.kind, is_dark);
                                 let is_active = idx == selected_file_idx;
                                 let repo_file = repo.clone();
+                                let overlay_ctx = overlay.clone();
+                                let ctx_path = f.path.clone();
+                                let ctx_oid = d.oid.clone();
                                 h_flex()
                                     .id(("diff-file-item", idx))
                                     .w_full()
@@ -2072,6 +2124,23 @@ pub fn render_diff_view(
                                     })
                                     .on_click(move |_, _, cx| {
                                         repo_file.update(cx, |r, cx| r.select_file(idx, cx));
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                        cx.stop_propagation();
+                                        let pos = event.position;
+                                        let path = ctx_path.clone();
+                                        let oid = ctx_oid.clone();
+                                        overlay_ctx.update(cx, |o, cx| {
+                                            o.open_menu(
+                                                ContextMenuKind::CommitFile {
+                                                    position: pos,
+                                                    path,
+                                                    commit_oid: oid,
+                                                    in_file_tree: false,
+                                                },
+                                                cx,
+                                            );
+                                        });
                                     })
                                     .child(
                                         div()
@@ -2268,7 +2337,9 @@ pub fn render_diff_view(
                     selected_tree_preview.as_ref(),
                     is_loading_tree,
                     is_loading_tree_preview,
+                    &d.oid,
                     repo,
+                    overlay,
                     cx,
                 ),
             },

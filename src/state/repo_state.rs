@@ -919,6 +919,19 @@ impl RepoState {
         }
     }
 
+    pub fn run_open_file_in_default_app(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        match cli::open_file_in_default_app(&self.repo_path, &rel_path) {
+            Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("{err}"), cx),
+        }
+    }
+
+    /// 切换到提交详情的「文件树」标签并定位预览指定文件
+    pub fn show_file_in_commit_tree(&mut self, file_path: String, cx: &mut Context<Self>) {
+        self.set_detail_tab(DetailTab::FileTree, cx);
+        self.select_tree_file(file_path, cx);
+    }
+
     pub fn run_open_in_terminal(&mut self, cx: &mut Context<Self>) {
         match cli::open_in_terminal(&self.repo_path) {
             Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),

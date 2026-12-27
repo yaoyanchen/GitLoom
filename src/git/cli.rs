@@ -602,6 +602,24 @@ pub fn reveal_in_explorer(repo_path: &Path, rel_path: &str) -> Result<String> {
     Ok(format!("已在资源管理器中打开 {}", full_path.display()))
 }
 
+/// 使用系统默认关联程序打开仓库工作区中的指定文件
+pub fn open_file_in_default_app(repo_path: &Path, rel_path: &str) -> Result<String> {
+    let full_path_text = explorer_full_path(repo_path, rel_path);
+    let full_path = PathBuf::from(&full_path_text);
+    if !full_path.exists() {
+        bail!("工作区中找不到文件（可能已被删除或重命名）：{rel_path}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &full_path_text]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .with_context(|| format!("使用默认程序打开文件失败：{rel_path}"))?;
+    }
+    Ok(format!("已打开文件 {rel_path}"))
+}
+
 pub fn open_in_terminal(repo_path: &Path) -> Result<String> {
     let root = normalize_explorer_path(&repo_path.to_string_lossy());
     #[cfg(target_os = "windows")]

@@ -1312,6 +1312,7 @@ impl Render for WorkspaceView {
                                             .size_range(px(200.0)..px(900.0))
                                             .child(render_diff_view(
                                                 &repo,
+                                                &self.overlay,
                                                 &self.diff_search_input,
                                                 cx,
                                             )),
