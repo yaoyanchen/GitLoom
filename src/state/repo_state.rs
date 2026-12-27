@@ -59,7 +59,35 @@ struct RepoSnapshot {
     remotes: Vec<String>,
     commits: Vec<CommitSummary>,
     graph_rows: Vec<GraphRow>,
+    head_oid: Option<String>,
+    head_ancestors: HashSet<String>,
     working_tree: WorkingTreeStatus,
+}
+
+/// 从当前 HEAD 出发沿 parent 边收集所有可达祖先提交 OID，用于区分当前分支历史与其他分支提交
+pub fn compute_head_ancestors(commits: &[CommitSummary], head_oid: Option<&str>) -> HashSet<String> {
+    let Some(start) = head_oid.filter(|s| !s.is_empty()) else {
+        return HashSet::new();
+    };
+    let by_oid: std::collections::HashMap<&str, &CommitSummary> = commits
+        .iter()
+        .map(|c| (c.oid.as_str(), c))
+        .collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<&str> = vec![start];
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid.to_string()) {
+            continue;
+        }
+        if let Some(commit) = by_oid.get(oid) {
+            for parent in &commit.parents {
+                if !visited.contains(parent.as_str()) {
+                    stack.push(parent.as_str());
+                }
+            }
+        }
+    }
+    visited
 }
 
 pub struct RepoState {
@@ -75,6 +103,8 @@ pub struct RepoState {
     pub remotes: Vec<String>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
+    pub head_oid: Option<String>,
+    pub head_ancestors: HashSet<String>,
     pub search_query: String,
     pub branch_filter: String,
     pub collapsed_groups: HashSet<String>,
@@ -91,6 +121,7 @@ pub struct RepoState {
     pub last_error: Option<String>,
     pub status_banner: Option<StatusBanner>,
     banner_seq: u64,
+    pending_jump_to_head: bool,
     pub list_scroll_handle: UniformListScrollHandle,
     _load_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
@@ -116,6 +147,8 @@ impl RepoState {
             remotes: Vec::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
+            head_oid: None,
+            head_ancestors: HashSet::new(),
             search_query: String::new(),
             branch_filter: String::new(),
             collapsed_groups: HashSet::new(),
@@ -132,6 +165,7 @@ impl RepoState {
             last_error: None,
             status_banner: None,
             banner_seq: 0,
+            pending_jump_to_head: false,
             list_scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
             _diff_task: None,
@@ -259,6 +293,17 @@ impl RepoState {
                     };
                     let commits = reader.load_commits(branch_ref, MAX_COMMITS_LIMIT)?;
                     let graph_rows = compute_graph_rows(&commits);
+                    let head_oid = branches
+                        .iter()
+                        .find(|b| !b.is_remote && b.is_head)
+                        .map(|b| b.target_oid.clone())
+                        .or_else(|| {
+                            commits
+                                .iter()
+                                .find(|c| c.refs.iter().any(|r| r.is_head))
+                                .map(|c| c.oid.clone())
+                        });
+                    let head_ancestors = compute_head_ancestors(&commits, head_oid.as_deref());
                     let working_tree = reader.load_working_tree_status()?;
                     Ok(RepoSnapshot {
                         branches,
@@ -266,6 +311,8 @@ impl RepoState {
                         remotes,
                         commits,
                         graph_rows,
+                        head_oid,
+                        head_ancestors,
                         working_tree,
                     })
                 })
@@ -280,6 +327,8 @@ impl RepoState {
                         state.remotes = snapshot.remotes;
                         state.commits = snapshot.commits;
                         state.graph_rows = snapshot.graph_rows;
+                        state.head_oid = snapshot.head_oid;
+                        state.head_ancestors = snapshot.head_ancestors;
                         state.working_tree = snapshot.working_tree;
                         state.last_error = None;
                         state.recompute_filtered_indices();
@@ -287,16 +336,31 @@ impl RepoState {
                         // 后台按去重邮箱预取真实头像
                         state.trigger_avatar_prefetch(cx);
 
-                        let next_oid = state
-                            .selected_commit
-                            .clone()
-                            .filter(|oid| state.commits.iter().any(|c| &c.oid == oid))
-                            .or_else(|| state.commits.first().map(|c| c.oid.clone()));
-                        if let Some(oid) = next_oid {
-                            state.select_commit(oid, cx);
+                        let should_jump_to_head = state.pending_jump_to_head;
+                        state.pending_jump_to_head = false;
+
+                        if should_jump_to_head
+                            && let Some(head_oid) = state.head_oid.clone()
+                        {
+                            state.jump_to_oid(head_oid, cx);
                         } else {
-                            state.selected_commit = None;
-                            state.selected_diff = None;
+                            let next_oid = state
+                                .selected_commit
+                                .clone()
+                                .filter(|oid| state.commits.iter().any(|c| &c.oid == oid))
+                                .or_else(|| {
+                                    state
+                                        .head_oid
+                                        .clone()
+                                        .filter(|oid| state.commits.iter().any(|c| &c.oid == oid))
+                                })
+                                .or_else(|| state.commits.first().map(|c| c.oid.clone()));
+                            if let Some(oid) = next_oid {
+                                state.select_commit(oid, cx);
+                            } else {
+                                state.selected_commit = None;
+                                state.selected_diff = None;
+                            }
                         }
 
                         // 若当前在「本地更改」视图，同步刷新选中的工作区文件 Diff
@@ -494,6 +558,7 @@ impl RepoState {
                         state.reload(cx);
                     }
                     Err(err) => {
+                        state.pending_jump_to_head = false;
                         state.show_feedback(
                             StatusBannerKind::Error,
                             format!("{label}失败：{err}"),
@@ -510,13 +575,40 @@ impl RepoState {
         self.run_git_action("抓取 (Fetch)", cx, |p| cli::fetch(&p));
     }
 
-    pub fn run_pull(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("拉取 (Pull)", cx, |p| cli::pull(&p));
+    pub fn run_fetch_with_options(
+        &mut self,
+        remote: Option<String>,
+        fetch_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if fetch_all {
+            "抓取全部远端 (Fetch All)".to_string()
+        } else if let Some(ref r) = remote {
+            format!("从 {r} 抓取 (Fetch)")
+        } else {
+            "抓取 (Fetch)".to_string()
+        };
+        self.run_git_action(label, cx, move |p| {
+            cli::fetch_with_options(&p, remote.as_deref(), fetch_all)
+        });
     }
 
-    pub fn run_pull_remote_branch(&mut self, remote: String, branch: String, cx: &mut Context<Self>) {
-        let label = format!("拉取 {remote}/{branch}");
-        self.run_git_action(label, cx, move |p| cli::pull_remote_branch(&p, &remote, &branch));
+    pub fn run_pull_with_options(
+        &mut self,
+        remote: String,
+        remote_branch: String,
+        rebase: bool,
+        autostash: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if rebase {
+            format!("变基拉取 {remote}/{remote_branch}")
+        } else {
+            format!("拉取 {remote}/{remote_branch}")
+        };
+        self.run_git_action(label, cx, move |p| {
+            cli::pull_with_options(&p, &remote, &remote_branch, rebase, autostash)
+        });
     }
 
     pub fn run_push_with_options(
@@ -609,6 +701,7 @@ impl RepoState {
     }
 
     pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
         let label = format!("检出分支 {branch}");
         self.run_git_action(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
     }
@@ -619,6 +712,7 @@ impl RepoState {
         start_point: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_jump_to_head = true;
         let label = format!("新建分支 {name}");
         self.run_git_action(label, cx, move |p| {
             cli::create_branch(&p, &name, start_point.as_deref())
@@ -628,6 +722,18 @@ impl RepoState {
     pub fn run_delete_branch(&mut self, name: String, force: bool, cx: &mut Context<Self>) {
         let label = format!("删除分支 {name}");
         self.run_git_action(label, cx, move |p| cli::delete_branch(&p, &name, force));
+    }
+
+    pub fn run_delete_remote_branch(
+        &mut self,
+        remote: String,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("删除远端分支 {remote}/{branch}");
+        self.run_git_action(label, cx, move |p| {
+            cli::delete_remote_branch(&p, &remote, &branch)
+        });
     }
 
     pub fn run_rename_branch(&mut self, old_name: String, new_name: String, cx: &mut Context<Self>) {
@@ -683,6 +789,7 @@ impl RepoState {
     }
 
     pub fn run_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
         let short: String = oid.chars().take(7).collect();
         let label = format!("检出提交 {short}");
         self.run_git_action(label, cx, move |p| cli::checkout_commit(&p, &oid));
@@ -817,5 +924,42 @@ impl RepoState {
                 matched.then_some(idx)
             })
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_head_ancestors;
+    use crate::git::types::CommitSummary;
+
+    fn commit(oid: &str, parents: &[&str]) -> CommitSummary {
+        CommitSummary {
+            oid: oid.to_string(),
+            short_oid: oid.chars().take(7).collect(),
+            summary: oid.to_string(),
+            author: "tester".to_string(),
+            author_email: "tester@example.com".to_string(),
+            timestamp: 0,
+            parents: parents.iter().map(|s| s.to_string()).collect(),
+            refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_compute_head_ancestors_excludes_other_branches() {
+        // DAG:
+        // c_other -> c_base
+        // c_head  -> c_mid -> c_base
+        let commits = vec![
+            commit("c_other", &["c_base"]),
+            commit("c_head", &["c_mid"]),
+            commit("c_mid", &["c_base"]),
+            commit("c_base", &[]),
+        ];
+        let ancestors = compute_head_ancestors(&commits, Some("c_head"));
+        assert!(ancestors.contains("c_head"));
+        assert!(ancestors.contains("c_mid"));
+        assert!(ancestors.contains("c_base"));
+        assert!(!ancestors.contains("c_other"));
     }
 }

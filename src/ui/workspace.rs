@@ -16,6 +16,8 @@ use crate::ui::context_menu::{
     render_input_modal_overlay, submit_input_modal,
 };
 use crate::ui::diff_view::render_diff_view;
+use crate::ui::fetch_dialog::render_fetch_dialog_overlay;
+use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::render_push_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
@@ -169,6 +171,12 @@ impl Render for WorkspaceView {
         let confirm_el = active_repo
             .as_ref()
             .and_then(|repo| render_confirm_modal_overlay(&self.overlay, repo, cx));
+        let fetch_el = active_repo
+            .as_ref()
+            .and_then(|repo| render_fetch_dialog_overlay(&self.overlay, repo, cx));
+        let pull_el = active_repo
+            .as_ref()
+            .and_then(|repo| render_pull_dialog_overlay(&self.overlay, repo, cx));
         let push_el = active_repo
             .as_ref()
             .and_then(|repo| render_push_dialog_overlay(&self.overlay, repo, cx));
@@ -247,6 +255,16 @@ impl Render for WorkspaceView {
                             window,
                             cx,
                         );
+                    });
+                    return;
+                }
+                if ctrl && mods.shift && key.eq_ignore_ascii_case("l") {
+                    let (branches, remotes) = {
+                        let r = repo.read(cx);
+                        (r.branches.clone(), r.remotes.clone())
+                    };
+                    overlay_kb.update(cx, |o, cx| {
+                        o.open_pull_dialog(PullDialogState::new(branches, remotes, None, None), cx);
                     });
                     return;
                 }
@@ -430,6 +448,8 @@ impl Render for WorkspaceView {
             .when_some(context_menu_el, |root, menu| root.child(menu))
             .when_some(modal_el, |root, modal| root.child(modal))
             .when_some(confirm_el, |root, confirm| root.child(confirm))
+            .when_some(fetch_el, |root, fetch| root.child(fetch))
+            .when_some(pull_el, |root, pull| root.child(pull))
             .when_some(push_el, |root, push| root.child(push))
     }
 }

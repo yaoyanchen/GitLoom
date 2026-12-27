@@ -7,6 +7,8 @@ use gpui_kit::*;
 
 use crate::git::types::BranchInfo;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
+use crate::ui::fetch_dialog::FetchDialogState;
+use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 
 #[derive(Clone, Debug)]
@@ -80,6 +82,11 @@ pub enum ConfirmModalKind {
     DeleteBranch {
         branch_name: String,
     },
+    DeleteRemoteBranch {
+        remote: String,
+        branch: String,
+        full_name: String,
+    },
     DeleteTag {
         tag_name: String,
     },
@@ -90,12 +97,14 @@ pub enum ConfirmModalKind {
     },
 }
 
-/// 统一管理全局右键菜单、轻量级输入弹窗与危险操作二次确认弹窗
+/// 统一管理全局右键菜单、轻量级输入弹窗、二次确认弹窗及 Fetch/Pull/Push 弹窗
 #[derive(Default)]
 pub struct UiOverlayState {
     pub menu: Option<ContextMenuKind>,
     pub modal: Option<InputModalKind>,
     pub confirm: Option<ConfirmModalKind>,
+    pub fetch: Option<FetchDialogState>,
+    pub pull: Option<PullDialogState>,
     pub push: Option<PushDialogState>,
 }
 
@@ -104,6 +113,8 @@ impl UiOverlayState {
         self.menu.is_some()
             || self.modal.is_some()
             || self.confirm.is_some()
+            || self.fetch.is_some()
+            || self.pull.is_some()
             || self.push.is_some()
     }
 
@@ -129,6 +140,8 @@ impl UiOverlayState {
     ) {
         self.menu = None;
         self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
         self.push = None;
         self.modal = Some(modal);
         modal_input.update(cx, |input, cx| {
@@ -148,6 +161,8 @@ impl UiOverlayState {
     pub fn open_confirm(&mut self, confirm: ConfirmModalKind, cx: &mut Context<Self>) {
         self.menu = None;
         self.modal = None;
+        self.fetch = None;
+        self.pull = None;
         self.push = None;
         self.confirm = Some(confirm);
         cx.notify();
@@ -160,10 +175,46 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_fetch_dialog(&mut self, fetch: FetchDialogState, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.pull = None;
+        self.push = None;
+        self.fetch = Some(fetch);
+        cx.notify();
+    }
+
+    pub fn close_fetch(&mut self, cx: &mut Context<Self>) {
+        if self.fetch.is_some() {
+            self.fetch = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_pull_dialog(&mut self, pull: PullDialogState, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.fetch = None;
+        self.push = None;
+        self.pull = Some(pull);
+        cx.notify();
+    }
+
+    pub fn close_pull(&mut self, cx: &mut Context<Self>) {
+        if self.pull.is_some() {
+            self.pull = None;
+            cx.notify();
+        }
+    }
+
     pub fn open_push_dialog(&mut self, push: PushDialogState, cx: &mut Context<Self>) {
         self.menu = None;
         self.modal = None;
         self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
         self.push = Some(push);
         cx.notify();
     }
@@ -180,6 +231,8 @@ impl UiOverlayState {
             self.menu = None;
             self.modal = None;
             self.confirm = None;
+            self.fetch = None;
+            self.pull = None;
             self.push = None;
             cx.notify();
         }
@@ -290,9 +343,9 @@ pub fn render_context_menu_overlay(
             current_branch,
         } => {
             let current_label = current_branch.clone().unwrap_or_else(|| "HEAD".to_string());
-            let (branches, remotes) = {
+            let (branches, remotes, head_oid) = {
                 let r = repo.read(cx);
-                (r.branches.clone(), r.remotes.clone())
+                (r.branches.clone(), r.remotes.clone(), r.head_oid.clone())
             };
             let (upstream_ref, remote_name, remote_branch) = resolve_branch_upstream_ref(
                 &branch_name,
@@ -301,6 +354,13 @@ pub fn render_context_menu_overlay(
                 &branches,
                 &remotes,
             );
+            let same_as_head = is_remote
+                && head_oid.as_deref().is_some_and(|h| {
+                    branches
+                        .iter()
+                        .find(|b| b.is_remote && b.name == branch_name)
+                        .is_some_and(|b| b.target_oid == h)
+                });
 
             let mut list: Vec<AnyElement> = Vec::new();
 
@@ -309,7 +369,11 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-checkout",
-                    "检出分支 (Checkout)...",
+                    if is_remote {
+                        "检出 (Checkout)..."
+                    } else {
+                        "检出分支 (Checkout)..."
+                    },
                     None,
                     is_head,
                     false,
@@ -324,25 +388,27 @@ pub fn render_context_menu_overlay(
 
             list.push(menu_divider(theme).into_any_element());
 
-            // 快进到远端
-            let (r2, o2, up2) = (repo.clone(), overlay.clone(), upstream_ref.clone());
-            list.push(
-                menu_item(
-                    "ctx-branch-ff",
-                    format!("快进到 '{upstream_ref}'"),
-                    None,
-                    false,
-                    false,
-                    theme,
-                    move |_, _, cx| {
-                        o2.update(cx, |s, cx| s.close_menu(cx));
-                        r2.update(cx, |r, cx| r.run_fast_forward(up2.clone(), cx));
-                    },
-                )
-                .into_any_element(),
-            );
+            if !is_remote {
+                // 快进到远端（仅本地分支）
+                let (r2, o2, up2) = (repo.clone(), overlay.clone(), upstream_ref.clone());
+                list.push(
+                    menu_item(
+                        "ctx-branch-ff",
+                        format!("快进到 '{upstream_ref}'"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o2.update(cx, |s, cx| s.close_menu(cx));
+                            r2.update(cx, |r, cx| r.run_fast_forward(up2.clone(), cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
-            // 拉取远端分支
+            // 拉取远端分支（弹出 Pull 弹窗并预填当前远端与分支）
             let (r3, o3, rn3, rb3) = (
                 repo.clone(),
                 overlay.clone(),
@@ -352,56 +418,65 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-pull",
-                    format!("拉取 '{upstream_ref}'..."),
-                    None,
+                    if is_remote {
+                        format!("拉取到 '{current_label}'...")
+                    } else {
+                        format!("拉取 '{upstream_ref}'...")
+                    },
+                    if is_remote { Some("Ctrl+Shift+L") } else { None },
                     false,
                     false,
                     theme,
                     move |_, _, cx| {
-                        o3.update(cx, |s, cx| s.close_menu(cx));
-                        r3.update(cx, |r, cx| {
-                            r.run_pull_remote_branch(rn3.clone(), rb3.clone(), cx)
-                        });
+                        let (branches, remotes) = {
+                            let r = r3.read(cx);
+                            (r.branches.clone(), r.remotes.clone())
+                        };
+                        let dialog = PullDialogState::new(
+                            branches,
+                            remotes,
+                            Some(rn3.clone()),
+                            Some(rb3.clone()),
+                        );
+                        o3.update(cx, |s, cx| s.open_pull_dialog(dialog, cx));
                     },
                 )
                 .into_any_element(),
             );
 
-            // 推送到远端
-            let (r4, o4, rn4, bn4) = (
-                repo.clone(),
-                overlay.clone(),
-                remote_name.clone(),
-                if is_remote {
-                    remote_branch.clone()
-                } else {
-                    branch_name.clone()
-                },
-            );
-            list.push(
-                menu_item(
-                    "ctx-branch-push",
-                    format!("推送到 '{remote_name}'..."),
-                    None,
-                    is_remote,
-                    false,
-                    theme,
-                    move |_, _, cx| {
-                        let (branches, remotes) = {
-                            let r = r4.read(cx);
-                            (r.branches.clone(), r.remotes.clone())
-                        };
-                        let dialog = PushDialogState::new(
-                            branches,
-                            remotes,
-                            Some(bn4.clone()),
-                            Some(rn4.clone()),
-                        );
-                        o4.update(cx, |s, cx| s.open_push_dialog(dialog, cx));
-                    },
-                )
-                .into_any_element(),
-            );
+            if !is_remote {
+                // 推送到远端（仅本地分支）
+                let (r4, o4, rn4, bn4) = (
+                    repo.clone(),
+                    overlay.clone(),
+                    remote_name.clone(),
+                    branch_name.clone(),
+                );
+                list.push(
+                    menu_item(
+                        "ctx-branch-push",
+                        format!("推送到 '{remote_name}'..."),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            let (branches, remotes) = {
+                                let r = r4.read(cx);
+                                (r.branches.clone(), r.remotes.clone())
+                            };
+                            let dialog = PushDialogState::new(
+                                branches,
+                                remotes,
+                                Some(bn4.clone()),
+                                Some(rn4.clone()),
+                            );
+                            o4.update(cx, |s, cx| s.open_push_dialog(dialog, cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
             list.push(menu_divider(theme).into_any_element());
 
@@ -412,7 +487,7 @@ pub fn render_context_menu_overlay(
                     "ctx-branch-merge",
                     format!("合并到 '{current_label}'..."),
                     None,
-                    is_head,
+                    is_head || same_as_head,
                     false,
                     theme,
                     move |_, _, cx| {
@@ -428,9 +503,9 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-rebase",
-                    format!("将 '{current_label}' 变基到此分支..."),
+                    format!("将 '{current_label}' 变基到 '{branch_name}'..."),
                     None,
-                    is_head,
+                    is_head || same_as_head,
                     false,
                     theme,
                     move |_, _, cx| {
@@ -501,56 +576,89 @@ pub fn render_context_menu_overlay(
 
             list.push(menu_divider(theme).into_any_element());
 
-            // 重命名（仅本地分支）
-            let (o9, mi9, bn9) = (overlay.clone(), modal_input.clone(), branch_name.clone());
-            list.push(
-                menu_item(
-                    "ctx-branch-rename",
-                    "重命名...",
-                    Some("F2"),
-                    is_remote,
-                    false,
-                    theme,
-                    move |_, window, cx| {
-                        o9.update(cx, |s, cx| {
-                            s.open_modal(
-                                InputModalKind::RenameBranch {
-                                    old_name: bn9.clone(),
-                                },
-                                &bn9,
-                                &mi9,
-                                window,
-                                cx,
-                            );
-                        });
-                    },
-                )
-                .into_any_element(),
-            );
+            if !is_remote {
+                // 重命名（仅本地分支）
+                let (o9, mi9, bn9) = (overlay.clone(), modal_input.clone(), branch_name.clone());
+                list.push(
+                    menu_item(
+                        "ctx-branch-rename",
+                        "重命名...",
+                        Some("F2"),
+                        false,
+                        false,
+                        theme,
+                        move |_, window, cx| {
+                            o9.update(cx, |s, cx| {
+                                s.open_modal(
+                                    InputModalKind::RenameBranch {
+                                        old_name: bn9.clone(),
+                                    },
+                                    &bn9,
+                                    &mi9,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
 
-            // 删除分支（非 HEAD 本地分支，弹二次确认防误删）
-            let (o10, bn10) = (overlay.clone(), branch_name.clone());
-            list.push(
-                menu_item(
-                    "ctx-branch-delete",
-                    "删除分支...",
-                    Some("Delete"),
-                    is_head || is_remote,
-                    true,
-                    theme,
-                    move |_, _, cx| {
-                        o10.update(cx, |s, cx| {
-                            s.open_confirm(
-                                ConfirmModalKind::DeleteBranch {
-                                    branch_name: bn10.clone(),
-                                },
-                                cx,
-                            );
-                        });
-                    },
-                )
-                .into_any_element(),
-            );
+                // 删除本地分支（非 HEAD，弹二次确认防误删）
+                let (o10, bn10) = (overlay.clone(), branch_name.clone());
+                list.push(
+                    menu_item(
+                        "ctx-branch-delete",
+                        "删除分支...",
+                        Some("Delete"),
+                        is_head,
+                        true,
+                        theme,
+                        move |_, _, cx| {
+                            o10.update(cx, |s, cx| {
+                                s.open_confirm(
+                                    ConfirmModalKind::DeleteBranch {
+                                        branch_name: bn10.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            } else {
+                // 删除远端分支（弹二次确认防误删）
+                let (o10, rn10, rb10, full10) = (
+                    overlay.clone(),
+                    remote_name.clone(),
+                    remote_branch.clone(),
+                    branch_name.clone(),
+                );
+                list.push(
+                    menu_item(
+                        "ctx-branch-delete-remote",
+                        "删除远端分支...",
+                        Some("Delete"),
+                        false,
+                        true,
+                        theme,
+                        move |_, _, cx| {
+                            o10.update(cx, |s, cx| {
+                                s.open_confirm(
+                                    ConfirmModalKind::DeleteRemoteBranch {
+                                        remote: rn10.clone(),
+                                        branch: rb10.clone(),
+                                        full_name: full10.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
             list.push(menu_divider(theme).into_any_element());
 
@@ -1650,6 +1758,11 @@ pub fn render_confirm_modal_overlay(
             format!("确定删除本地分支「{branch_name}」吗？"),
             "删除分支",
         ),
+        ConfirmModalKind::DeleteRemoteBranch { full_name, .. } => (
+            "确认删除远端分支",
+            format!("确定删除远端分支「{full_name}」吗？此操作将直接删除远程仓库上的分支。"),
+            "删除远端分支",
+        ),
         ConfirmModalKind::DeleteTag { tag_name } => (
             "确认删除本地标签",
             format!("确定删除本地标签「{tag_name}」吗？"),
@@ -1757,6 +1870,17 @@ pub fn render_confirm_modal_overlay(
                                                 let b = branch_name.clone();
                                                 repo_ok.update(cx, |r, cx| {
                                                     r.run_delete_branch(b, false, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DeleteRemoteBranch {
+                                                remote,
+                                                branch,
+                                                ..
+                                            } => {
+                                                let r_name = remote.clone();
+                                                let b_name = branch.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_delete_remote_branch(r_name, b_name, cx)
                                                 });
                                             }
                                             ConfirmModalKind::DeleteTag { tag_name } => {

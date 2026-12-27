@@ -42,16 +42,53 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
     }
 }
 
+fn fetch_args(remote: Option<&str>, fetch_all: bool) -> Vec<String> {
+    if fetch_all {
+        vec!["fetch".to_string(), "--all".to_string(), "--prune".to_string()]
+    } else if let Some(remote) = remote.map(str::trim).filter(|r| !r.is_empty()) {
+        vec!["fetch".to_string(), "--prune".to_string(), remote.to_string()]
+    } else {
+        vec!["fetch".to_string(), "--all".to_string(), "--prune".to_string()]
+    }
+}
+
 pub fn fetch(repo_path: &Path) -> Result<String> {
-    run_git(repo_path, &["fetch", "--all", "--prune"])
+    fetch_with_options(repo_path, None, true)
 }
 
-pub fn pull(repo_path: &Path) -> Result<String> {
-    run_git(repo_path, &["pull"])
+pub fn fetch_with_options(
+    repo_path: &Path,
+    remote: Option<&str>,
+    fetch_all: bool,
+) -> Result<String> {
+    let args = fetch_args(remote, fetch_all);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(repo_path, &arg_refs)
 }
 
-pub fn pull_remote_branch(repo_path: &Path, remote: &str, branch: &str) -> Result<String> {
-    run_git(repo_path, &["pull", remote, branch])
+fn pull_args(remote: &str, remote_branch: &str, rebase: bool, autostash: bool) -> Vec<String> {
+    let mut args = vec!["pull".to_string()];
+    if rebase {
+        args.push("--rebase".to_string());
+    }
+    if autostash {
+        args.push("--autostash".to_string());
+    }
+    args.push(remote.to_string());
+    args.push(remote_branch.to_string());
+    args
+}
+
+pub fn pull_with_options(
+    repo_path: &Path,
+    remote: &str,
+    remote_branch: &str,
+    rebase: bool,
+    autostash: bool,
+) -> Result<String> {
+    let args = pull_args(remote, remote_branch, rebase, autostash);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(repo_path, &arg_refs)
 }
 
 fn push_args(
@@ -355,6 +392,21 @@ pub fn delete_branch(repo_path: &Path, name: &str, force: bool) -> Result<String
     run_git(repo_path, &["branch", flag, name])
 }
 
+fn delete_remote_branch_args(remote: &str, branch: &str) -> Vec<String> {
+    vec![
+        "push".to_string(),
+        remote.to_string(),
+        "--delete".to_string(),
+        branch.to_string(),
+    ]
+}
+
+pub fn delete_remote_branch(repo_path: &Path, remote: &str, branch: &str) -> Result<String> {
+    let args = delete_remote_branch_args(remote, branch);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(repo_path, &arg_refs)
+}
+
 pub fn rename_branch(repo_path: &Path, old_name: &str, new_name: &str) -> Result<String> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
@@ -422,7 +474,10 @@ pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::{explorer_full_path, explorer_select_arg, push_args};
+    use super::{
+        delete_remote_branch_args, explorer_full_path, explorer_select_arg, fetch_args, pull_args,
+        push_args,
+    };
     use std::path::Path;
 
     #[test]
@@ -464,6 +519,43 @@ mod tests {
                 "upstream",
                 "main:trunk"
             ]
+        );
+    }
+
+    #[test]
+    fn test_fetch_args_single_remote_and_all() {
+        assert_eq!(
+            fetch_args(Some("origin"), false),
+            vec!["fetch", "--prune", "origin"]
+        );
+        assert_eq!(
+            fetch_args(Some("origin"), true),
+            vec!["fetch", "--all", "--prune"]
+        );
+        assert_eq!(fetch_args(None, false), vec!["fetch", "--all", "--prune"]);
+    }
+
+    #[test]
+    fn test_pull_args_with_rebase_and_autostash() {
+        assert_eq!(
+            pull_args("origin", "master", false, false),
+            vec!["pull", "origin", "master"]
+        );
+        assert_eq!(
+            pull_args("origin", "master", true, true),
+            vec!["pull", "--rebase", "--autostash", "origin", "master"]
+        );
+        assert_eq!(
+            pull_args("upstream", "dev", false, true),
+            vec!["pull", "--autostash", "upstream", "dev"]
+        );
+    }
+
+    #[test]
+    fn test_delete_remote_branch_args() {
+        assert_eq!(
+            delete_remote_branch_args("origin", "feature/old"),
+            vec!["push", "origin", "--delete", "feature/old"]
         );
     }
 }

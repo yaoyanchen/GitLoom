@@ -316,10 +316,23 @@ pub fn render_commit_graph(
                                     .unwrap_or_default();
 
                                 let is_selected = selected_oid == Some(commit.oid.as_str());
+                                let is_head_ancestor = state.head_ancestors.is_empty()
+                                    || state.head_ancestors.contains(commit.oid.as_str());
+                                let is_dimmed = !is_head_ancestor;
                                 let row_bg = if is_selected {
                                     selected_bg
                                 } else {
                                     theme.background
+                                };
+                                let summary_color = if is_dimmed && !is_selected {
+                                    theme.muted_foreground.opacity(0.75)
+                                } else {
+                                    theme.foreground
+                                };
+                                let meta_color = if is_dimmed && !is_selected {
+                                    theme.muted_foreground.opacity(0.6)
+                                } else {
+                                    theme.muted_foreground
                                 };
                                 let repo_click = repo_for_list.clone();
                                 let repo_rclick = repo_for_list.clone();
@@ -380,19 +393,21 @@ pub fn render_commit_graph(
                                                 .items_center()
                                                 .gap(px(6.0))
                                                 .overflow_hidden()
-                                                .children(
-                                                    commit
-                                                        .refs
-                                                        .iter()
-                                                        .map(|b| render_ref_badge(b, is_dark)),
-                                                )
+                                                .children(commit.refs.iter().map(|b| {
+                                                    let el = render_ref_badge(b, is_dark);
+                                                    if is_dimmed && !is_selected {
+                                                        div().opacity(0.65).child(el)
+                                                    } else {
+                                                        div().child(el)
+                                                    }
+                                                }))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
                                                         .text_size(px(13.0))
-                                                        .text_color(theme.foreground)
+                                                        .text_color(summary_color)
                                                         .child(commit.summary.clone()),
                                                 ),
                                         )
@@ -404,18 +419,26 @@ pub fn render_commit_graph(
                                                 .items_center()
                                                 .gap(px(6.0))
                                                 .overflow_hidden()
-                                                .child(render_author_avatar(
-                                                    &commit.author,
-                                                    &commit.author_email,
-                                                    18.0,
-                                                ))
+                                                .child(if is_dimmed && !is_selected {
+                                                    div().opacity(0.65).child(render_author_avatar(
+                                                        &commit.author,
+                                                        &commit.author_email,
+                                                        18.0,
+                                                    ))
+                                                } else {
+                                                    div().child(render_author_avatar(
+                                                        &commit.author,
+                                                        &commit.author_email,
+                                                        18.0,
+                                                    ))
+                                                })
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
                                                         .text_size(px(12.5))
-                                                        .text_color(theme.muted_foreground)
+                                                        .text_color(meta_color)
                                                         .child(commit.author.clone()),
                                                 ),
                                         )
@@ -426,7 +449,7 @@ pub fn render_commit_graph(
                                                 .flex_none()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_size(px(12.0))
-                                                .text_color(theme.muted_foreground)
+                                                .text_color(meta_color)
                                                 .child(commit.short_oid.clone()),
                                         )
                                         .child(
@@ -435,7 +458,7 @@ pub fn render_commit_graph(
                                                 .w(px(132.0))
                                                 .flex_none()
                                                 .text_size(px(12.0))
-                                                .text_color(theme.muted_foreground)
+                                                .text_color(meta_color)
                                                 .child(time_str),
                                         ),
                                 );

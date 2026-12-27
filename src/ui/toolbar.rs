@@ -9,6 +9,8 @@ use crate::config::{AppThemeMode, TabPosition};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
 use crate::ui::context_menu::{InputModalKind, UiOverlayState};
+use crate::ui::fetch_dialog::FetchDialogState;
+use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::win_theme::sync_native_window_chrome;
 
@@ -282,6 +284,8 @@ pub fn render_toolbar(
     let repo_for_push = active_repo.clone();
     let repo_for_refresh = active_repo.clone();
     let overlay_for_branch = overlay.clone();
+    let overlay_for_fetch = overlay.clone();
+    let overlay_for_pull = overlay.clone();
     let overlay_for_push = overlay.clone();
     let modal_input_for_branch = modal_input.clone();
     let has_active_repo = active_repo.is_some();
@@ -303,10 +307,24 @@ pub fn render_toolbar(
                 .items_center()
                 .justify_between()
                 .child(
-                    // 左侧：高频 Git 图标+文字操作组（带领先/落后角标与即时反馈）
+                    // 左侧：工作区切换 + 高频 Git 图标+文字操作组（带领先/落后角标与即时反馈）
                     h_flex()
                         .items_center()
                         .gap(px(2.0))
+                        .child(toolbar_icon_btn(
+                            "btn-tab-pos-toggle",
+                            IconName::PanelLeft,
+                            "工作区",
+                            tab_position == TabPosition::Left,
+                            None,
+                            cx,
+                            move |_, _, cx| {
+                                app_for_tabs.update(cx, |s, cx| {
+                                    s.toggle_tab_position(cx);
+                                });
+                            },
+                        ))
+                        .child(div().w(px(1.0)).h(px(26.0)).mx(px(4.0)).bg(theme.border))
                         .child(toolbar_icon_btn(
                             "btn-fetch",
                             IconName::Download,
@@ -316,7 +334,16 @@ pub fn render_toolbar(
                             cx,
                             move |_, _, cx| {
                                 if let Some(repo) = &repo_for_fetch {
-                                    repo.update(cx, |r, cx| r.run_fetch(cx));
+                                    let (branches, remotes) = {
+                                        let r = repo.read(cx);
+                                        (r.branches.clone(), r.remotes.clone())
+                                    };
+                                    overlay_for_fetch.update(cx, |o, cx| {
+                                        o.open_fetch_dialog(
+                                            FetchDialogState::new(branches, remotes, None),
+                                            cx,
+                                        );
+                                    });
                                 }
                             },
                         ))
@@ -329,7 +356,16 @@ pub fn render_toolbar(
                             cx,
                             move |_, _, cx| {
                                 if let Some(repo) = &repo_for_pull {
-                                    repo.update(cx, |r, cx| r.run_pull(cx));
+                                    let (branches, remotes) = {
+                                        let r = repo.read(cx);
+                                        (r.branches.clone(), r.remotes.clone())
+                                    };
+                                    overlay_for_pull.update(cx, |o, cx| {
+                                        o.open_pull_dialog(
+                                            PullDialogState::new(branches, remotes, None, None),
+                                            cx,
+                                        );
+                                    });
                                 }
                             },
                         ))
@@ -436,7 +472,7 @@ pub fn render_toolbar(
                         }),
                 )
                 .child(
-                    // 右侧：搜索框 + 外观（深浅切换）+ 工作区（左/顶标签切换）
+                    // 右侧：搜索框 + 外观（深浅切换）
                     h_flex()
                         .items_center()
                         .gap(px(6.0))
@@ -454,19 +490,6 @@ pub fn render_toolbar(
                             move |_, window, cx| {
                                 let next = app_for_theme.update(cx, |s, cx| s.toggle_theme(cx));
                                 apply_tine_theme(next, Some(window), cx);
-                            },
-                        ))
-                        .child(toolbar_icon_btn(
-                            "btn-tab-pos-toggle",
-                            IconName::PanelLeft,
-                            "工作区",
-                            tab_position == TabPosition::Left,
-                            None,
-                            cx,
-                            move |_, _, cx| {
-                                app_for_tabs.update(cx, |s, cx| {
-                                    s.toggle_tab_position(cx);
-                                });
                             },
                         )),
                 ),
