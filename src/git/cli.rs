@@ -1124,6 +1124,48 @@ pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String
     run_git(repo_path, &["reset", flag, oid])
 }
 
+/// 高级搜索：按路径模式、差异内容（-S Pickaxe）或正则提交说明（--extended-regexp --grep）筛选匹配的提交 OID 列表
+pub fn search_commits_advanced(
+    repo_path: &Path,
+    path_filter: Option<&str>,
+    code_filter: Option<&str>,
+    grep_regex: Option<&str>,
+    max_count: usize,
+) -> Result<Vec<String>> {
+    let limit_arg = format!("-n{max_count}");
+    let mut args: Vec<String> = vec![
+        "log".to_string(),
+        "--all".to_string(),
+        limit_arg,
+        "--format=%H".to_string(),
+    ];
+    if let Some(pattern) = grep_regex.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--extended-regexp".to_string());
+        args.push("--regexp-ignore-case".to_string());
+        args.push(format!("--grep={pattern}"));
+    }
+    if let Some(code) = code_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("-S{code}"));
+    }
+    if let Some(path) = path_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".to_string());
+        // 若用户未写通配符或路径分隔符，自动包裹 * 以支持子串路径匹配
+        if path.contains('*') || path.contains('?') || path.contains('/') {
+            args.push(path.to_string());
+        } else {
+            args.push(format!("*{path}*"));
+        }
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_git(repo_path, &arg_refs)?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 7)
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

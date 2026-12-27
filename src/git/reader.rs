@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{
-    BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, Sort, Status,
-    StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
+    BlameOptions, BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository,
+    Sort, Status, StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
 };
 
 use crate::git::merge::{
@@ -12,10 +12,11 @@ use crate::git::merge::{
     parse_conflict_segments,
 };
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffHunk, DiffLine, DiffLoadOptions,
-    FileChangeKind, FilePreviewContent, ImageDiffData, ImageSide, RefBadge, RepoOperationState,
-    StashEntry, SubmoduleInfo, SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem,
-    WorkingTreeFile, WorkingTreeStatus, is_image_path,
+    BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget, DiffFile,
+    DiffHunk, DiffLine, DiffLoadOptions, FileChangeKind, FileHistoryEntry, FilePreviewContent,
+    ImageDiffData, ImageSide, RefBadge, ReflogEntryInfo, RepoOperationState, StashEntry,
+    SubmoduleInfo, SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem, WorkingTreeFile,
+    WorkingTreeStatus, is_image_path,
 };
 
 /// 基于 git2 (libgit2) 的只读仓库访问器
@@ -1067,6 +1068,303 @@ impl GitReader {
         }
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(list)
+    }
+
+    /// 读取单个文件的提交历史（从 HEAD 沿拓扑+时间顺序遍历，最多扫描 10000 条提交）
+    pub fn load_file_history(&self, path: &str, max_commits: usize) -> Result<Vec<FileHistoryEntry>> {
+        let norm = path.replace('\\', "/");
+        let target_path = Path::new(&norm);
+        let mut revwalk = self.repo.revwalk()?;
+        revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME)?;
+        if revwalk.push_head().is_err() {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::new();
+        let mut scanned = 0usize;
+        for oid_res in revwalk {
+            if entries.len() >= max_commits || scanned >= 10_000 {
+                break;
+            }
+            scanned += 1;
+            let Ok(oid) = oid_res else { continue };
+            let Ok(commit) = self.repo.find_commit(oid) else {
+                continue;
+            };
+            let Ok(tree) = commit.tree() else { continue };
+            let curr_id = tree.get_path(target_path).ok().map(|e| e.id());
+
+            let change_kind = if commit.parent_count() == 0 {
+                if curr_id.is_some() {
+                    Some(FileChangeKind::Added)
+                } else {
+                    None
+                }
+            } else if commit.parent_count() == 1 {
+                let prev_id = commit
+                    .parent(0)
+                    .ok()
+                    .and_then(|p| p.tree().ok())
+                    .and_then(|t| t.get_path(target_path).ok())
+                    .map(|e| e.id());
+                if curr_id != prev_id {
+                    Some(match (prev_id, curr_id) {
+                        (None, Some(_)) => FileChangeKind::Added,
+                        (Some(_), None) => FileChangeKind::Deleted,
+                        _ => FileChangeKind::Modified,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                // 合并提交仅当该文件与所有父提交均不同时记录（等价 git log 默认简化）
+                let mut differs_from_all = true;
+                let mut any_parent_had = false;
+                for i in 0..commit.parent_count() {
+                    let p_id = commit
+                        .parent(i)
+                        .ok()
+                        .and_then(|p| p.tree().ok())
+                        .and_then(|t| t.get_path(target_path).ok())
+                        .map(|e| e.id());
+                    if p_id.is_some() {
+                        any_parent_had = true;
+                    }
+                    if p_id == curr_id {
+                        differs_from_all = false;
+                        break;
+                    }
+                }
+                if differs_from_all {
+                    Some(match (any_parent_had, curr_id) {
+                        (false, Some(_)) => FileChangeKind::Added,
+                        (true, None) => FileChangeKind::Deleted,
+                        _ => FileChangeKind::Modified,
+                    })
+                } else {
+                    None
+                }
+            };
+
+            if let Some(kind) = change_kind {
+                let oid_str = oid.to_string();
+                let short_oid = oid_str.chars().take(7).collect();
+                let sig = commit.author();
+                entries.push(FileHistoryEntry {
+                    oid: oid_str,
+                    short_oid,
+                    author_name: sig.name().unwrap_or("Unknown").to_string(),
+                    author_email: sig.email().unwrap_or("").to_string(),
+                    timestamp: commit.time().seconds(),
+                    summary: commit.summary().unwrap_or("(无提交说明)").to_string(),
+                    change_kind: kind,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// 读取指定提交中单个文件的 Diff（用于文件历史视图右侧对比）
+    pub fn load_file_history_diff(
+        &self,
+        commit_oid: &str,
+        path: &str,
+        load_opts: DiffLoadOptions,
+    ) -> Result<Option<DiffFile>> {
+        let oid = Oid::from_str(commit_oid)
+            .with_context(|| format!("无效的 Commit Hash: {commit_oid}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let commit_tree = commit.tree()?;
+        let parent_tree = if commit.parent_count() > 0 {
+            Some(commit.parent(0)?.tree()?)
+        } else {
+            None
+        };
+
+        let norm = path.replace('\\', "/");
+        let mut diff_opts = DiffOptions::new();
+        diff_opts
+            .pathspec(&norm)
+            .context_lines(load_opts.context_lines);
+        if load_opts.ignore_whitespace {
+            diff_opts.ignore_whitespace(true);
+        }
+
+        let diff = self.repo.diff_tree_to_tree(
+            parent_tree.as_ref(),
+            Some(&commit_tree),
+            Some(&mut diff_opts),
+        )?;
+        let files = self.collect_diff_files(&diff, false)?;
+        Ok(files.into_iter().next())
+    }
+
+    /// 读取指定文件的 Git Blame 逐行追溯信息（支持指定基准提交或默认 HEAD）
+    pub fn load_file_blame(&self, path: &str, rev_oid: Option<&str>) -> Result<Vec<BlameLine>> {
+        let norm = path.replace('\\', "/");
+        let target_path = Path::new(&norm);
+        let mut blame_opts = BlameOptions::new();
+        let target_commit_oid = if let Some(spec) = rev_oid.filter(|s| !s.is_empty()) {
+            let oid = Oid::from_str(spec)
+                .with_context(|| format!("无效的 Commit Hash: {spec}"))?;
+            blame_opts.newest_commit(oid);
+            Some(oid)
+        } else {
+            self.repo.head().ok().and_then(|h| h.target())
+        };
+
+        let blame = self
+            .repo
+            .blame_file(target_path, Some(&mut blame_opts))
+            .with_context(|| format!("无法计算文件 Blame: {norm}"))?;
+
+        // 读取目标版本的文件内容（优先从对应提交树读取，否则回退工作区文件）
+        let content = if let Some(oid) = target_commit_oid {
+            let commit = self.repo.find_commit(oid)?;
+            let tree = commit.tree()?;
+            if let Ok(entry) = tree.get_path(target_path) {
+                let obj = entry.to_object(&self.repo)?;
+                if let Some(blob) = obj.as_blob() {
+                    let bytes = blob.content();
+                    if bytes[..bytes.len().min(8192)].contains(&0) {
+                        return Ok(Vec::new());
+                    }
+                    String::from_utf8_lossy(bytes).into_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                let full = self.repo_path.join(&norm);
+                std::fs::read_to_string(full).unwrap_or_default()
+            }
+        } else {
+            let full = self.repo_path.join(&norm);
+            std::fs::read_to_string(full).unwrap_or_default()
+        };
+
+        let mut lines = Vec::new();
+        let mut prev_oid: Option<String> = None;
+        for (idx, line_text) in content.lines().take(5000).enumerate() {
+            let lineno = idx + 1;
+            let (oid_str, short_oid, author, timestamp) = if let Some(hunk) = blame.get_line(lineno) {
+                let id = hunk.final_commit_id();
+                let s = id.to_string();
+                let short = if id.is_zero() {
+                    "未提交".to_string()
+                } else {
+                    s.chars().take(7).collect()
+                };
+                let sig = hunk.final_signature();
+                let author = sig.name().unwrap_or("Unknown").to_string();
+                let ts = sig.when().seconds();
+                (s, short, author, ts)
+            } else {
+                (String::new(), "-------".to_string(), String::new(), 0)
+            };
+            let is_group_start = prev_oid.as_deref() != Some(oid_str.as_str());
+            prev_oid = Some(oid_str.clone());
+            lines.push(BlameLine {
+                lineno,
+                oid: oid_str,
+                short_oid,
+                author,
+                timestamp,
+                content: line_text.to_string(),
+                is_group_start,
+            });
+        }
+        Ok(lines)
+    }
+
+    /// 对比任意两个提交或分支的树差异
+    pub fn load_compare_diff(
+        &self,
+        base_spec: &str,
+        head_spec: &str,
+        base_label: String,
+        head_label: String,
+        load_opts: DiffLoadOptions,
+    ) -> Result<CompareDetail> {
+        let base_commit = self
+            .repo
+            .revparse_single(base_spec)
+            .with_context(|| format!("无法解析基准提交: {base_spec}"))?
+            .peel_to_commit()?;
+        let head_commit = self
+            .repo
+            .revparse_single(head_spec)
+            .with_context(|| format!("无法解析目标提交: {head_spec}"))?
+            .peel_to_commit()?;
+
+        let base_tree = base_commit.tree()?;
+        let head_tree = head_commit.tree()?;
+
+        let mut diff_opts = DiffOptions::new();
+        diff_opts.context_lines(load_opts.context_lines);
+        if load_opts.ignore_whitespace {
+            diff_opts.ignore_whitespace(true);
+        }
+
+        let mut diff = self.repo.diff_tree_to_tree(
+            Some(&base_tree),
+            Some(&head_tree),
+            Some(&mut diff_opts),
+        )?;
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        let _ = diff.find_similar(Some(&mut find_opts));
+
+        let files = self.collect_diff_files(&diff, false)?;
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+        Ok(CompareDetail {
+            base: CompareTarget {
+                label: base_label,
+                oid: base_commit.id().to_string(),
+            },
+            head: CompareTarget {
+                label: head_label,
+                oid: head_commit.id().to_string(),
+            },
+            files,
+            total_additions,
+            total_deletions,
+        })
+    }
+
+    /// 读取 HEAD 的 Reflog 移动历史记录
+    pub fn load_reflog(&self, max_entries: usize) -> Result<Vec<ReflogEntryInfo>> {
+        let Ok(reflog) = self.repo.reflog("HEAD") else {
+            return Ok(Vec::new());
+        };
+        let count = reflog.len().min(max_entries);
+        let mut entries = Vec::with_capacity(count);
+        for idx in 0..count {
+            let Some(entry) = reflog.get(idx) else {
+                continue;
+            };
+            let oid_str = entry.id_new().to_string();
+            let short_oid: String = oid_str.chars().take(7).collect();
+            let raw_msg = entry.message().unwrap_or("").trim();
+            let (action, message) = if let Some((act, rest)) = raw_msg.split_once(':') {
+                (act.trim().to_string(), rest.trim().to_string())
+            } else {
+                ("other".to_string(), raw_msg.to_string())
+            };
+            let sig = entry.committer();
+            entries.push(ReflogEntryInfo {
+                index: idx,
+                selector: format!("HEAD@{{{idx}}}"),
+                oid: oid_str,
+                short_oid,
+                action,
+                message,
+                committer: sig.name().unwrap_or("Unknown").to_string(),
+                timestamp: sig.when().seconds(),
+            });
+        }
+        Ok(entries)
     }
 }
 

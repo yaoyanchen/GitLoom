@@ -9,9 +9,10 @@ use crate::git::cli;
 use crate::git::patch::{PatchMode, build_hunk_patch, build_lines_patch};
 use crate::git::reader::GitReader;
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffLoadOptions, DiffViewMode,
-    FilePreviewContent, ImageDiffMode, MainViewMode, RepoOperationState, StashEntry,
-    SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeStatus,
+    BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget,
+    DateRangeFilter, DiffFile, DiffLoadOptions, DiffViewMode, FileHistoryEntry,
+    FileInspectorMode, FilePreviewContent, ImageDiffMode, MainViewMode, ReflogEntryInfo,
+    RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeStatus,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -148,6 +149,10 @@ pub struct RepoState {
     pub selected_wt_diff: Option<DiffFile>,
     /// 本地更改 Diff 中按行选中的集合，元素为 `(hunk_idx, line_idx)`
     pub selected_diff_lines: HashSet<(usize, usize)>,
+    /// 本地更改 Diff 鼠标拖拽选行锚点 `(hunk_idx, line_idx)`
+    pub diff_drag_anchor: Option<(usize, usize)>,
+    /// 当前是否处于鼠标拖拽选行中
+    pub diff_drag_active: bool,
     /// 提交区「修改上次提交 (Amend)」开关
     pub amend_mode: bool,
     /// 提交区「提交并推送」开关
@@ -158,6 +163,38 @@ pub struct RepoState {
     pub changes_flat_mode: bool,
     /// 本地更改文件搜索过滤关键字
     pub changes_filter: String,
+    // ---- 第二阶段 2A：文件历史与 Git Blame ----
+    pub file_inspector_path: Option<String>,
+    pub file_inspector_rev: Option<String>,
+    pub file_inspector_mode: FileInspectorMode,
+    pub file_inspector_return_view: MainViewMode,
+    pub file_history_entries: Vec<FileHistoryEntry>,
+    pub selected_file_history_oid: Option<String>,
+    pub selected_file_history_diff: Option<DiffFile>,
+    pub is_loading_file_history: bool,
+    pub is_loading_file_history_diff: bool,
+    pub file_blame_lines: Vec<BlameLine>,
+    pub is_loading_file_blame: bool,
+    // ---- 第二阶段 2B：双提交 / 双分支差异对比 ----
+    pub compare_pin: Option<CompareTarget>,
+    pub compare_detail: Option<CompareDetail>,
+    pub selected_compare_file_index: usize,
+    pub is_loading_compare: bool,
+    pub compare_return_view: MainViewMode,
+    // ---- 第二阶段 2C：高级提交搜索 ----
+    pub search_date_range: DateRangeFilter,
+    pub search_regex_mode: bool,
+    pub search_advanced_open: bool,
+    pub search_author_filter: String,
+    pub search_path_filter: String,
+    pub search_code_filter: String,
+    pub search_advanced_oids: Option<HashSet<String>>,
+    pub is_searching_advanced: bool,
+    search_advanced_seq: u64,
+    // ---- 第二阶段 2D：Reflog 面板 ----
+    pub reflog_entries: Vec<ReflogEntryInfo>,
+    pub selected_reflog_index: Option<usize>,
+    pub is_loading_reflog: bool,
     pub is_loading: bool,
     pub is_loading_diff: bool,
     pub is_busy: bool,
@@ -173,6 +210,12 @@ pub struct RepoState {
     _tree_preview_task: Option<Task<()>>,
     _stash_detail_task: Option<Task<()>>,
     _wt_diff_task: Option<Task<()>>,
+    _file_history_task: Option<Task<()>>,
+    _file_history_diff_task: Option<Task<()>>,
+    _file_blame_task: Option<Task<()>>,
+    _compare_task: Option<Task<()>>,
+    _reflog_task: Option<Task<()>>,
+    _advanced_search_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
     _avatar_task: Option<Task<()>>,
     _watcher_task: Option<Task<()>>,
@@ -228,11 +271,41 @@ impl RepoState {
             selected_wt_file: None,
             selected_wt_diff: None,
             selected_diff_lines: HashSet::new(),
+            diff_drag_anchor: None,
+            diff_drag_active: false,
             amend_mode: false,
             commit_and_push: false,
             show_commit_history_menu: false,
             changes_flat_mode: false,
             changes_filter: String::new(),
+            file_inspector_path: None,
+            file_inspector_rev: None,
+            file_inspector_mode: FileInspectorMode::History,
+            file_inspector_return_view: MainViewMode::History,
+            file_history_entries: Vec::new(),
+            selected_file_history_oid: None,
+            selected_file_history_diff: None,
+            is_loading_file_history: false,
+            is_loading_file_history_diff: false,
+            file_blame_lines: Vec::new(),
+            is_loading_file_blame: false,
+            compare_pin: None,
+            compare_detail: None,
+            selected_compare_file_index: 0,
+            is_loading_compare: false,
+            compare_return_view: MainViewMode::History,
+            search_date_range: DateRangeFilter::All,
+            search_regex_mode: false,
+            search_advanced_open: false,
+            search_author_filter: String::new(),
+            search_path_filter: String::new(),
+            search_code_filter: String::new(),
+            search_advanced_oids: None,
+            is_searching_advanced: false,
+            search_advanced_seq: 0,
+            reflog_entries: Vec::new(),
+            selected_reflog_index: None,
+            is_loading_reflog: false,
             is_loading: false,
             is_loading_diff: false,
             is_busy: false,
@@ -248,6 +321,12 @@ impl RepoState {
             _tree_preview_task: None,
             _stash_detail_task: None,
             _wt_diff_task: None,
+            _file_history_task: None,
+            _file_history_diff_task: None,
+            _file_blame_task: None,
+            _compare_task: None,
+            _reflog_task: None,
+            _advanced_search_task: None,
             _action_task: None,
             _avatar_task: None,
             _watcher_task: None,
@@ -924,6 +1003,22 @@ impl RepoState {
         if let Some((path, staged)) = self.selected_wt_file.clone() {
             self.select_working_tree_file(path, staged, cx);
         }
+        if self.active_view == MainViewMode::Compare {
+            if let Some(detail) = self.compare_detail.clone() {
+                self.open_compare(
+                    detail.base.oid,
+                    detail.head.oid,
+                    detail.base.label,
+                    detail.head.label,
+                    cx,
+                );
+            }
+        }
+        if self.active_view == MainViewMode::FileInspector {
+            if let Some(oid) = self.selected_file_history_oid.clone() {
+                self.select_file_history_commit(oid, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1300,6 +1395,9 @@ impl RepoState {
     pub fn set_active_view(&mut self, view: MainViewMode, cx: &mut Context<Self>) {
         if self.active_view != view {
             self.active_view = view;
+            if view == MainViewMode::Reflog {
+                self.load_reflog(cx);
+            }
             cx.notify();
         }
     }
@@ -1466,14 +1564,6 @@ impl RepoState {
     }
 
     // ================= 按行 / 按块暂存 =================
-
-    pub fn toggle_diff_line(&mut self, hunk_idx: usize, line_idx: usize, cx: &mut Context<Self>) {
-        let key = (hunk_idx, line_idx);
-        if !self.selected_diff_lines.remove(&key) {
-            self.selected_diff_lines.insert(key);
-        }
-        cx.notify();
-    }
 
     pub fn clear_selected_diff_lines(&mut self, cx: &mut Context<Self>) {
         if !self.selected_diff_lines.is_empty() {
@@ -1774,17 +1864,571 @@ impl RepoState {
         cx.notify();
     }
 
+    /// 本地更改 Diff 鼠标拖拽选行：按下时启动（支持 Shift 区间选与 Ctrl 多选）
+    pub fn begin_diff_line_drag(
+        &mut self,
+        hunk_idx: usize,
+        line_idx: usize,
+        shift: bool,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            if let Some((a_hunk, a_line)) = self.diff_drag_anchor {
+                if a_hunk == hunk_idx {
+                    self.select_hunk_line_range(hunk_idx, a_line, line_idx);
+                    self.diff_drag_active = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if ctrl {
+            let key = (hunk_idx, line_idx);
+            if !self.selected_diff_lines.remove(&key) {
+                self.selected_diff_lines.insert(key);
+            }
+            self.diff_drag_anchor = Some(key);
+            self.diff_drag_active = false;
+            cx.notify();
+            return;
+        }
+        let key = (hunk_idx, line_idx);
+        if self.selected_diff_lines.len() == 1 && self.selected_diff_lines.contains(&key) {
+            self.selected_diff_lines.clear();
+            self.diff_drag_anchor = None;
+            self.diff_drag_active = false;
+        } else {
+            self.selected_diff_lines.clear();
+            self.selected_diff_lines.insert(key);
+            self.diff_drag_anchor = Some(key);
+            self.diff_drag_active = true;
+        }
+        cx.notify();
+    }
+
+    /// 本地更改 Diff 鼠标拖拽选行：拖动经过目标行时实时更新选中区间
+    pub fn update_diff_line_drag(
+        &mut self,
+        hunk_idx: usize,
+        line_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.diff_drag_active {
+            return;
+        }
+        let Some((a_hunk, a_line)) = self.diff_drag_anchor else {
+            return;
+        };
+        if a_hunk != hunk_idx {
+            return;
+        }
+        self.select_hunk_line_range(hunk_idx, a_line, line_idx);
+        cx.notify();
+    }
+
+    /// 本地更改 Diff 鼠标拖拽选行：松开鼠标结束拖拽
+    pub fn end_diff_line_drag(&mut self) {
+        self.diff_drag_active = false;
+    }
+
+    fn select_hunk_line_range(&mut self, hunk_idx: usize, a: usize, b: usize) {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.selected_diff_lines.clear();
+        if let Some(diff) = &self.selected_wt_diff {
+            if let Some(hunk) = diff.hunks.get(hunk_idx) {
+                for idx in lo..=hi {
+                    if let Some(line) = hunk.lines.get(idx) {
+                        if matches!(line.origin, '+' | '-') {
+                            self.selected_diff_lines.insert((hunk_idx, idx));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 第二阶段 2A：文件历史与 Git Blame
+    // =========================================================================
+
+    pub fn open_file_inspector(
+        &mut self,
+        path: String,
+        rev_oid: Option<String>,
+        mode: FileInspectorMode,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_view, MainViewMode::FileInspector) {
+            self.file_inspector_return_view = self.active_view;
+        }
+        let norm = path.replace('\\', "/");
+        let same_target = self.file_inspector_path.as_deref() == Some(norm.as_str())
+            && self.file_inspector_rev == rev_oid;
+        self.file_inspector_path = Some(norm.clone());
+        self.file_inspector_rev = rev_oid.clone();
+        self.file_inspector_mode = mode;
+        self.active_view = MainViewMode::FileInspector;
+
+        if !same_target {
+            self.file_history_entries.clear();
+            self.selected_file_history_oid = None;
+            self.selected_file_history_diff = None;
+            self.file_blame_lines.clear();
+        }
+        match mode {
+            FileInspectorMode::History => {
+                if !same_target || self.file_history_entries.is_empty() {
+                    self.load_file_history_async(norm, cx);
+                }
+            }
+            FileInspectorMode::Blame => {
+                if !same_target || self.file_blame_lines.is_empty() {
+                    self.load_file_blame_async(norm, rev_oid, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_file_inspector_mode(&mut self, mode: FileInspectorMode, cx: &mut Context<Self>) {
+        if self.file_inspector_mode == mode {
+            return;
+        }
+        self.file_inspector_mode = mode;
+        if let Some(path) = self.file_inspector_path.clone() {
+            match mode {
+                FileInspectorMode::History => {
+                    if self.file_history_entries.is_empty() && !self.is_loading_file_history {
+                        self.load_file_history_async(path, cx);
+                    }
+                }
+                FileInspectorMode::Blame => {
+                    if self.file_blame_lines.is_empty() && !self.is_loading_file_blame {
+                        let rev = self.file_inspector_rev.clone();
+                        self.load_file_blame_async(path, rev, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn close_file_inspector(&mut self, cx: &mut Context<Self>) {
+        self.active_view = self.file_inspector_return_view;
+        cx.notify();
+    }
+
+    fn load_file_history_async(&mut self, path: String, cx: &mut Context<Self>) {
+        self.is_loading_file_history = true;
+        let repo_path = self.repo_path.clone();
+        let target_path = path.clone();
+        let bg = cx.background_executor().clone();
+        self._file_history_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_file_history(&target_path, 500)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.file_inspector_path.as_deref() != Some(path.as_str()) {
+                    return;
+                }
+                state.is_loading_file_history = false;
+                match result {
+                    Ok(entries) => {
+                        let first_oid = entries.first().map(|e| e.oid.clone());
+                        state.file_history_entries = entries;
+                        if let Some(oid) = first_oid {
+                            state.select_file_history_commit(oid, cx);
+                        }
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载文件历史失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn select_file_history_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        let Some(path) = self.file_inspector_path.clone() else {
+            return;
+        };
+        self.selected_file_history_oid = Some(oid.clone());
+        self.is_loading_file_history_diff = true;
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let diff_opts = self.diff_options;
+        let target_oid = oid.clone();
+        let target_path = path.clone();
+        let bg = cx.background_executor().clone();
+        self._file_history_diff_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_file_history_diff(&target_oid, &target_path, diff_opts)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_file_history_oid.as_deref() != Some(oid.as_str()) {
+                    return;
+                }
+                state.is_loading_file_history_diff = false;
+                match result {
+                    Ok(diff) => state.selected_file_history_diff = diff,
+                    Err(err) => {
+                        state.selected_file_history_diff = None;
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载文件差异失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn load_file_blame_async(
+        &mut self,
+        path: String,
+        rev_oid: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_loading_file_blame = true;
+        let repo_path = self.repo_path.clone();
+        let target_path = path.clone();
+        let bg = cx.background_executor().clone();
+        self._file_blame_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_file_blame(&target_path, rev_oid.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.file_inspector_path.as_deref() != Some(path.as_str()) {
+                    return;
+                }
+                state.is_loading_file_blame = false;
+                match result {
+                    Ok(lines) => state.file_blame_lines = lines,
+                    Err(err) => {
+                        state.file_blame_lines.clear();
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载 Git Blame 失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    // =========================================================================
+    // 第二阶段 2B：双提交 / 双分支差异对比
+    // =========================================================================
+
+    pub fn pin_compare_base(&mut self, target: CompareTarget, cx: &mut Context<Self>) {
+        let label = target.label.clone();
+        self.compare_pin = Some(target);
+        self.show_feedback(
+            StatusBannerKind::Info,
+            format!("已将 {label} 设为对比基准，右键任意其他提交即可对比差异"),
+            cx,
+        );
+    }
+
+    pub fn open_compare(
+        &mut self,
+        base_spec: String,
+        head_spec: String,
+        base_label: String,
+        head_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_view, MainViewMode::Compare) {
+            self.compare_return_view = self.active_view;
+        }
+        self.active_view = MainViewMode::Compare;
+        self.is_loading_compare = true;
+        self.selected_compare_file_index = 0;
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let diff_opts = self.diff_options;
+        let bg = cx.background_executor().clone();
+        self._compare_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_compare_diff(&base_spec, &head_spec, base_label, head_label, diff_opts)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_loading_compare = false;
+                match result {
+                    Ok(detail) => {
+                        state.selected_compare_file_index = 0;
+                        state.compare_detail = Some(detail);
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("对比差异失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn swap_compare_direction(&mut self, cx: &mut Context<Self>) {
+        if let Some(detail) = self.compare_detail.clone() {
+            self.open_compare(
+                detail.head.oid,
+                detail.base.oid,
+                detail.head.label,
+                detail.base.label,
+                cx,
+            );
+        }
+    }
+
+    pub fn select_compare_file(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.selected_compare_file_index = idx;
+        cx.notify();
+    }
+
+    pub fn close_compare(&mut self, cx: &mut Context<Self>) {
+        self.active_view = self.compare_return_view;
+        cx.notify();
+    }
+
+    // =========================================================================
+    // 第二阶段 2D：Reflog 面板
+    // =========================================================================
+
+    pub fn load_reflog(&mut self, cx: &mut Context<Self>) {
+        self.is_loading_reflog = true;
+        cx.notify();
+        let repo_path = self.repo_path.clone();
+        let bg = cx.background_executor().clone();
+        self._reflog_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_reflog(300)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_loading_reflog = false;
+                match result {
+                    Ok(entries) => {
+                        state.reflog_entries = entries;
+                        if state.selected_reflog_index.is_none() && !state.reflog_entries.is_empty()
+                        {
+                            state.selected_reflog_index = Some(0);
+                        }
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载 Reflog 失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn select_reflog_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.selected_reflog_index = Some(idx);
+        cx.notify();
+    }
+
+    // =========================================================================
+    // 第二阶段 2C：高级提交搜索（作者 / 路径 / 差异内容 -S / 时间范围 / 正则）
+    // =========================================================================
+
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
         if self.search_query != query {
             self.search_query = query;
+            self.trigger_search_update(cx);
+        }
+    }
+
+    pub fn cycle_search_date_range(&mut self, cx: &mut Context<Self>) {
+        self.search_date_range = self.search_date_range.next();
+        self.recompute_filtered_indices();
+        cx.notify();
+    }
+
+    pub fn toggle_search_regex_mode(&mut self, cx: &mut Context<Self>) {
+        self.search_regex_mode = !self.search_regex_mode;
+        self.trigger_search_update(cx);
+    }
+
+    pub fn toggle_search_advanced_bar(&mut self, cx: &mut Context<Self>) {
+        self.search_advanced_open = !self.search_advanced_open;
+        cx.notify();
+    }
+
+    pub fn set_search_author_filter(&mut self, author: String, cx: &mut Context<Self>) {
+        if self.search_author_filter != author {
+            self.search_author_filter = author;
             self.recompute_filtered_indices();
             cx.notify();
         }
     }
 
+    pub fn set_search_path_filter(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.search_path_filter != path {
+            self.search_path_filter = path;
+            self.trigger_search_update(cx);
+        }
+    }
+
+    pub fn set_search_code_filter(&mut self, code: String, cx: &mut Context<Self>) {
+        if self.search_code_filter != code {
+            self.search_code_filter = code;
+            self.trigger_search_update(cx);
+        }
+    }
+
+    pub fn has_any_search_filter(&self) -> bool {
+        !self.search_query.trim().is_empty()
+            || !self.search_author_filter.trim().is_empty()
+            || !self.search_path_filter.trim().is_empty()
+            || !self.search_code_filter.trim().is_empty()
+            || self.search_date_range != DateRangeFilter::All
+            || self.search_regex_mode
+    }
+
+    pub fn clear_all_search_filters(&mut self, cx: &mut Context<Self>) {
+        self.search_query.clear();
+        self.search_author_filter.clear();
+        self.search_path_filter.clear();
+        self.search_code_filter.clear();
+        self.search_date_range = DateRangeFilter::All;
+        self.search_regex_mode = false;
+        self.search_advanced_oids = None;
+        self.is_searching_advanced = false;
+        self._advanced_search_task = None;
+        self.recompute_filtered_indices();
+        cx.notify();
+    }
+
+    fn parse_inline_search_tokens(&self) -> (String, String, String, String) {
+        let mut plain_terms = Vec::new();
+        let mut author = self.search_author_filter.trim().to_string();
+        let mut path = self.search_path_filter.trim().to_string();
+        let mut code = self.search_code_filter.trim().to_string();
+        for tok in self.search_query.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("author:") {
+                if !v.is_empty() {
+                    author = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("path:") {
+                if !v.is_empty() {
+                    path = v.to_string();
+                }
+            } else if let Some(v) = tok.strip_prefix("code:") {
+                if !v.is_empty() {
+                    code = v.to_string();
+                }
+            } else {
+                plain_terms.push(tok);
+            }
+        }
+        (plain_terms.join(" "), author, path, code)
+    }
+
+    fn trigger_search_update(&mut self, cx: &mut Context<Self>) {
+        let (plain, _author, path, code) = self.parse_inline_search_tokens();
+        let needs_git_log = !path.is_empty()
+            || !code.is_empty()
+            || (self.search_regex_mode && !plain.is_empty());
+        if !needs_git_log {
+            self.search_advanced_oids = None;
+            self.is_searching_advanced = false;
+            self._advanced_search_task = None;
+            self.recompute_filtered_indices();
+            cx.notify();
+            return;
+        }
+        self.search_advanced_seq = self.search_advanced_seq.wrapping_add(1);
+        let seq = self.search_advanced_seq;
+        self.is_searching_advanced = true;
+        self.recompute_filtered_indices();
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let path_opt = (!path.is_empty()).then_some(path);
+        let code_opt = (!code.is_empty()).then_some(code);
+        let grep_opt = (self.search_regex_mode && !plain.is_empty()).then_some(plain);
+        let bg = cx.background_executor().clone();
+        self._advanced_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let result = bg
+                .spawn(async move {
+                    cli::search_commits_advanced(
+                        &repo_path,
+                        path_opt.as_deref(),
+                        code_opt.as_deref(),
+                        grep_opt.as_deref(),
+                        5000,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.search_advanced_seq != seq {
+                    return;
+                }
+                state.is_searching_advanced = false;
+                match result {
+                    Ok(oids) => {
+                        state.search_advanced_oids = Some(oids.into_iter().collect());
+                    }
+                    Err(_) => {
+                        state.search_advanced_oids = Some(HashSet::new());
+                    }
+                }
+                state.recompute_filtered_indices();
+                cx.notify();
+            });
+        }));
+    }
+
     fn recompute_filtered_indices(&mut self) {
-        let q = self.search_query.trim().to_lowercase();
-        if q.is_empty() {
+        let (plain_raw, author_raw, _path, _code) = self.parse_inline_search_tokens();
+        let q = plain_raw.trim().to_lowercase();
+        let author_q = author_raw.trim().to_lowercase();
+        let min_ts = self
+            .search_date_range
+            .days()
+            .map(|d| chrono::Utc::now().timestamp() - d * 86_400);
+        let advanced_set = self.search_advanced_oids.as_ref();
+        let regex_mode = self.search_regex_mode;
+
+        if q.is_empty() && author_q.is_empty() && min_ts.is_none() && advanced_set.is_none() {
             self.filtered_indices = (0..self.commits.len()).collect();
             return;
         }
@@ -1793,12 +2437,34 @@ impl RepoState {
             .iter()
             .enumerate()
             .filter_map(|(idx, c)| {
-                let matched = c.summary.to_lowercase().contains(&q)
-                    || c.author.to_lowercase().contains(&q)
-                    || c.author_email.to_lowercase().contains(&q)
-                    || c.oid.to_lowercase().starts_with(&q)
-                    || c.refs.iter().any(|r| r.name.to_lowercase().contains(&q));
-                matched.then_some(idx)
+                if let Some(ts_floor) = min_ts {
+                    if c.timestamp < ts_floor {
+                        return None;
+                    }
+                }
+                if !author_q.is_empty() {
+                    let author_ok = c.author.to_lowercase().contains(&author_q)
+                        || c.author_email.to_lowercase().contains(&author_q);
+                    if !author_ok {
+                        return None;
+                    }
+                }
+                if let Some(oid_set) = advanced_set {
+                    if !oid_set.contains(&c.oid) {
+                        return None;
+                    }
+                }
+                if !q.is_empty() && !regex_mode {
+                    let text_ok = c.summary.to_lowercase().contains(&q)
+                        || c.author.to_lowercase().contains(&q)
+                        || c.author_email.to_lowercase().contains(&q)
+                        || c.oid.to_lowercase().starts_with(&q)
+                        || c.refs.iter().any(|r| r.name.to_lowercase().contains(&q));
+                    if !text_ok {
+                        return None;
+                    }
+                }
+                Some(idx)
             })
             .collect();
     }

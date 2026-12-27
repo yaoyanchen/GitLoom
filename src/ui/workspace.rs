@@ -12,16 +12,19 @@ use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::changes_view::{render_changes_view, submit_commit_from_inputs};
 use crate::ui::commit_graph::render_commit_graph;
+use crate::ui::compare_view::render_compare_view;
 use crate::ui::context_menu::{
     InputModalKind, UiOverlayState, render_confirm_modal_overlay, render_context_menu_overlay,
     render_input_modal_overlay, submit_input_modal,
 };
 use crate::ui::diff_view::render_diff_view;
 use crate::ui::fetch_dialog::{FetchDialogState, render_fetch_dialog_overlay};
+use crate::ui::file_inspector::render_file_inspector_view;
 use crate::ui::merge_editor::{open_merge_conflict_editor, render_merge_editor_overlay};
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::{PushDialogState, render_push_dialog_overlay};
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
+use crate::ui::reflog_view::render_reflog_view;
 use crate::ui::remote_dialog::{render_remote_dialog_overlay, submit_remote_dialog};
 use crate::ui::shortcuts_dialog::render_shortcuts_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
@@ -32,6 +35,9 @@ pub struct WorkspaceView {
     app_state: Entity<AppState>,
     overlay: Entity<UiOverlayState>,
     search_input: Entity<InputState>,
+    search_author_input: Entity<InputState>,
+    search_path_input: Entity<InputState>,
+    search_code_input: Entity<InputState>,
     branch_filter_input: Entity<InputState>,
     changes_filter_input: Entity<InputState>,
     diff_search_input: Entity<InputState>,
@@ -48,6 +54,9 @@ pub struct WorkspaceView {
     _app_subscription: Subscription,
     _overlay_subscription: Subscription,
     _search_subscription: Subscription,
+    _search_author_subscription: Subscription,
+    _search_path_subscription: Subscription,
+    _search_code_subscription: Subscription,
     _branch_filter_subscription: Subscription,
     _changes_filter_subscription: Subscription,
     _diff_search_subscription: Subscription,
@@ -64,8 +73,15 @@ pub struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let overlay = cx.new(|_| UiOverlayState::default());
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索提交、作者、SHA..."));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索提交、author:、path:、code:、SHA...")
+        });
+        let search_author_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按作者过滤..."));
+        let search_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按文件路径过滤（如 src/ui）..."));
+        let search_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按变更代码内容 (-S) 检索..."));
         let branch_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("过滤分支..."));
         let changes_filter_input =
@@ -102,6 +118,42 @@ impl WorkspaceView {
                 }
             }
         });
+
+        let search_author_sub = cx.subscribe(
+            &search_author_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_search_author_filter(val, cx));
+                    }
+                }
+            },
+        );
+
+        let search_path_sub = cx.subscribe(
+            &search_path_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_search_path_filter(val, cx));
+                    }
+                }
+            },
+        );
+
+        let search_code_sub = cx.subscribe(
+            &search_code_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_search_code_filter(val, cx));
+                    }
+                }
+            },
+        );
 
         let branch_sub = cx.subscribe(
             &branch_filter_input,
@@ -236,6 +288,9 @@ impl WorkspaceView {
             app_state,
             overlay,
             search_input,
+            search_author_input,
+            search_path_input,
+            search_code_input,
             branch_filter_input,
             changes_filter_input,
             diff_search_input,
@@ -252,6 +307,9 @@ impl WorkspaceView {
             _app_subscription: app_sub,
             _overlay_subscription: overlay_sub,
             _search_subscription: search_sub,
+            _search_author_subscription: search_author_sub,
+            _search_path_subscription: search_path_sub,
+            _search_code_subscription: search_code_sub,
             _branch_filter_subscription: branch_sub,
             _changes_filter_subscription: changes_filter_sub,
             _diff_search_subscription: diff_search_sub,
@@ -291,7 +349,7 @@ impl Render for WorkspaceView {
         let current_repo_id = active_repo.as_ref().map(|r| r.entity_id());
         if current_repo_id != self.last_synced_repo_id {
             self.last_synced_repo_id = current_repo_id;
-            let (sq, bf, cf, ds) = active_repo
+            let (sq, bf, cf, ds, sa, sp, sc) = active_repo
                 .as_ref()
                 .map(|r| {
                     let st = r.read(cx);
@@ -300,6 +358,9 @@ impl Render for WorkspaceView {
                         st.branch_filter.clone(),
                         st.changes_filter.clone(),
                         st.diff_search_query.clone(),
+                        st.search_author_filter.clone(),
+                        st.search_path_filter.clone(),
+                        st.search_code_filter.clone(),
                     )
                 })
                 .unwrap_or_default();
@@ -314,6 +375,15 @@ impl Render for WorkspaceView {
             });
             self.diff_search_input.update(cx, |inp, cx| {
                 inp.set_value(ds, window, cx);
+            });
+            self.search_author_input.update(cx, |inp, cx| {
+                inp.set_value(sa, window, cx);
+            });
+            self.search_path_input.update(cx, |inp, cx| {
+                inp.set_value(sp, window, cx);
+            });
+            self.search_code_input.update(cx, |inp, cx| {
+                inp.set_value(sc, window, cx);
             });
         }
 
@@ -418,6 +488,9 @@ impl Render for WorkspaceView {
         let repo_kb = active_repo.clone();
         let modal_input_kb = self.modal_input.clone();
         let search_input_kb = self.search_input.clone();
+        let search_author_kb = self.search_author_input.clone();
+        let search_path_kb = self.search_path_input.clone();
+        let search_code_kb = self.search_code_input.clone();
         let branch_input_kb = self.branch_filter_input.clone();
         let changes_filter_kb = self.changes_filter_input.clone();
         let diff_search_kb = self.diff_search_input.clone();
@@ -488,6 +561,19 @@ impl Render for WorkspaceView {
                         });
                         if let Some(repo) = &repo_kb {
                             repo.update(cx, |r, cx| r.set_branch_filter(String::new(), cx));
+                        }
+                        return;
+                    }
+                    if let Some(repo) = &repo_kb {
+                        let view = repo.read(cx).active_view;
+                        if !repo.read(cx).selected_diff_lines.is_empty() {
+                            repo.update(cx, |r, cx| r.clear_selected_diff_lines(cx));
+                        } else if matches!(view, MainViewMode::FileInspector | MainViewMode::Compare) {
+                            repo.update(cx, |r, cx| match view {
+                                MainViewMode::FileInspector => r.close_file_inspector(cx),
+                                MainViewMode::Compare => r.close_compare(cx),
+                                _ => {}
+                            });
                         }
                     }
                     return;
@@ -645,6 +731,18 @@ impl Render for WorkspaceView {
                     return;
                 }
                 let any_input_focused = search_input_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || search_author_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || search_path_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || search_code_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
                     || branch_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || changes_filter_kb
                         .read(cx)
@@ -688,7 +786,10 @@ impl Render for WorkspaceView {
                                 repo.update(cx, |r, cx| r.toggle_stage_selected_wt_file(cx));
                             }
                         }
-                        MainViewMode::Stash => {}
+                        MainViewMode::Stash
+                        | MainViewMode::Reflog
+                        | MainViewMode::FileInspector
+                        | MainViewMode::Compare => {}
                     }
                 }
             })
@@ -969,7 +1070,14 @@ impl Render for WorkspaceView {
                                         resizable_panel()
                                             .size(px(360.0))
                                             .size_range(px(160.0)..px(900.0))
-                                            .child(render_commit_graph(&repo, &self.overlay, cx)),
+                                            .child(render_commit_graph(
+                                                &repo,
+                                                &self.overlay,
+                                                &self.search_author_input,
+                                                &self.search_path_input,
+                                                &self.search_code_input,
+                                                cx,
+                                            )),
                                     )
                                     .child(
                                         resizable_panel()
@@ -994,6 +1102,25 @@ impl Render for WorkspaceView {
                                 MainViewMode::Stash => {
                                     render_stash_view(&repo, &self.overlay, cx).into_any_element()
                                 }
+                                MainViewMode::Reflog => render_reflog_view(
+                                    &repo,
+                                    &self.overlay,
+                                    &self.modal_input,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                MainViewMode::FileInspector => render_file_inspector_view(
+                                    &repo,
+                                    &self.diff_search_input,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                MainViewMode::Compare => render_compare_view(
+                                    &repo,
+                                    &self.diff_search_input,
+                                    cx,
+                                )
+                                .into_any_element(),
                             };
 
                             h_resizable("tine-main-split")

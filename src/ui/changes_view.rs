@@ -10,7 +10,7 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::types::{DiffViewMode, FileChangeKind, WorkingTreeFile};
+use crate::git::types::{DiffViewMode, FileChangeKind, FileInspectorMode, WorkingTreeFile};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::diff_view::{
@@ -783,7 +783,6 @@ pub fn render_changes_view(
     let selected_wt = state.selected_wt_file.clone();
     let wt_diff = state.selected_wt_diff.clone();
     let selected_diff_lines = state.selected_diff_lines.clone();
-    let selected_line_count = selected_diff_lines.len();
     let diff_mode = state.diff_mode;
     let diff_wrap = state.diff_wrap_lines;
     let diff_search_q = state.diff_search_query.clone();
@@ -828,9 +827,6 @@ pub fn render_changes_view(
     let repo_commit = repo.clone();
     let subj_for_commit = commit_subject_input.clone();
     let body_for_commit = commit_body_input.clone();
-    let repo_stage_lines = repo.clone();
-    let repo_clear_lines = repo.clone();
-    let overlay_discard_lines = overlay.clone();
     let repo_flat = repo.clone();
     let repo_filter_clear = repo.clone();
     let filter_input_clear = changes_filter_input.clone();
@@ -1000,60 +996,40 @@ pub fn render_changes_view(
                             h_flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .when(selected_line_count > 0 && selected_wt.is_some(), |bar| {
-                                    let (sel_path, sel_staged) = selected_wt.clone().unwrap();
-                                    let path_for_discard = sel_path.clone();
+                                .when_some(selected_wt.as_ref().map(|(p, _)| p.clone()), |bar, p| {
+                                    let p_hist = p.clone();
+                                    let p_blame = p;
+                                    let r_hist = repo.clone();
+                                    let r_blame = repo.clone();
                                     bar.child(
-                                        div()
-                                            .pr(px(2.0))
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(0x3B82F6))
-                                            .child(format!("已选{selected_line_count}行")),
-                                    )
-                                    .child(
-                                        Button::new("wt-stage-sel-lines")
-                                            .primary()
-                                            .xsmall()
-                                            .label(if sel_staged { "取消暂存" } else { "暂存行" })
-                                            .on_click(move |_, _, cx| {
-                                                if sel_staged {
-                                                    repo_stage_lines.update(cx, |r, cx| {
-                                                        r.run_unstage_selected_lines(cx)
-                                                    });
-                                                } else {
-                                                    repo_stage_lines.update(cx, |r, cx| {
-                                                        r.run_stage_selected_lines(cx)
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .when(!sel_staged, |row| {
-                                        row.child(
-                                            Button::new("wt-discard-sel-lines")
-                                                .danger()
-                                                .xsmall()
-                                                .label("丢弃行")
-                                                .on_click(move |_, _, cx| {
-                                                    overlay_discard_lines.update(cx, |o, cx| {
-                                                        o.open_confirm(
-                                                            ConfirmModalKind::DiscardSelectedLines {
-                                                                count: selected_line_count,
-                                                                file_path: path_for_discard.clone(),
-                                                            },
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("wt-clear-sel-lines")
+                                        Button::new("wt-file-history")
                                             .ghost()
                                             .xsmall()
-                                            .label("清除")
+                                            .label("历史")
                                             .on_click(move |_, _, cx| {
-                                                repo_clear_lines.update(cx, |r, cx| {
-                                                    r.clear_selected_diff_lines(cx)
+                                                r_hist.update(cx, |r, cx| {
+                                                    r.open_file_inspector(
+                                                        p_hist.clone(),
+                                                        None,
+                                                        FileInspectorMode::History,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wt-file-blame")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Blame")
+                                            .on_click(move |_, _, cx| {
+                                                r_blame.update(cx, |r, cx| {
+                                                    r.open_file_inspector(
+                                                        p_blame.clone(),
+                                                        None,
+                                                        FileInspectorMode::Blame,
+                                                        cx,
+                                                    );
                                                 });
                                             }),
                                     )

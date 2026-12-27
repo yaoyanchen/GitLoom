@@ -1,13 +1,16 @@
 pub mod avatar;
 pub mod changes_view;
 pub mod commit_graph;
+pub mod compare_view;
 pub mod context_menu;
 pub mod diff_view;
 pub mod fetch_dialog;
+pub mod file_inspector;
 pub mod merge_editor;
 pub mod pull_dialog;
 pub mod push_dialog;
 pub mod rebase_dialog;
+pub mod reflog_view;
 pub mod remote_dialog;
 pub mod shortcuts_dialog;
 pub mod sidebar;

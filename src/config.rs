@@ -29,6 +29,9 @@ pub struct AppConfig {
     pub tab_position: TabPosition,
     #[serde(default)]
     pub recent_paths: Vec<PathBuf>,
+    /// 上次退出或切换时当前激活的仓库路径（重启后直接定位到该仓库）
+    #[serde(default)]
+    pub active_repo_path: Option<PathBuf>,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
@@ -66,6 +69,7 @@ impl Default for AppConfig {
             theme: AppThemeMode::Dark,
             tab_position: TabPosition::Left,
             recent_paths: Vec::new(),
+            active_repo_path: None,
             window_width: default_window_width(),
             window_height: default_window_height(),
             avatar_gravatar_template: default_avatar_gravatar_template(),

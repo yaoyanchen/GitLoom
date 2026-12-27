@@ -163,6 +163,7 @@ pub fn render_sidebar(
     let is_dark = theme.is_dark();
     let repo_changes = repo.clone();
     let repo_history = repo.clone();
+    let repo_reflog = repo.clone();
 
     let active_nav_bg = if is_dark {
         rgba(0x1E3A8A66)
@@ -392,6 +393,33 @@ pub fn render_sidebar(
                         })
                         .child(Icon::new(IconName::GitCommitHorizontal).size(px(14.0)))
                         .child("全部提交"),
+                )
+                .child(
+                    h_flex()
+                        .id("nav-reflog")
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(13.0))
+                        .cursor_pointer()
+                        .when(active_view == MainViewMode::Reflog, |el| {
+                            el.bg(active_nav_bg)
+                                .text_color(active_nav_fg)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(active_view != MainViewMode::Reflog, |el| {
+                            el.text_color(theme.sidebar_foreground)
+                                .hover(|h| h.bg(theme.secondary))
+                        })
+                        .on_click(move |_, _, cx| {
+                            repo_reflog.update(cx, |r, cx| {
+                                r.set_active_view(MainViewMode::Reflog, cx);
+                            });
+                        })
+                        .child(Icon::new(IconName::Undo2).size(px(13.5)))
+                        .child("Reflog"),
                 ),
         )
         .child({

@@ -11,6 +11,7 @@ pub struct AppState {
     pub tab_position: TabPosition,
     pub open_repos: Vec<Entity<RepoState>>,
     pub active_repo_index: usize,
+    pub active_repo_path: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
     pub last_error: Option<String>,
     window_width: f32,
@@ -20,12 +21,26 @@ pub struct AppState {
 impl AppState {
     pub fn from_config(config: AppConfig, cx: &mut Context<Self>) -> Self {
         let mut open_repos = Vec::new();
+        let mut opened_paths: Vec<PathBuf> = Vec::new();
 
-        // 优先恢复最近打开过的有效 Git 仓库（最多恢复 5 个标签页）
-        for path in config.recent_paths.iter().take(5) {
-            if path.exists() && GitReader::open(path).is_ok() {
+        // 优先恢复最近打开过的有效 Git 仓库（最多恢复 8 个标签页）
+        for path in config.recent_paths.iter().take(8) {
+            if path.exists() && GitReader::open(path).is_ok() && !opened_paths.contains(path) {
                 let path = path.clone();
+                opened_paths.push(path.clone());
                 open_repos.push(cx.new(|cx| RepoState::new(path, cx)));
+            }
+        }
+
+        // 若上次激活的仓库不在上述列表中且仍然有效，也一并恢复
+        if let Some(last_active) = config.active_repo_path.as_ref() {
+            if !opened_paths.contains(last_active)
+                && last_active.exists()
+                && GitReader::open(last_active).is_ok()
+            {
+                opened_paths.push(last_active.clone());
+                let p = last_active.clone();
+                open_repos.push(cx.new(|cx| RepoState::new(p, cx)));
             }
         }
 
@@ -35,14 +50,23 @@ impl AppState {
             && let Ok(reader) = GitReader::open(&cwd)
         {
             let repo_path = reader.repo_path().to_path_buf();
+            opened_paths.push(repo_path.clone());
             open_repos.push(cx.new(|cx| RepoState::new(repo_path, cx)));
         }
+
+        let active_repo_index = config
+            .active_repo_path
+            .as_ref()
+            .and_then(|target| opened_paths.iter().position(|p| p == target))
+            .unwrap_or(0);
+        let active_repo_path = opened_paths.get(active_repo_index).cloned();
 
         Self {
             theme: config.theme,
             tab_position: config.tab_position,
             open_repos,
-            active_repo_index: 0,
+            active_repo_index,
+            active_repo_path,
             recent_paths: config.recent_paths,
             last_error: None,
             window_width: config.window_width,
@@ -78,6 +102,8 @@ impl AppState {
             .position(|repo| repo.read(cx).repo_path == normalized)
         {
             self.active_repo_index = existing_idx;
+            self.active_repo_path = Some(normalized);
+            self.persist_config();
             cx.notify();
             return Ok(());
         }
@@ -85,6 +111,7 @@ impl AppState {
         let entity = cx.new(|cx| RepoState::new(normalized.clone(), cx));
         self.open_repos.push(entity);
         self.active_repo_index = self.open_repos.len() - 1;
+        self.active_repo_path = Some(normalized.clone());
 
         self.recent_paths.retain(|p| p != &normalized);
         self.recent_paths.insert(0, normalized);
@@ -102,9 +129,24 @@ impl AppState {
         self.open_repos.remove(index);
         if self.open_repos.is_empty() {
             self.active_repo_index = 0;
+            self.active_repo_path = None;
         } else if self.active_repo_index >= self.open_repos.len() {
             self.active_repo_index = self.open_repos.len() - 1;
+            self.active_repo_path = Some(
+                self.open_repos[self.active_repo_index]
+                    .read(cx)
+                    .repo_path
+                    .clone(),
+            );
+        } else {
+            self.active_repo_path = Some(
+                self.open_repos[self.active_repo_index]
+                    .read(cx)
+                    .repo_path
+                    .clone(),
+            );
         }
+        self.persist_config();
         cx.notify();
     }
 
@@ -131,6 +173,8 @@ impl AppState {
     pub fn set_active_repo(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.open_repos.len() {
             self.active_repo_index = index;
+            self.active_repo_path = Some(self.open_repos[index].read(cx).repo_path.clone());
+            self.persist_config();
             cx.notify();
         }
     }
@@ -175,6 +219,7 @@ impl AppState {
         cfg.theme = self.theme;
         cfg.tab_position = self.tab_position;
         cfg.recent_paths = self.recent_paths.clone();
+        cfg.active_repo_path = self.active_repo_path.clone();
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
         let _ = cfg.save();

@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::remote_url_to_web_url;
-use crate::git::types::BranchInfo;
+use crate::git::types::{BranchInfo, CompareTarget, FileInspectorMode};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use crate::ui::fetch_dialog::FetchDialogState;
@@ -601,6 +601,38 @@ pub fn render_context_menu_overlay(
                 .into_any_element(),
             );
 
+            if !is_head {
+                let (r_cmp, o_cmp, bn_cmp, cur_lbl) = (
+                    repo.clone(),
+                    overlay.clone(),
+                    branch_name.clone(),
+                    current_label.clone(),
+                );
+                list.push(
+                    menu_item(
+                        "ctx-branch-compare-head",
+                        format!("与当前分支 '{current_label}' 对比差异"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_cmp.update(cx, |s, cx| s.close_menu(cx));
+                            r_cmp.update(cx, |r, cx| {
+                                r.open_compare(
+                                    "HEAD".to_string(),
+                                    bn_cmp.clone(),
+                                    cur_lbl.clone(),
+                                    bn_cmp.clone(),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
             list.push(menu_divider(theme).into_any_element());
 
             if !is_remote {
@@ -944,7 +976,97 @@ pub fn render_context_menu_overlay(
             current_branch,
         } => {
             let current_label = current_branch.unwrap_or_else(|| "HEAD".to_string());
+            let pinned_compare = repo.read(cx).compare_pin.clone();
             let mut list: Vec<AnyElement> = Vec::new();
+
+            // 对比差异（设为对比基准 / 与已固定基准对比 / 与当前 HEAD 对比）
+            let (r_pin, o_pin, oid_pin, short_pin) =
+                (repo.clone(), overlay.clone(), oid.clone(), short_oid.clone());
+            list.push(
+                menu_item(
+                    "ctx-commit-pin-compare",
+                    format!("设为对比基准 ({short_oid})"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_pin.update(cx, |s, cx| s.close_menu(cx));
+                        r_pin.update(cx, |r, cx| {
+                            r.pin_compare_base(
+                                CompareTarget {
+                                    label: short_pin.clone(),
+                                    oid: oid_pin.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            if let Some(pin) = pinned_compare {
+                if pin.oid != oid {
+                    let (r_cmp2, o_cmp2, oid_cmp2, short_cmp2) =
+                        (repo.clone(), overlay.clone(), oid.clone(), short_oid.clone());
+                    let pin_label = pin.label.clone();
+                    let pin_oid = pin.oid.clone();
+                    list.push(
+                        menu_item(
+                            "ctx-commit-compare-pinned",
+                            format!("与基准 {pin_label} 对比差异"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                o_cmp2.update(cx, |s, cx| s.close_menu(cx));
+                                r_cmp2.update(cx, |r, cx| {
+                                    r.open_compare(
+                                        pin_oid.clone(),
+                                        oid_cmp2.clone(),
+                                        pin_label.clone(),
+                                        short_cmp2.clone(),
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+            let (r_cmph, o_cmph, oid_cmph, short_cmph, cur_lbl_h) = (
+                repo.clone(),
+                overlay.clone(),
+                oid.clone(),
+                short_oid.clone(),
+                current_label.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-compare-head",
+                    format!("与当前 {current_label} 对比差异"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cmph.update(cx, |s, cx| s.close_menu(cx));
+                        r_cmph.update(cx, |r, cx| {
+                            r.open_compare(
+                                oid_cmph.clone(),
+                                "HEAD".to_string(),
+                                short_cmph.clone(),
+                                cur_lbl_h.clone(),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
 
             // 基于此提交新建分支
             let (o1, mi1, oid1, short1) = (
@@ -1840,6 +1962,55 @@ pub fn render_context_menu_overlay(
                 )
                 .into_any_element(),
             );
+
+            if !is_dir {
+                let (r_fh, o_fh, rp_fh) = (repo.clone(), overlay.clone(), rel_path.clone());
+                list.push(
+                    menu_item(
+                        "ctx-wt-file-history",
+                        "查看文件历史",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_fh.update(cx, |s, cx| s.close_menu(cx));
+                            r_fh.update(cx, |r, cx| {
+                                r.open_file_inspector(
+                                    rp_fh.clone(),
+                                    None,
+                                    FileInspectorMode::History,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+                let (r_bl, o_bl, rp_bl) = (repo.clone(), overlay.clone(), rel_path.clone());
+                list.push(
+                    menu_item(
+                        "ctx-wt-file-blame",
+                        "查看 Git Blame",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_bl.update(cx, |s, cx| s.close_menu(cx));
+                            r_bl.update(cx, |r, cx| {
+                                r.open_file_inspector(
+                                    rp_bl.clone(),
+                                    None,
+                                    FileInspectorMode::Blame,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
             list.push(menu_divider(theme).into_any_element());
 

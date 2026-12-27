@@ -6,6 +6,9 @@ pub enum MainViewMode {
     History,
     Changes,
     Stash,
+    Reflog,
+    FileInspector,
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -260,4 +263,106 @@ pub struct SubmoduleInfo {
     pub head_oid: Option<String>,
     pub workdir_oid: Option<String>,
     pub status: SubmoduleStatusKind,
+}
+
+/// 文件历史/Blame 检查器子标签
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileInspectorMode {
+    #[default]
+    History,
+    Blame,
+}
+
+/// 单文件提交历史条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHistoryEntry {
+    pub oid: String,
+    pub short_oid: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub summary: String,
+    pub change_kind: FileChangeKind,
+}
+
+/// Git Blame 逐行追溯条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlameLine {
+    pub lineno: usize,
+    pub oid: String,
+    pub short_oid: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub content: String,
+    /// 是否为连续同一提交块的起始行（用于分组视觉降噪）
+    pub is_group_start: bool,
+}
+
+/// 差异对比目标（分支名、标签名或提交短 SHA）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompareTarget {
+    pub label: String,
+    pub oid: String,
+}
+
+/// 双提交 / 双分支差异对比结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompareDetail {
+    pub base: CompareTarget,
+    pub head: CompareTarget,
+    pub files: Vec<DiffFile>,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+}
+
+/// HEAD Reflog 移动记录条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflogEntryInfo {
+    pub index: usize,
+    pub selector: String,
+    pub oid: String,
+    pub short_oid: String,
+    pub action: String,
+    pub message: String,
+    pub committer: String,
+    pub timestamp: i64,
+}
+
+/// 提交时间范围快捷过滤
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DateRangeFilter {
+    #[default]
+    All,
+    Last7Days,
+    Last30Days,
+    Last90Days,
+}
+
+impl DateRangeFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部时间",
+            Self::Last7Days => "近 7 天",
+            Self::Last30Days => "近 30 天",
+            Self::Last90Days => "近 90 天",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Last7Days,
+            Self::Last7Days => Self::Last30Days,
+            Self::Last30Days => Self::Last90Days,
+            Self::Last90Days => Self::All,
+        }
+    }
+
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::Last7Days => Some(7),
+            Self::Last30Days => Some(30),
+            Self::Last90Days => Some(90),
+        }
+    }
 }

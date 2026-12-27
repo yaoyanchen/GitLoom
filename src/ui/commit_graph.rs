@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local};
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -172,12 +173,19 @@ fn render_graph_canvas(row: GraphRow, graph_width: f32, bg_color: Hsla) -> impl 
 pub fn render_commit_graph(
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
+    search_author_input: &Entity<InputState>,
+    search_path_input: &Entity<InputState>,
+    search_code_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
     let state = repo.read(cx);
     let total_commits = state.commits.len();
     let visible_count = state.filtered_indices.len();
-    let has_search = !state.search_query.trim().is_empty();
+    let has_search = state.has_any_search_filter();
+    let date_range = state.search_date_range;
+    let regex_mode = state.search_regex_mode;
+    let adv_open = state.search_advanced_open;
+    let is_searching_adv = state.is_searching_advanced;
     let has_head = state.head_oid.is_some();
     let is_loading = state.is_loading;
     let last_error = state.last_error.clone();
@@ -196,16 +204,23 @@ pub fn render_commit_graph(
     let theme = cx.theme();
     let repo_for_scope = repo.clone();
     let repo_for_head = repo.clone();
+    let repo_for_date = repo.clone();
+    let repo_for_regex = repo.clone();
+    let repo_for_adv = repo.clone();
+    let repo_for_clear_adv = repo.clone();
     let repo_for_clear = repo.clone();
     let repo_for_list = repo.clone();
     let overlay_for_list = overlay.clone();
+    let clear_author_inp = search_author_input.clone();
+    let clear_path_inp = search_path_input.clone();
+    let clear_code_inp = search_code_input.clone();
 
     v_flex()
         .id("tine-commit-graph")
         .size_full()
         .bg(theme.background)
         .child(
-            // 顶部表头：图形 | 提交信息 | 作者 | SHA | 时间
+            // 顶部表头：图形 | 提交信息 + 高级筛选工具 | 作者 | SHA | 时间
             h_flex()
                 .w_full()
                 .h(px(30.0))
@@ -221,10 +236,11 @@ pub fn render_commit_graph(
                 .child(
                     h_flex()
                         .flex_1()
+                        .min_w_0()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(format!(
-                            "提交信息（{}{}）",
+                            "提交（{}{}）",
                             visible_count,
                             if visible_count != total_commits {
                                 format!(" / {total_commits}")
@@ -254,12 +270,112 @@ pub fn render_commit_graph(
                                         repo_for_head.update(cx, |r, cx| r.jump_to_head(cx));
                                     }),
                             )
+                        })
+                        .child(
+                            Button::new("btn-search-date")
+                                .xsmall()
+                                .with_variant(if date_range.days().is_some() {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label(date_range.label())
+                                .on_click(move |_, _, cx| {
+                                    repo_for_date.update(cx, |r, cx| r.cycle_search_date_range(cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("btn-search-regex")
+                                .xsmall()
+                                .with_variant(if regex_mode {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label(".*")
+                                .on_click(move |_, _, cx| {
+                                    repo_for_regex.update(cx, |r, cx| r.toggle_search_regex_mode(cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("btn-search-adv-toggle")
+                                .xsmall()
+                                .with_variant(if adv_open {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label("高级筛选")
+                                .on_click(move |_, _, cx| {
+                                    repo_for_adv.update(cx, |r, cx| r.toggle_search_advanced_bar(cx));
+                                }),
+                        )
+                        .when(is_searching_adv, |hdr| {
+                            hdr.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x3B82F6))
+                                    .child("检索中..."),
+                            )
                         }),
                 )
                 .child(div().w(px(145.0)).flex_none().child("作者"))
                 .child(div().w(px(74.0)).flex_none().child("SHA"))
                 .child(div().w(px(132.0)).flex_none().child("时间")),
         )
+        .when(adv_open, |container| {
+            container.child(
+                h_flex()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.title_bar)
+                    .child(
+                        div()
+                            .w(px(155.0))
+                            .flex_none()
+                            .child(Input::new(search_author_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .child(Input::new(search_path_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(Input::new(search_code_input).xsmall()),
+                    )
+                    .when(has_search, |bar| {
+                        bar.child(
+                            Button::new("btn-clear-adv-filters")
+                                .ghost()
+                                .xsmall()
+                                .label("清除筛选")
+                                .on_click(move |_, window, cx| {
+                                    clear_author_inp.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx);
+                                    });
+                                    clear_path_inp.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx);
+                                    });
+                                    clear_code_inp.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx);
+                                    });
+                                    repo_for_clear_adv.update(cx, |r, cx| {
+                                        r.clear_all_search_filters(cx);
+                                    });
+                                }),
+                        )
+                    }),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -295,6 +411,9 @@ pub fn render_commit_graph(
                         .child("正在加载提交历史与泳道…")
                         .into_any_element()
                 } else if visible_count == 0 {
+                    let clear_author_empty = search_author_input.clone();
+                    let clear_path_empty = search_path_input.clone();
+                    let clear_code_empty = search_code_input.clone();
                     v_flex()
                         .size_full()
                         .items_center()
@@ -313,9 +432,18 @@ pub fn render_commit_graph(
                                     .outline()
                                     .xsmall()
                                     .label("清除搜索筛选")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
+                                        clear_author_empty.update(cx, |inp, cx| {
+                                            inp.set_value(String::new(), window, cx);
+                                        });
+                                        clear_path_empty.update(cx, |inp, cx| {
+                                            inp.set_value(String::new(), window, cx);
+                                        });
+                                        clear_code_empty.update(cx, |inp, cx| {
+                                            inp.set_value(String::new(), window, cx);
+                                        });
                                         repo_for_clear.update(cx, |r, cx| {
-                                            r.set_search_query(String::new(), cx);
+                                            r.clear_all_search_filters(cx);
                                         });
                                     }),
                             )

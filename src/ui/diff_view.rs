@@ -11,8 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{
-    CommitDetail, DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind, FilePreviewContent,
-    ImageDiffData, ImageDiffMode, ImageSide, RefBadge, TreeDirEntry,
+    CommitDetail, DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind, FileInspectorMode,
+    FilePreviewContent, ImageDiffData, ImageDiffMode, ImageSide, RefBadge, TreeDirEntry,
 };
 use crate::state::repo_state::{DetailTab, RepoState, StatusBannerKind};
 use crate::ui::avatar::render_author_avatar;
@@ -713,7 +713,7 @@ fn render_image_side_card(
         .into_any_element()
 }
 
-fn render_image_diff(
+pub(crate) fn render_image_diff(
     image: &ImageDiffData,
     mode: ImageDiffMode,
     repo: Option<&Entity<RepoState>>,
@@ -981,158 +981,268 @@ fn render_unified_diff_impl(
             .into_any_element();
     }
 
+    let selection_count: usize = interactive
+        .as_ref()
+        .map(|ctx| ctx.selected_lines.len())
+        .unwrap_or(0);
+    let repo_mouse_up = interactive.as_ref().map(|ctx| ctx.repo.clone());
+    let sel_border = if is_dark { rgb(0x60A5FA) } else { rgb(0x3B82F6) };
+
     let base = v_flex()
         .id("unified-diff-scroll")
         .size_full()
         .font_family(mono)
         .text_size(px(12.0))
-        .line_height(px(18.0));
+        .line_height(px(18.0))
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            if let Some(repo) = &repo_mouse_up {
+                repo.update(cx, |r, _| r.end_diff_line_drag());
+            }
+        });
     let scroll = if opts.wrap_lines {
         base.overflow_y_scrollbar()
     } else {
         base.overflow_scrollbar()
     };
 
-    scroll
-        .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
-            let intraline = compute_hunk_intraline_maps(&hunk.lines);
-            v_flex()
-                .w_full()
-                .child(render_hunk_header(
-                    hunk_idx,
-                    hunk,
-                    &file.path,
-                    hunk_bg,
-                    interactive.as_ref(),
-                    copy_repo,
-                    cx,
-                ))
-                .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
-                    let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
-                    let is_selected = interactive
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.selected_lines.contains(&(hunk_idx, line_idx)));
-                    let bg = if is_selected {
-                        Some(sel_bg)
-                    } else {
-                        match line.origin {
-                            '+' => Some(add_bg),
-                            '-' => Some(del_bg),
-                            _ => None,
-                        }
-                    };
-                    let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
-                    let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
-                    let repo_toggle = interactive.as_ref().map(|ctx| ctx.repo.clone());
-                    let repo_copy_line = copy_repo.cloned();
-                    let line_text_copy = line.content.clone();
-                    let styled = build_styled_line(
-                        &line.content,
-                        lang,
-                        &intraline[line_idx],
-                        opts.search_query,
-                        line.origin,
-                        is_dark,
-                    );
+    let diff_content = scroll.children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
+        let intraline = compute_hunk_intraline_maps(&hunk.lines);
+        let hunk_line_count = hunk.lines.len();
+        v_flex()
+            .w_full()
+            .child(render_hunk_header(
+                hunk_idx,
+                hunk,
+                &file.path,
+                hunk_bg,
+                interactive.as_ref(),
+                copy_repo,
+                cx,
+            ))
+            .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
+                let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
+                let is_selected = interactive
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.selected_lines.contains(&(hunk_idx, line_idx)));
+                let prev_selected = line_idx > 0
+                    && interactive.as_ref().is_some_and(|ctx| {
+                        ctx.selected_lines.contains(&(hunk_idx, line_idx - 1))
+                    });
+                let next_selected = line_idx + 1 < hunk_line_count
+                    && interactive.as_ref().is_some_and(|ctx| {
+                        ctx.selected_lines.contains(&(hunk_idx, line_idx + 1))
+                    });
+                let bg = if is_selected {
+                    Some(sel_bg)
+                } else {
+                    match line.origin {
+                        '+' => Some(add_bg),
+                        '-' => Some(del_bg),
+                        _ => None,
+                    }
+                };
+                let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
+                let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
+                let repo_down = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                let repo_move = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                let repo_up = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                let repo_clear_ctx = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                let repo_copy_line = copy_repo.cloned();
+                let line_text_copy = line.content.clone();
+                let styled = build_styled_line(
+                    &line.content,
+                    lang,
+                    &intraline[line_idx],
+                    opts.search_query,
+                    line.origin,
+                    is_dark,
+                );
 
-                    h_flex()
-                        .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
-                        .w_full()
-                        .px(px(6.0))
-                        .py(px(0.5))
-                        .when_some(bg, |el, color| el.bg(color))
-                        .when(is_selected, |el| {
-                            el.border_l_2().border_color(rgb(0x3B82F6))
-                        })
-                        .when(is_selectable, |el| {
-                            el.cursor_pointer().on_click(move |_, _, cx| {
-                                if let Some(repo) = &repo_toggle {
+                h_flex()
+                    .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(0.5))
+                    .when_some(bg, |el, color| el.bg(color))
+                    .when(is_selected, |el| {
+                        el.border_l_2()
+                            .when(!prev_selected, |d| d.border_t_1())
+                            .when(!next_selected, |d| d.border_b_1())
+                            .border_color(sel_border)
+                    })
+                    .when(interactive.is_some(), |el| {
+                        el.on_mouse_move(move |ev, _, cx| {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                if let Some(repo) = &repo_move {
                                     repo.update(cx, |r, cx| {
-                                        r.toggle_diff_line(hunk_idx, line_idx, cx)
+                                        r.update_diff_line_drag(hunk_idx, line_idx, cx);
+                                    });
+                                }
+                            }
+                        })
+                    })
+                    .when(is_selectable, |el| {
+                        el.cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                if let Some(repo) = &repo_down {
+                                    let shift = ev.modifiers.shift;
+                                    let ctrl = ev.modifiers.control || ev.modifiers.platform;
+                                    repo.update(cx, |r, cx| {
+                                        r.begin_diff_line_drag(
+                                            hunk_idx, line_idx, shift, ctrl, cx,
+                                        );
                                     });
                                 }
                             })
-                        })
-                        .when(!is_selectable, |el| {
-                            el.on_click(move |ev, _, cx| {
-                                if ev.click_count() >= 2 {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        line_text_copy.clone(),
-                                    ));
-                                    if let Some(repo) = &repo_copy_line {
-                                        repo.update(cx, |r, cx| {
-                                            r.show_feedback(
-                                                StatusBannerKind::Success,
-                                                "✓ 已复制该行代码",
-                                                cx,
-                                            );
-                                        });
-                                    }
+                            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                if let Some(repo) = &repo_up {
+                                    repo.update(cx, |r, _| r.end_diff_line_drag());
                                 }
                             })
+                    })
+                    .when(!is_selectable, |el| {
+                        el.on_click(move |ev, _, cx| {
+                            if ev.click_count() >= 2 {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    line_text_copy.clone(),
+                                ));
+                                if let Some(repo) = &repo_copy_line {
+                                    repo.update(cx, |r, cx| {
+                                        r.show_feedback(
+                                            StatusBannerKind::Success,
+                                            "✓ 已复制该行代码",
+                                            cx,
+                                        );
+                                    });
+                                }
+                            } else if let Some(repo) = &repo_clear_ctx {
+                                repo.update(cx, |r, cx| r.clear_selected_diff_lines(cx));
+                            }
                         })
-                        .when(interactive.is_some(), |el| {
-                            el.child(
-                                div()
-                                    .w(px(16.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.5))
-                                    .text_color(if is_selected {
-                                        rgb(0x3B82F6).into()
+                    })
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .flex_none()
+                            .pr(px(6.0))
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child(old_no),
+                    )
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .flex_none()
+                            .pr(px(6.0))
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child(new_no),
+                    )
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_none()
+                            .text_color(match line.origin {
+                                '+' => rgb(0x22C55E).into(),
+                                '-' => rgb(0xEF4444).into(),
+                                _ => theme.muted_foreground,
+                            })
+                            .child(line.origin.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!opts.wrap_lines, |d| d.whitespace_nowrap())
+                            .text_color(theme.foreground)
+                            .child(styled),
+                    )
+            }))
+    }));
+
+    // 浮动暂存/丢弃操作条固定在可视视口右上角，确保小窗口或横向/纵向滚动时始终可见
+    div()
+        .relative()
+        .size_full()
+        .child(diff_content)
+        .when(selection_count > 0, |wrap| {
+            let Some(ctx) = interactive.as_ref() else {
+                return wrap;
+            };
+            let staged = ctx.staged;
+            let repo_stage = ctx.repo.clone();
+            let repo_clear = ctx.repo.clone();
+            let overlay_discard = ctx.overlay.clone();
+            let file_path_discard = file.path.clone();
+            wrap.child(
+                h_flex()
+                    .id("diff-selection-floating-actions")
+                    .absolute()
+                    .top(px(6.0))
+                    .right(px(14.0))
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .font_family(theme.font_family.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        Button::new("diff-float-stage-lines")
+                            .primary()
+                            .xsmall()
+                            .label(if staged {
+                                format!("取消暂存 ({selection_count})")
+                            } else {
+                                format!("暂存 ({selection_count})")
+                            })
+                            .on_click(move |_, _, cx| {
+                                repo_stage.update(cx, |r, cx| {
+                                    if staged {
+                                        r.run_unstage_selected_lines(cx);
                                     } else {
-                                        theme.muted_foreground.opacity(0.45)
-                                    })
-                                    .child(if !is_selectable {
-                                        ""
-                                    } else if is_selected {
-                                        "☑"
-                                    } else {
-                                        "☐"
-                                    }),
-                            )
-                        })
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .flex_none()
-                                .pr(px(6.0))
-                                .text_right()
-                                .text_color(theme.muted_foreground)
-                                .child(old_no),
+                                        r.run_stage_selected_lines(cx);
+                                    }
+                                });
+                            }),
+                    )
+                    .when(!staged, |bar| {
+                        bar.child(
+                            Button::new("diff-float-discard-lines")
+                                .outline()
+                                .xsmall()
+                                .label("丢弃...")
+                                .on_click(move |_, _, cx| {
+                                    overlay_discard.update(cx, |o, cx| {
+                                        o.open_confirm(
+                                            ConfirmModalKind::DiscardSelectedLines {
+                                                count: selection_count,
+                                                file_path: file_path_discard.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                }),
                         )
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .flex_none()
-                                .pr(px(6.0))
-                                .text_right()
-                                .text_color(theme.muted_foreground)
-                                .child(new_no),
-                        )
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .flex_none()
-                                .text_color(match line.origin {
-                                    '+' => rgb(0x22C55E).into(),
-                                    '-' => rgb(0xEF4444).into(),
-                                    _ => theme.muted_foreground,
-                                })
-                                .child(line.origin.to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .when(!opts.wrap_lines, |d| d.whitespace_nowrap())
-                                .text_color(theme.foreground)
-                                .child(styled),
-                        )
-                }))
-        }))
+                    })
+                    .child(
+                        Button::new("diff-float-clear-lines")
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .on_click(move |_, _, cx| {
+                                repo_clear.update(cx, |r, cx| {
+                                    r.clear_selected_diff_lines(cx);
+                                });
+                            }),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
@@ -1579,14 +1689,19 @@ fn render_file_tree_tab(
                 .child(match preview {
                     Some(p) => {
                         let path_copy = p.path.clone();
+                        let path_hist = p.path.clone();
+                        let path_blame = p.path.clone();
+                        let rev_for_blame = repo.read(cx).selected_commit.clone();
                         let repo_copy = repo.clone();
+                        let repo_hist = repo.clone();
+                        let repo_blame = repo.clone();
                         let size_text = format_byte_size(p.size);
                         v_flex()
                             .size_full()
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(32.0))
+                                    .h(px(28.0))
                                     .px(px(12.0))
                                     .items_center()
                                     .justify_between()
@@ -1608,15 +1723,48 @@ fn render_file_tree_tab(
                                         h_flex()
                                             .flex_none()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .gap(px(4.0))
                                             .child(
                                                 div()
+                                                    .mr(px(4.0))
                                                     .text_size(px(11.5))
                                                     .text_color(theme.muted_foreground)
                                                     .child(if p.truncated {
                                                         format!("{size_text}（已截断预览前 256 KB）")
                                                     } else {
                                                         size_text
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("tree-file-history")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("历史")
+                                                    .on_click(move |_, _, cx| {
+                                                        repo_hist.update(cx, |r, cx| {
+                                                            r.open_file_inspector(
+                                                                path_hist.clone(),
+                                                                None,
+                                                                FileInspectorMode::History,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("tree-file-blame")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Blame")
+                                                    .on_click(move |_, _, cx| {
+                                                        repo_blame.update(cx, |r, cx| {
+                                                            r.open_file_inspector(
+                                                                path_blame.clone(),
+                                                                rev_for_blame.clone(),
+                                                                FileInspectorMode::Blame,
+                                                                cx,
+                                                            );
+                                                        });
                                                     }),
                                             )
                                             .child(
@@ -1949,8 +2097,13 @@ pub fn render_diff_view(
                             Some(file) => {
                                 let path_copy = file.path.clone();
                                 let path_reveal = file.path.clone();
+                                let path_hist = file.path.clone();
+                                let path_blame = file.path.clone();
+                                let commit_oid_blame = Some(d.oid.clone());
                                 let repo_copy = repo.clone();
                                 let repo_reveal = repo.clone();
+                                let repo_hist = repo.clone();
+                                let repo_blame = repo.clone();
                                 let diff_opts = DiffRenderOptions {
                                     wrap_lines: diff_wrap,
                                     search_query: &diff_search_q,
@@ -2000,6 +2153,38 @@ pub fn render_diff_view(
                                                                     .text_color(rgb(0xEF4444))
                                                                     .child(format!("-{}", file.deletions)),
                                                             ),
+                                                    )
+                                                    .child(
+                                                        Button::new("diff-file-history")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("历史")
+                                                            .on_click(move |_, _, cx| {
+                                                                repo_hist.update(cx, |r, cx| {
+                                                                    r.open_file_inspector(
+                                                                        path_hist.clone(),
+                                                                        None,
+                                                                        FileInspectorMode::History,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("diff-file-blame")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Blame")
+                                                            .on_click(move |_, _, cx| {
+                                                                repo_blame.update(cx, |r, cx| {
+                                                                    r.open_file_inspector(
+                                                                        path_blame.clone(),
+                                                                        commit_oid_blame.clone(),
+                                                                        FileInspectorMode::Blame,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
                                                     )
                                                     .child(
                                                         Button::new("diff-file-copy-path")
