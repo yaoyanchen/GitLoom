@@ -6,6 +6,7 @@ pub mod diff_view;
 pub mod fetch_dialog;
 pub mod pull_dialog;
 pub mod push_dialog;
+pub mod rebase_dialog;
 pub mod sidebar;
 pub mod toolbar;
 pub mod win_theme;

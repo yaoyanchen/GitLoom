@@ -61,6 +61,7 @@ struct RepoSnapshot {
     graph_rows: Vec<GraphRow>,
     head_oid: Option<String>,
     head_ancestors: HashSet<String>,
+    is_rebasing: bool,
     working_tree: WorkingTreeStatus,
 }
 
@@ -105,6 +106,7 @@ pub struct RepoState {
     pub graph_rows: Vec<GraphRow>,
     pub head_oid: Option<String>,
     pub head_ancestors: HashSet<String>,
+    pub is_rebasing: bool,
     pub search_query: String,
     pub branch_filter: String,
     pub collapsed_groups: HashSet<String>,
@@ -149,6 +151,7 @@ impl RepoState {
             graph_rows: Vec::new(),
             head_oid: None,
             head_ancestors: HashSet::new(),
+            is_rebasing: false,
             search_query: String::new(),
             branch_filter: String::new(),
             collapsed_groups: HashSet::new(),
@@ -304,6 +307,7 @@ impl RepoState {
                                 .map(|c| c.oid.clone())
                         });
                     let head_ancestors = compute_head_ancestors(&commits, head_oid.as_deref());
+                    let is_rebasing = reader.is_rebasing();
                     let working_tree = reader.load_working_tree_status()?;
                     Ok(RepoSnapshot {
                         branches,
@@ -313,6 +317,7 @@ impl RepoState {
                         graph_rows,
                         head_oid,
                         head_ancestors,
+                        is_rebasing,
                         working_tree,
                     })
                 })
@@ -329,6 +334,7 @@ impl RepoState {
                         state.graph_rows = snapshot.graph_rows;
                         state.head_oid = snapshot.head_oid;
                         state.head_ancestors = snapshot.head_ancestors;
+                        state.is_rebasing = snapshot.is_rebasing;
                         state.working_tree = snapshot.working_tree;
                         state.last_error = None;
                         state.recompute_filtered_indices();
@@ -749,6 +755,33 @@ impl RepoState {
     pub fn run_rebase_branch(&mut self, onto: String, cx: &mut Context<Self>) {
         let label = format!("变基到 {onto}");
         self.run_git_action(label, cx, move |p| cli::rebase_branch(&p, &onto));
+    }
+
+    pub fn run_interactive_rebase(
+        &mut self,
+        onto: Option<String>,
+        onto_label: String,
+        entries: Vec<cli::RebaseTodoEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_jump_to_head = true;
+        let label = format!("交互式变基到 {onto_label}");
+        self.run_git_action(label, cx, move |p| {
+            cli::interactive_rebase(&p, onto.as_deref(), &entries)
+        });
+    }
+
+    pub fn run_rebase_continue(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("继续变基 (Rebase Continue)", cx, |p| cli::rebase_continue(&p));
+    }
+
+    pub fn run_rebase_skip(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("跳过当前提交 (Rebase Skip)", cx, |p| cli::rebase_skip(&p));
+    }
+
+    pub fn run_rebase_abort(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("中止变基 (Rebase Abort)", cx, |p| cli::rebase_abort(&p));
     }
 
     pub fn run_create_tag(

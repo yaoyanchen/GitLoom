@@ -10,6 +10,7 @@ use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use crate::ui::fetch_dialog::FetchDialogState;
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
+use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuKind {
@@ -97,7 +98,7 @@ pub enum ConfirmModalKind {
     },
 }
 
-/// 统一管理全局右键菜单、轻量级输入弹窗、二次确认弹窗及 Fetch/Pull/Push 弹窗
+/// 统一管理全局右键菜单、轻量级输入弹窗、二次确认弹窗及 Fetch/Pull/Push/Rebase 弹窗
 #[derive(Default)]
 pub struct UiOverlayState {
     pub menu: Option<ContextMenuKind>,
@@ -106,6 +107,7 @@ pub struct UiOverlayState {
     pub fetch: Option<FetchDialogState>,
     pub pull: Option<PullDialogState>,
     pub push: Option<PushDialogState>,
+    pub rebase: Option<RebaseDialogState>,
 }
 
 impl UiOverlayState {
@@ -116,6 +118,7 @@ impl UiOverlayState {
             || self.fetch.is_some()
             || self.pull.is_some()
             || self.push.is_some()
+            || self.rebase.is_some()
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -143,6 +146,7 @@ impl UiOverlayState {
         self.fetch = None;
         self.pull = None;
         self.push = None;
+        self.rebase = None;
         self.modal = Some(modal);
         modal_input.update(cx, |input, cx| {
             input.set_value(initial_value.to_string(), window, cx);
@@ -164,6 +168,7 @@ impl UiOverlayState {
         self.fetch = None;
         self.pull = None;
         self.push = None;
+        self.rebase = None;
         self.confirm = Some(confirm);
         cx.notify();
     }
@@ -181,6 +186,7 @@ impl UiOverlayState {
         self.confirm = None;
         self.pull = None;
         self.push = None;
+        self.rebase = None;
         self.fetch = Some(fetch);
         cx.notify();
     }
@@ -198,6 +204,7 @@ impl UiOverlayState {
         self.confirm = None;
         self.fetch = None;
         self.push = None;
+        self.rebase = None;
         self.pull = Some(pull);
         cx.notify();
     }
@@ -215,6 +222,7 @@ impl UiOverlayState {
         self.confirm = None;
         self.fetch = None;
         self.pull = None;
+        self.rebase = None;
         self.push = Some(push);
         cx.notify();
     }
@@ -222,6 +230,24 @@ impl UiOverlayState {
     pub fn close_push(&mut self, cx: &mut Context<Self>) {
         if self.push.is_some() {
             self.push = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_rebase_dialog(&mut self, rebase: RebaseDialogState, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
+        self.push = None;
+        self.rebase = Some(rebase);
+        cx.notify();
+    }
+
+    pub fn close_rebase(&mut self, cx: &mut Context<Self>) {
+        if self.rebase.is_some() {
+            self.rebase = None;
             cx.notify();
         }
     }
@@ -234,6 +260,7 @@ impl UiOverlayState {
             self.fetch = None;
             self.pull = None;
             self.push = None;
+            self.rebase = None;
             cx.notify();
         }
     }
@@ -511,6 +538,36 @@ pub fn render_context_menu_overlay(
                     move |_, _, cx| {
                         o6.update(cx, |s, cx| s.close_menu(cx));
                         r6.update(cx, |r, cx| r.run_rebase_branch(bn6.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 交互式变基到该分支
+            let (r6i, o6i, bn6i, cur6i) = (
+                repo.clone(),
+                overlay.clone(),
+                branch_name.clone(),
+                current_label.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-branch-interactive-rebase",
+                    format!("将 '{current_label}' 交互式变基到 '{branch_name}'..."),
+                    None,
+                    is_head || same_as_head,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        let repo_path = r6i.read(cx).repo_path.clone();
+                        open_interactive_rebase_dialog(
+                            o6i.clone(),
+                            repo_path,
+                            Some(bn6i.clone()),
+                            bn6i.clone(),
+                            cur6i.clone(),
+                            cx,
+                        );
                     },
                 )
                 .into_any_element(),
@@ -795,6 +852,50 @@ pub fn render_context_menu_overlay(
                                 cx,
                             );
                         });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 交互式变基（从该提交的父提交起，包含该提交本身）
+            let (r3i, o3i, oid3i, short3i, br3i) = (
+                repo.clone(),
+                overlay.clone(),
+                oid.clone(),
+                short_oid.clone(),
+                current_label.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-interactive-rebase",
+                    format!("交互式变基 (Interactive Rebase，含 {short_oid})..."),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        let (repo_path, first_parent) = {
+                            let r = r3i.read(cx);
+                            let parent = r
+                                .commits
+                                .iter()
+                                .find(|c| c.oid == oid3i)
+                                .and_then(|c| c.parents.first().cloned());
+                            (r.repo_path.clone(), parent)
+                        };
+                        let onto_label = if first_parent.is_some() {
+                            format!("{short3i}^ (含 {short3i})")
+                        } else {
+                            format!("根提交 (含 {short3i})")
+                        };
+                        open_interactive_rebase_dialog(
+                            o3i.clone(),
+                            repo_path,
+                            first_parent,
+                            onto_label,
+                            br3i.clone(),
+                            cx,
+                        );
                     },
                 )
                 .into_any_element(),

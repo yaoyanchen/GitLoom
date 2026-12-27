@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -287,8 +288,12 @@ pub fn render_commit_graph(
                         .child("没有匹配的提交记录")
                         .into_any_element()
                 } else {
-                    uniform_list(
-                        "tine-commit-uniform-list",
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            uniform_list(
+                                "tine-commit-uniform-list",
                         visible_count,
                         move |range, _window, cx| {
                             let state = repo_for_list.read(cx);
@@ -465,10 +470,12 @@ pub fn render_commit_graph(
                             }
                             items
                         },
-                    )
-                    .size_full()
-                    .track_scroll(&scroll_handle)
-                    .into_any_element()
+                            )
+                            .size_full()
+                            .track_scroll(&scroll_handle),
+                        )
+                        .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Always))
+                        .into_any_element()
                 }),
         )
 }

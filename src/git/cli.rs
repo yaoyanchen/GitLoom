@@ -423,6 +423,256 @@ pub fn rebase_branch(repo_path: &Path, onto: &str) -> Result<String> {
     run_git(repo_path, &["rebase", onto])
 }
 
+/// 交互式变基（Interactive Rebase）中单条提交的动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RebaseTodoAction {
+    #[default]
+    Pick,
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseTodoAction {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Pick => "保留",
+            Self::Reword => "改写",
+            Self::Squash => "压缩",
+            Self::Fixup => "静默",
+            Self::Drop => "丢弃",
+        }
+    }
+}
+
+/// 交互式变基列表中的一条提交项
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseTodoEntry {
+    pub oid: String,
+    pub short_oid: String,
+    pub author: String,
+    pub original_message: String,
+    pub action: RebaseTodoAction,
+    pub new_message: Option<String>,
+}
+
+impl RebaseTodoEntry {
+    pub fn display_summary(&self) -> String {
+        let src = self
+            .new_message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&self.original_message);
+        src.lines().next().unwrap_or("").trim().to_string()
+    }
+}
+
+fn parse_rebase_commits_output(raw: &str) -> Vec<RebaseTodoEntry> {
+    raw.split('\x1e')
+        .filter_map(|rec| {
+            let rec = rec.trim_matches(|c| c == '\r' || c == '\n');
+            if rec.is_empty() {
+                return None;
+            }
+            let mut parts = rec.splitn(4, '\x1f');
+            let oid = parts.next()?.trim().to_string();
+            let short_oid = parts.next()?.trim().to_string();
+            let author = parts.next()?.trim().to_string();
+            let original_message = parts.next().unwrap_or("").trim().to_string();
+            if oid.is_empty() {
+                return None;
+            }
+            Some(RebaseTodoEntry {
+                oid,
+                short_oid,
+                author,
+                original_message,
+                action: RebaseTodoAction::Pick,
+                new_message: None,
+            })
+        })
+        .collect()
+}
+
+/// 列出交互式变基范围内的提交（按执行顺序：最早 → 最新）
+pub fn list_rebase_commits(repo_path: &Path, onto: Option<&str>) -> Result<Vec<RebaseTodoEntry>> {
+    let range = match onto.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => format!("{base}..HEAD"),
+        None => "HEAD".to_string(),
+    };
+    let output = run_git(
+        repo_path,
+        &[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--format=%H%x1f%h%x1f%an%x1f%B%x1e",
+            &range,
+        ],
+    )?;
+    Ok(parse_rebase_commits_output(&output))
+}
+
+fn to_git_sh_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn escape_sh_single_quoted(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// 根据用户编排的 todo 列表生成 git-rebase-todo 脚本，并将自定义提交说明写入临时目录
+fn build_rebase_todo_script(entries: &[RebaseTodoEntry], msg_dir: &Path) -> Result<String> {
+    let mut lines = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let first_line = entry
+            .original_message
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        let custom_msg = entry
+            .new_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != entry.original_message.trim());
+
+        match entry.action {
+            RebaseTodoAction::Pick => {
+                lines.push(format!("pick {} {first_line}", entry.oid));
+            }
+            RebaseTodoAction::Reword => {
+                lines.push(format!("pick {} {first_line}", entry.oid));
+                if let Some(msg) = custom_msg {
+                    let msg_file = msg_dir.join(format!("msg_{idx}.txt"));
+                    std::fs::write(&msg_file, msg)
+                        .with_context(|| format!("写入变基提交说明失败: {}", msg_file.display()))?;
+                    let escaped = escape_sh_single_quoted(&to_git_sh_path(&msg_file));
+                    lines.push(format!("exec git commit --amend -F '{escaped}'"));
+                }
+            }
+            RebaseTodoAction::Squash => {
+                lines.push(format!("squash {} {first_line}", entry.oid));
+                if let Some(msg) = custom_msg {
+                    let msg_file = msg_dir.join(format!("msg_{idx}.txt"));
+                    std::fs::write(&msg_file, msg)
+                        .with_context(|| format!("写入压缩提交说明失败: {}", msg_file.display()))?;
+                    let escaped = escape_sh_single_quoted(&to_git_sh_path(&msg_file));
+                    lines.push(format!("exec git commit --amend -F '{escaped}'"));
+                }
+            }
+            RebaseTodoAction::Fixup => {
+                lines.push(format!("fixup {} {first_line}", entry.oid));
+            }
+            RebaseTodoAction::Drop => {
+                lines.push(format!("drop {} {first_line}", entry.oid));
+            }
+        }
+    }
+    lines.push(String::new());
+    Ok(lines.join("\n"))
+}
+
+fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" ")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("退出码 {:?}", output.status.code())
+        };
+        bail!("{detail}");
+    }
+}
+
+fn self_editor_cmd(subcmd: &str, extra_path: Option<&Path>) -> Result<String> {
+    let exe = std::env::current_exe().with_context(|| "获取 Tine 可执行文件路径失败")?;
+    let exe_escaped = escape_sh_single_quoted(&to_git_sh_path(&exe));
+    match extra_path {
+        Some(p) => {
+            let path_escaped = escape_sh_single_quoted(&to_git_sh_path(p));
+            Ok(format!("'{exe_escaped}' --tine-git-editor {subcmd} '{path_escaped}'"))
+        }
+        None => Ok(format!("'{exe_escaped}' --tine-git-editor {subcmd}")),
+    }
+}
+
+/// 执行交互式变基（使用 Tine 自身作为非交互式 GIT_SEQUENCE_EDITOR / GIT_EDITOR，避免终端弹窗与挂起）
+pub fn interactive_rebase(
+    repo_path: &Path,
+    onto: Option<&str>,
+    entries: &[RebaseTodoEntry],
+) -> Result<String> {
+    if entries.is_empty() {
+        bail!("没有可参与交互式变基的提交");
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!("tine_rebase_{}_{stamp}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir)
+        .with_context(|| format!("创建变基临时目录失败: {}", temp_dir.display()))?;
+
+    let todo_script = build_rebase_todo_script(entries, &temp_dir)?;
+    let todo_file = temp_dir.join("git-rebase-todo");
+    std::fs::write(&todo_file, todo_script)
+        .with_context(|| format!("写入变基计划失败: {}", todo_file.display()))?;
+
+    let seq_editor = self_editor_cmd("sequence", Some(&todo_file))?;
+    let msg_editor = self_editor_cmd("noop", None)?;
+    let envs = [
+        ("GIT_SEQUENCE_EDITOR", seq_editor),
+        ("GIT_EDITOR", msg_editor),
+    ];
+
+    let result = match onto.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => run_git_with_env(repo_path, &["rebase", "-i", base], &envs),
+        None => run_git_with_env(repo_path, &["rebase", "-i", "--root"], &envs),
+    };
+    if result.is_ok() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+    result
+}
+
+pub fn rebase_continue(repo_path: &Path) -> Result<String> {
+    let msg_editor = self_editor_cmd("noop", None)?;
+    run_git_with_env(repo_path, &["rebase", "--continue"], &[("GIT_EDITOR", msg_editor)])
+}
+
+pub fn rebase_skip(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["rebase", "--skip"])
+}
+
+pub fn rebase_abort(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["rebase", "--abort"])
+}
+
 pub fn create_tag(repo_path: &Path, tag_name: &str, target: Option<&str>) -> Result<String> {
     let tag_name = tag_name.trim();
     if tag_name.is_empty() {
@@ -475,8 +725,9 @@ pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::{
-        delete_remote_branch_args, explorer_full_path, explorer_select_arg, fetch_args, pull_args,
-        push_args,
+        RebaseTodoAction, build_rebase_todo_script, delete_remote_branch_args,
+        explorer_full_path, explorer_select_arg, fetch_args, parse_rebase_commits_output,
+        pull_args, push_args,
     };
     use std::path::Path;
 
@@ -557,5 +808,29 @@ mod tests {
             delete_remote_branch_args("origin", "feature/old"),
             vec!["push", "origin", "--delete", "feature/old"]
         );
+    }
+
+    #[test]
+    fn test_parse_rebase_commits_and_build_todo_script() {
+        let raw = "aaa1111\x1faaa1111\x1fAlice\x1ffeat: first commit\n\nbody line\x1ebbb2222\x1fbbb2222\x1fBob\x1ffix: second\x1e";
+        let mut entries = parse_rebase_commits_output(raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].oid, "aaa1111");
+        assert_eq!(entries[0].author, "Alice");
+        assert!(entries[0].original_message.contains("body line"));
+
+        entries[0].action = RebaseTodoAction::Reword;
+        entries[0].new_message = Some("feat: 改写后的说明".to_string());
+        entries[1].action = RebaseTodoAction::Squash;
+
+        let tmp = std::env::temp_dir().join(format!("tine_test_rebase_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script = build_rebase_todo_script(&entries, &tmp).unwrap();
+        assert!(script.contains("pick aaa1111 feat: first commit"));
+        assert!(script.contains("exec git commit --amend -F '"));
+        assert!(script.contains("squash bbb2222 fix: second"));
+        let saved = std::fs::read_to_string(tmp.join("msg_0.txt")).unwrap();
+        assert_eq!(saved, "feat: 改写后的说明");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

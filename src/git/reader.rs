@@ -41,6 +41,12 @@ impl GitReader {
         &self.repo_path
     }
 
+    /// 检查仓库当前是否正处于 rebase 进行中（如发生冲突暂停等待继续/中止）
+    pub fn is_rebasing(&self) -> bool {
+        let git_dir = self.repo.path();
+        git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
+    }
+
     /// 读取全部本地分支与远端分支（含 HEAD 标记及 ahead/behind 计数）
     pub fn load_branches(&self) -> Result<Vec<BranchInfo>> {
         let mut result = Vec::new();

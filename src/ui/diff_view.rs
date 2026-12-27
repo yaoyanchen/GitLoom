@@ -1,5 +1,6 @@
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -121,7 +122,7 @@ fn render_details_tab(
     v_flex()
         .id("commit-detail-scroll")
         .size_full()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .p(px(16.0))
         .gap(px(16.0))
         .child(
@@ -404,7 +405,7 @@ pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
     v_flex()
         .id("unified-diff-scroll")
         .size_full()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .font_family(mono)
         .text_size(px(13.0))
         .children(file.hunks.iter().map(|hunk| {
@@ -510,7 +511,7 @@ pub(crate) fn render_split_diff(file: &DiffFile, cx: &App) -> AnyElement {
     v_flex()
         .id("split-diff-scroll")
         .size_full()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .font_family(mono)
         .text_size(px(13.0))
         .children(file.hunks.iter().map(|hunk| {
@@ -766,7 +767,7 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                             .w(px(270.0))
                             .h_full()
                             .flex_none()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .border_r_1()
                             .border_color(theme.border)
                             .p(px(8.0))

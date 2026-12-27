@@ -13,7 +13,28 @@ use crate::state::app_state::AppState;
 use crate::ui::toolbar::apply_tine_theme;
 use crate::ui::workspace::WorkspaceView;
 
+fn maybe_run_internal_git_editor() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some("--tine-git-editor") {
+        return;
+    }
+    let code = match args.get(2).map(String::as_str) {
+        Some("noop") => 0,
+        Some("sequence") => match (args.get(3), args.get(4)) {
+            (Some(src), Some(dst)) => match std::fs::read(src).and_then(|bytes| std::fs::write(dst, bytes)) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+            _ => 1,
+        },
+        _ => 1,
+    };
+    std::process::exit(code);
+}
+
 fn main() {
+    maybe_run_internal_git_editor();
+
     let config = AppConfig::load();
     let initial_theme = config.theme;
     let initial_width = config.window_width;

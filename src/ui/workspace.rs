@@ -19,6 +19,7 @@ use crate::ui::diff_view::render_diff_view;
 use crate::ui::fetch_dialog::render_fetch_dialog_overlay;
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::render_push_dialog_overlay;
+use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
 
@@ -30,6 +31,7 @@ pub struct WorkspaceView {
     modal_input: Entity<InputState>,
     commit_subject_input: Entity<InputState>,
     commit_body_input: Entity<InputState>,
+    rebase_msg_input: Entity<InputState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
     _app_subscription: Subscription,
@@ -37,6 +39,7 @@ pub struct WorkspaceView {
     _search_subscription: Subscription,
     _branch_filter_subscription: Subscription,
     _modal_input_subscription: Subscription,
+    _rebase_msg_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
 
@@ -52,6 +55,8 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("提交标题（必填）..."));
         let commit_body_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("详细描述（可选）..."));
+        let rebase_msg_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
             let active = app_state.read(cx).active_repo();
@@ -90,6 +95,18 @@ impl WorkspaceView {
             }
         });
 
+        let rebase_msg_sub = cx.subscribe(&rebase_msg_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let val = input.read(cx).value().to_string();
+                this.overlay.update(cx, |o, cx| {
+                    if let Some(dialog) = o.rebase.as_mut() {
+                        dialog.set_selected_message(val);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+
         let initial_repo = app_state.read(cx).active_repo();
         let mut view = Self {
             app_state,
@@ -99,6 +116,7 @@ impl WorkspaceView {
             modal_input,
             commit_subject_input,
             commit_body_input,
+            rebase_msg_input,
             observed_repo: None,
             last_synced_repo_id: None,
             _app_subscription: app_sub,
@@ -106,6 +124,7 @@ impl WorkspaceView {
             _search_subscription: search_sub,
             _branch_filter_subscription: branch_sub,
             _modal_input_subscription: modal_sub,
+            _rebase_msg_subscription: rebase_msg_sub,
             _repo_subscription: None,
         };
         view.sync_repo_observer(initial_repo, cx);
@@ -156,10 +175,14 @@ impl Render for WorkspaceView {
         let repo_banner = active_repo
             .as_ref()
             .and_then(|r| r.read(cx).status_banner.clone());
+        let is_rebasing = active_repo
+            .as_ref()
+            .is_some_and(|r| r.read(cx).is_rebasing);
 
         let app_for_empty = self.app_state.clone();
         let app_for_dismiss = self.app_state.clone();
         let repo_for_banner_dismiss = active_repo.clone();
+        let repo_for_rebase_bar = active_repo.clone();
         let viewport = window.viewport_size();
 
         let context_menu_el = active_repo.as_ref().and_then(|repo| {
@@ -180,6 +203,9 @@ impl Render for WorkspaceView {
         let push_el = active_repo
             .as_ref()
             .and_then(|repo| render_push_dialog_overlay(&self.overlay, repo, cx));
+        let rebase_el = active_repo.as_ref().and_then(|repo| {
+            render_rebase_dialog_overlay(&self.overlay, repo, &self.rebase_msg_input, cx)
+        });
 
         let overlay_kb = self.overlay.clone();
         let repo_kb = active_repo.clone();
@@ -188,6 +214,7 @@ impl Render for WorkspaceView {
         let branch_input_kb = self.branch_filter_input.clone();
         let subj_input_kb = self.commit_subject_input.clone();
         let body_input_kb = self.commit_body_input.clone();
+        let rebase_msg_input_kb = self.rebase_msg_input.clone();
 
         v_flex()
             .id("tine-workspace")
@@ -272,7 +299,11 @@ impl Render for WorkspaceView {
                     || branch_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || subj_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || body_input_kb.read(cx).focus_handle(cx).is_focused(window)
-                    || modal_input_kb.read(cx).focus_handle(cx).is_focused(window);
+                    || modal_input_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || rebase_msg_input_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
                 if !any_input_focused && repo.read(cx).active_view == MainViewMode::History {
                     if key == "up" {
                         repo.update(cx, |r, cx| r.step_selected_commit(-1, cx));
@@ -366,6 +397,82 @@ impl Render for WorkspaceView {
                         ),
                 )
             })
+            .when(is_rebasing, |el| {
+                let (bg, border, fg) = if is_dark {
+                    (rgba(0x78350F66), rgba(0xF59E0B99), rgb(0xFCD34D))
+                } else {
+                    (rgba(0xFEF3C7FF), rgba(0xF59E0BFF), rgb(0x92400E))
+                };
+                let r_cont = repo_for_rebase_bar.clone();
+                let r_skip = repo_for_rebase_bar.clone();
+                let r_abort = repo_for_rebase_bar.clone();
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(border)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .text_size(px(12.5))
+                        .text_color(fg)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("正在进行变基 (Rebase in progress)：解决冲突并暂存后可点击「继续变基」"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .flex_none()
+                                .child(
+                                    Button::new("rebase-bar-continue")
+                                        .primary()
+                                        .xsmall()
+                                        .label("继续变基")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(repo) = &r_cont {
+                                                repo.update(cx, |r, cx| {
+                                                    r.run_rebase_continue(cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("rebase-bar-skip")
+                                        .outline()
+                                        .xsmall()
+                                        .label("跳过提交")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(repo) = &r_skip {
+                                                repo.update(cx, |r, cx| {
+                                                    r.run_rebase_skip(cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("rebase-bar-abort")
+                                        .danger()
+                                        .xsmall()
+                                        .label("中止变基")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(repo) = &r_abort {
+                                                repo.update(cx, |r, cx| {
+                                                    r.run_rebase_abort(cx);
+                                                });
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -451,5 +558,6 @@ impl Render for WorkspaceView {
             .when_some(fetch_el, |root, fetch| root.child(fetch))
             .when_some(pull_el, |root, pull| root.child(pull))
             .when_some(push_el, |root, push| root.child(push))
+            .when_some(rebase_el, |root, rebase| root.child(rebase))
     }
 }
