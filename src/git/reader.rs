@@ -12,9 +12,10 @@ use crate::git::merge::{
     parse_conflict_segments,
 };
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffHunk, DiffLine, FileChangeKind,
-    FilePreviewContent, RefBadge, RepoOperationState, StashEntry, SubmoduleInfo,
-    SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem, WorkingTreeFile, WorkingTreeStatus,
+    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffHunk, DiffLine, DiffLoadOptions,
+    FileChangeKind, FilePreviewContent, ImageDiffData, ImageSide, RefBadge, RepoOperationState,
+    StashEntry, SubmoduleInfo, SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem,
+    WorkingTreeFile, WorkingTreeStatus, is_image_path,
 };
 
 /// 基于 git2 (libgit2) 的只读仓库访问器
@@ -298,8 +299,17 @@ impl GitReader {
         Ok(commits)
     }
 
-    /// 读取单条提交的完整元信息、变更文件列表与结构化 Diff
+    /// 读取单条提交的完整元信息、变更文件列表与结构化 Diff（默认选项）
     pub fn load_commit_detail(&self, oid_hex: &str) -> Result<CommitDetail> {
+        self.load_commit_detail_with_options(oid_hex, DiffLoadOptions::default())
+    }
+
+    /// 按指定 Diff 选项读取单条提交的完整元信息、变更文件列表与结构化 Diff
+    pub fn load_commit_detail_with_options(
+        &self,
+        oid_hex: &str,
+        load_opts: DiffLoadOptions,
+    ) -> Result<CommitDetail> {
         let oid = Oid::from_str(oid_hex)
             .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
         let commit = self.repo.find_commit(oid)?;
@@ -312,7 +322,10 @@ impl GitReader {
         };
 
         let mut diff_opts = DiffOptions::new();
-        diff_opts.context_lines(3);
+        diff_opts.context_lines(load_opts.context_lines);
+        if load_opts.ignore_whitespace {
+            diff_opts.ignore_whitespace(true);
+        }
 
         let mut diff = self.repo.diff_tree_to_tree(
             parent_tree.as_ref(),
@@ -324,7 +337,7 @@ impl GitReader {
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
 
-        let files = Self::collect_diff_files(&diff)?;
+        let files = self.collect_diff_files(&diff, false)?;
 
         let author_sig = commit.author();
         Ok(CommitDetail {
@@ -338,7 +351,11 @@ impl GitReader {
         })
     }
 
-    fn collect_diff_files(diff: &git2::Diff<'_>) -> Result<Vec<DiffFile>> {
+    fn collect_diff_files(
+        &self,
+        diff: &git2::Diff<'_>,
+        new_from_workdir: bool,
+    ) -> Result<Vec<DiffFile>> {
         let mut files: Vec<DiffFile> = Vec::with_capacity(diff.deltas().len());
 
         for delta_idx in 0..diff.deltas().len() {
@@ -402,16 +419,51 @@ impl GitReader {
                 }
             }
 
+            let image_diff = if is_image_path(&path) {
+                let old_side = (!delta.old_file().id().is_zero())
+                    .then(|| self.materialize_blob_image(delta.old_file().id(), &path))
+                    .flatten();
+                let new_side = if new_from_workdir {
+                    self.repo
+                        .workdir()
+                        .and_then(|wd| materialize_workdir_image(&wd.join(&path), &path))
+                } else {
+                    (!delta.new_file().id().is_zero())
+                        .then(|| self.materialize_blob_image(delta.new_file().id(), &path))
+                        .flatten()
+                };
+                if old_side.is_some() || new_side.is_some() {
+                    Some(ImageDiffData {
+                        old: old_side,
+                        new: new_side,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             files.push(DiffFile {
                 path,
                 kind,
                 additions,
                 deletions,
                 hunks,
+                image_diff,
             });
         }
 
         Ok(files)
+    }
+
+    fn materialize_blob_image(&self, oid: Oid, rel_path: &str) -> Option<ImageSide> {
+        let blob = self.repo.find_blob(oid).ok()?;
+        let bytes = blob.content();
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+            return None;
+        }
+        cache_image_bytes(bytes, rel_path)
     }
 
     /// 读取当前工作区状态（拆分为 Conflicted、Staged 与 Unstaged 文件列表）
@@ -634,13 +686,28 @@ impl GitReader {
         })
     }
 
-    /// 读取工作区单个文件的 Diff（支持已暂存 Staged、未暂存 Unstaged 与未跟踪 Untracked 文件）
+    /// 读取工作区单个文件的 Diff（默认选项，供测试复用）
+    #[cfg(test)]
     pub fn load_working_tree_file_diff(&self, path: &str, staged: bool) -> Result<Option<DiffFile>> {
+        self.load_working_tree_file_diff_with_options(path, staged, DiffLoadOptions::default())
+    }
+
+    /// 按指定 Diff 选项读取工作区单个文件的 Diff（支持 Staged / Unstaged / Untracked 与图片预览）
+    pub fn load_working_tree_file_diff_with_options(
+        &self,
+        path: &str,
+        staged: bool,
+        load_opts: DiffLoadOptions,
+    ) -> Result<Option<DiffFile>> {
         let mut opts = DiffOptions::new();
         opts.pathspec(path)
+            .context_lines(load_opts.context_lines)
             .include_untracked(true)
             .recurse_untracked_dirs(true)
             .show_untracked_content(true);
+        if load_opts.ignore_whitespace {
+            opts.ignore_whitespace(true);
+        }
 
         let diff = if staged {
             let head_tree = self.repo.head().ok().and_then(|h| h.peel_to_tree().ok());
@@ -650,16 +717,31 @@ impl GitReader {
             self.repo.diff_index_to_workdir(None, Some(&mut opts))?
         };
 
-        let mut files = Self::collect_diff_files(&diff)?;
+        let mut files = self.collect_diff_files(&diff, !staged)?;
         if let Some(file) = files.pop() {
             return Ok(Some(file));
         }
 
-        // 若为未跟踪纯文本文件且 libgit2 未生成 patch，则手动构造新增行视图
+        // 若为未跟踪文件且 libgit2 未生成 patch，分别处理图片预览或纯文本新增视图
         if !staged {
             if let Some(workdir) = self.repo.workdir() {
                 let full_path = workdir.join(path);
                 if full_path.is_file() {
+                    if is_image_path(path) {
+                        if let Some(side) = materialize_workdir_image(&full_path, path) {
+                            return Ok(Some(DiffFile {
+                                path: path.to_string(),
+                                kind: FileChangeKind::Untracked,
+                                additions: 0,
+                                deletions: 0,
+                                hunks: Vec::new(),
+                                image_diff: Some(ImageDiffData {
+                                    old: None,
+                                    new: Some(side),
+                                }),
+                            }));
+                        }
+                    }
                     if let Ok(bytes) = std::fs::read(&full_path) {
                         if !bytes.contains(&0) {
                             let text = String::from_utf8_lossy(&bytes);
@@ -688,6 +770,7 @@ impl GitReader {
                                     new_lines: additions as u32,
                                     lines,
                                 }],
+                                image_diff: None,
                             }));
                         }
                     }
@@ -740,7 +823,7 @@ impl GitReader {
                         Some(&untracked_tree),
                         Some(&mut diff_opts),
                     ) {
-                        if let Ok(mut extra_files) = Self::collect_diff_files(&untracked_diff) {
+                        if let Ok(mut extra_files) = self.collect_diff_files(&untracked_diff, false) {
                             for f in &mut extra_files {
                                 f.kind = FileChangeKind::Untracked;
                             }
@@ -985,6 +1068,140 @@ impl GitReader {
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(list)
     }
+}
+
+const MAX_IMAGE_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+
+fn image_diff_cache_dir() -> PathBuf {
+    if let Some(dirs) = directories::ProjectDirs::from("io", "tine", "Tine") {
+        dirs.cache_dir().join("image_diff")
+    } else {
+        std::env::temp_dir().join("tine_image_diff")
+    }
+}
+
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}_{}", bytes.len())
+}
+
+fn cache_image_bytes(bytes: &[u8], rel_path: &str) -> Option<ImageSide> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+        return None;
+    }
+    let ext = rel_path
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".to_string());
+    let dir = image_diff_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join(format!("{}.{ext}", fnv1a_64_hex(bytes)));
+    if !file_path.exists() {
+        std::fs::write(&file_path, bytes).ok()?;
+    }
+    let (width, height) = parse_image_dimensions(bytes)
+        .map(|(w, h)| (Some(w), Some(h)))
+        .unwrap_or((None, None));
+    Some(ImageSide {
+        path: file_path,
+        size: bytes.len() as u64,
+        width,
+        height,
+    })
+}
+
+fn materialize_workdir_image(full_path: &Path, rel_path: &str) -> Option<ImageSide> {
+    let meta = std::fs::metadata(full_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_PREVIEW_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(full_path).ok()?;
+    cache_image_bytes(&bytes, rel_path)
+}
+
+/// 零依赖解析常见图片格式（PNG / GIF / BMP / JPEG / WebP）的像素尺寸
+pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8 字节签名 + IHDR 宽高
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    // GIF87a / GIF89a
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some((w, h));
+    }
+    // BMP
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    // WebP (RIFF....WEBP)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1 + (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16));
+            let h = 1 + (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16));
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8 " && bytes.len() >= 30 {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8L" && bytes.len() >= 25 {
+            let b0 = u32::from(bytes[21]);
+            let b1 = u32::from(bytes[22]);
+            let b2 = u32::from(bytes[23]);
+            let b3 = u32::from(bytes[24]);
+            let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        }
+    }
+    // JPEG: 扫描 SOF0/SOF1/SOF2 段
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+                if i + 7 <= bytes.len() {
+                    let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                    let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                    return Some((w, h));
+                }
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            if seg_len < 2 {
+                break;
+            }
+            i += seg_len;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

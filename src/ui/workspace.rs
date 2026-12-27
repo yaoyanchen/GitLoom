@@ -33,9 +33,11 @@ pub struct WorkspaceView {
     overlay: Entity<UiOverlayState>,
     search_input: Entity<InputState>,
     branch_filter_input: Entity<InputState>,
+    changes_filter_input: Entity<InputState>,
+    diff_search_input: Entity<InputState>,
     modal_input: Entity<InputState>,
     commit_subject_input: Entity<InputState>,
-    commit_body_input: Entity<InputState>,
+    commit_body_input: Entity<EditorState>,
     rebase_msg_input: Entity<InputState>,
     stash_msg_input: Entity<InputState>,
     remote_name_input: Entity<InputState>,
@@ -47,6 +49,9 @@ pub struct WorkspaceView {
     _overlay_subscription: Subscription,
     _search_subscription: Subscription,
     _branch_filter_subscription: Subscription,
+    _changes_filter_subscription: Subscription,
+    _diff_search_subscription: Subscription,
+    _commit_subject_subscription: Subscription,
     _modal_input_subscription: Subscription,
     _rebase_msg_subscription: Subscription,
     _stash_msg_subscription: Subscription,
@@ -63,11 +68,14 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索提交、作者、SHA..."));
         let branch_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("过滤分支..."));
+        let changes_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("过滤文件..."));
+        let diff_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Diff 查找..."));
         let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("请输入名称..."));
         let commit_subject_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("提交标题（必填）..."));
-        let commit_body_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("详细描述（可选）..."));
+        let commit_body_input = cx.new(|cx| EditorState::new(window, cx));
         let rebase_msg_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
         let stash_msg_input =
@@ -106,6 +114,37 @@ impl WorkspaceView {
                 }
             },
         );
+
+        let changes_filter_sub = cx.subscribe(
+            &changes_filter_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_changes_filter(query, cx));
+                    }
+                }
+            },
+        );
+
+        let diff_search_sub = cx.subscribe(
+            &diff_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_diff_search_query(query, cx));
+                    }
+                }
+            },
+        );
+
+        let commit_subject_sub =
+            cx.subscribe(&commit_subject_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         let modal_sub = cx.subscribe(&modal_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -198,6 +237,8 @@ impl WorkspaceView {
             overlay,
             search_input,
             branch_filter_input,
+            changes_filter_input,
+            diff_search_input,
             modal_input,
             commit_subject_input,
             commit_body_input,
@@ -212,6 +253,9 @@ impl WorkspaceView {
             _overlay_subscription: overlay_sub,
             _search_subscription: search_sub,
             _branch_filter_subscription: branch_sub,
+            _changes_filter_subscription: changes_filter_sub,
+            _diff_search_subscription: diff_search_sub,
+            _commit_subject_subscription: commit_subject_sub,
             _modal_input_subscription: modal_sub,
             _rebase_msg_subscription: rebase_msg_sub,
             _stash_msg_subscription: stash_msg_sub,
@@ -247,11 +291,16 @@ impl Render for WorkspaceView {
         let current_repo_id = active_repo.as_ref().map(|r| r.entity_id());
         if current_repo_id != self.last_synced_repo_id {
             self.last_synced_repo_id = current_repo_id;
-            let (sq, bf) = active_repo
+            let (sq, bf, cf, ds) = active_repo
                 .as_ref()
                 .map(|r| {
                     let st = r.read(cx);
-                    (st.search_query.clone(), st.branch_filter.clone())
+                    (
+                        st.search_query.clone(),
+                        st.branch_filter.clone(),
+                        st.changes_filter.clone(),
+                        st.diff_search_query.clone(),
+                    )
                 })
                 .unwrap_or_default();
             self.search_input.update(cx, |inp, cx| {
@@ -259,6 +308,12 @@ impl Render for WorkspaceView {
             });
             self.branch_filter_input.update(cx, |inp, cx| {
                 inp.set_value(bf, window, cx);
+            });
+            self.changes_filter_input.update(cx, |inp, cx| {
+                inp.set_value(cf, window, cx);
+            });
+            self.diff_search_input.update(cx, |inp, cx| {
+                inp.set_value(ds, window, cx);
             });
         }
 
@@ -364,6 +419,8 @@ impl Render for WorkspaceView {
         let modal_input_kb = self.modal_input.clone();
         let search_input_kb = self.search_input.clone();
         let branch_input_kb = self.branch_filter_input.clone();
+        let changes_filter_kb = self.changes_filter_input.clone();
+        let diff_search_kb = self.diff_search_input.clone();
         let subj_input_kb = self.commit_subject_input.clone();
         let body_input_kb = self.commit_body_input.clone();
         let rebase_msg_input_kb = self.rebase_msg_input.clone();
@@ -390,6 +447,30 @@ impl Render for WorkspaceView {
                 if key == "escape" {
                     if overlay_kb.read(cx).has_any_open() {
                         overlay_kb.update(cx, |o, cx| o.close_all(cx));
+                        return;
+                    }
+                    if let Some(repo) = &repo_kb
+                        && repo.read(cx).show_commit_history_menu
+                    {
+                        repo.update(cx, |r, cx| r.close_commit_history_menu(cx));
+                        return;
+                    }
+                    if diff_search_kb.read(cx).focus_handle(cx).is_focused(window) {
+                        diff_search_kb.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.set_diff_search_query(String::new(), cx));
+                        }
+                        return;
+                    }
+                    if changes_filter_kb.read(cx).focus_handle(cx).is_focused(window) {
+                        changes_filter_kb.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.set_changes_filter(String::new(), cx));
+                        }
                         return;
                     }
                     if search_input_kb.read(cx).focus_handle(cx).is_focused(window) {
@@ -565,6 +646,11 @@ impl Render for WorkspaceView {
                 }
                 let any_input_focused = search_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || branch_input_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || changes_filter_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || diff_search_kb.read(cx).focus_handle(cx).is_focused(window)
                     || subj_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || body_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || modal_input_kb.read(cx).focus_handle(cx).is_focused(window)
@@ -584,11 +670,25 @@ impl Render for WorkspaceView {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window);
-                if !any_input_focused && repo.read(cx).active_view == MainViewMode::History {
-                    if key == "up" {
-                        repo.update(cx, |r, cx| r.step_selected_commit(-1, cx));
-                    } else if key == "down" {
-                        repo.update(cx, |r, cx| r.step_selected_commit(1, cx));
+                if !any_input_focused {
+                    match repo.read(cx).active_view {
+                        MainViewMode::History => {
+                            if key == "up" {
+                                repo.update(cx, |r, cx| r.step_selected_commit(-1, cx));
+                            } else if key == "down" {
+                                repo.update(cx, |r, cx| r.step_selected_commit(1, cx));
+                            }
+                        }
+                        MainViewMode::Changes => {
+                            if key == "up" {
+                                repo.update(cx, |r, cx| r.step_selected_wt_file(-1, cx));
+                            } else if key == "down" {
+                                repo.update(cx, |r, cx| r.step_selected_wt_file(1, cx));
+                            } else if key == "space" {
+                                repo.update(cx, |r, cx| r.toggle_stage_selected_wt_file(cx));
+                            }
+                        }
+                        MainViewMode::Stash => {}
                     }
                 }
             })
@@ -874,7 +974,11 @@ impl Render for WorkspaceView {
                                     .child(
                                         resizable_panel()
                                             .size_range(px(200.0)..px(900.0))
-                                            .child(render_diff_view(&repo, cx)),
+                                            .child(render_diff_view(
+                                                &repo,
+                                                &self.diff_search_input,
+                                                cx,
+                                            )),
                                     )
                                     .into_any_element(),
                                 MainViewMode::Changes => render_changes_view(
@@ -882,6 +986,8 @@ impl Render for WorkspaceView {
                                     &self.overlay,
                                     &self.commit_subject_input,
                                     &self.commit_body_input,
+                                    &self.changes_filter_input,
+                                    &self.diff_search_input,
                                     cx,
                                 )
                                 .into_any_element(),

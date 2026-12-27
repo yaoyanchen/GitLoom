@@ -12,6 +12,7 @@ pub mod remote_dialog;
 pub mod shortcuts_dialog;
 pub mod sidebar;
 pub mod stash_view;
+pub mod syntax;
 pub mod toolbar;
 pub mod win_theme;
 pub mod workspace;

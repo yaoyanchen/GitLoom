@@ -54,11 +54,11 @@ pub fn apply_tine_theme(mode: AppThemeMode, window: Option<&mut Window>, cx: &mu
     };
     Theme::change(target, window, cx);
     Theme::update(cx, |theme| {
-        // Windows 简体中文字体与代码等宽字体配置
+        // Windows 简体中文字体与代码等宽字体配置（对标 Fork 的紧凑桌面密度）
         theme.font_family = "Microsoft YaHei UI".into();
         theme.mono_font_family = "Consolas".into();
-        theme.font_size = px(15.0);
-        theme.mono_font_size = px(14.0);
+        theme.font_size = px(13.0);
+        theme.mono_font_size = px(12.0);
     });
     // 同步 Windows 原生标题栏深浅色与窗口图标
     sync_native_window_chrome(mode);
@@ -99,10 +99,10 @@ fn toolbar_icon_btn(
     v_flex()
         .id(id)
         .relative()
-        .px(px(9.0))
-        .py(px(4.0))
-        .gap(px(2.0))
-        .rounded(px(6.0))
+        .px(px(7.0))
+        .py(px(3.0))
+        .gap(px(1.5))
+        .rounded(px(5.0))
         .items_center()
         .justify_center()
         .cursor_pointer()
@@ -114,8 +114,8 @@ fn toolbar_icon_btn(
                 .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
         })
         .on_click(on_click)
-        .child(Icon::new(icon).size(px(15.0)))
-        .child(div().text_size(px(11.0)).child(label))
+        .child(Icon::new(icon).size(px(14.0)))
+        .child(div().text_size(px(10.5)).child(label))
         .when_some(badge.filter(|(count, _)| *count > 0), |el, (count, bg)| {
             el.child(
                 div()

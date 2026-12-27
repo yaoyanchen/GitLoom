@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
@@ -14,8 +14,8 @@ use crate::git::types::{DiffViewMode, FileChangeKind, WorkingTreeFile};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::diff_view::{
-    InteractiveDiffCtx, file_kind_badge, render_split_diff_interactive,
-    render_unified_diff_interactive,
+    DiffRenderOptions, InteractiveDiffCtx, file_kind_badge, render_diff_controls,
+    render_split_diff_interactive, render_unified_diff_interactive,
 };
 use crate::ui::merge_editor::open_merge_conflict_editor;
 
@@ -63,6 +63,7 @@ enum FlatTreeRow {
     },
     File {
         leaf_name: String,
+        parent_hint: Option<String>,
         entry: WorkingTreeFile,
         depth: usize,
     },
@@ -103,6 +104,7 @@ fn flatten_tree(
     for (leaf_name, entry) in files {
         out.push(FlatTreeRow::File {
             leaf_name,
+            parent_hint: None,
             entry,
             depth,
         });
@@ -121,6 +123,27 @@ fn build_flat_tree(
     let mut out = Vec::new();
     flatten_tree(&root, "", 0, section_key, collapsed, &mut out);
     out
+}
+
+fn build_flat_list(entries: &[WorkingTreeFile]) -> Vec<FlatTreeRow> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    sorted
+        .into_iter()
+        .map(|entry| {
+            let normalized = entry.path.replace('\\', "/");
+            let (leaf_name, parent_hint) = match normalized.rsplit_once('/') {
+                Some((dir, file)) => (file.to_string(), Some(dir.to_string())),
+                None => (normalized, None),
+            };
+            FlatTreeRow::File {
+                leaf_name,
+                parent_hint,
+                entry,
+                depth: 0,
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,11 +179,11 @@ fn render_tree_section(
         .size_full()
         .bg(theme.sidebar)
         .child(
-            // 区块标题栏（与 Fork 对齐：左标题计数，右一键全部暂存/取消暂存）
+            // 区块标题栏（与 Fork 对齐：28px 紧凑高度，左标题计数，右一键全部暂存/取消暂存）
             h_flex()
                 .w_full()
-                .h(px(34.0))
-                .px(px(10.0))
+                .h(px(28.0))
+                .px(px(8.0))
                 .items_center()
                 .justify_between()
                 .border_b_1()
@@ -168,7 +191,7 @@ fn render_tree_section(
                 .bg(theme.title_bar)
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child(title),
@@ -238,10 +261,10 @@ fn render_tree_section(
                                     .id((section_id, idx + 1))
                                     .w_full()
                                     .pl(indent)
-                                    .pr(px(6.0))
-                                    .py(px(4.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(5.0))
+                                    .pr(px(4.0))
+                                    .py(px(2.0))
+                                    .gap(px(4.0))
+                                    .rounded(px(4.0))
                                     .items_center()
                                     .cursor_pointer()
                                     .hover(|h| h.bg(theme.secondary))
@@ -354,10 +377,15 @@ fn render_tree_section(
                             }
                             FlatTreeRow::File {
                                 leaf_name,
+                                parent_hint,
                                 entry,
                                 depth,
                             } => {
-                                let indent = px((depth as f32) * 16.0 + 20.0);
+                                let indent = if parent_hint.is_some() {
+                                    px(6.0)
+                                } else {
+                                    px((depth as f32) * 14.0 + 16.0)
+                                };
                                 let kind = entry.kind.unwrap_or(FileChangeKind::Modified);
                                 let is_untracked = kind == FileChangeKind::Untracked;
                                 let (badge_txt, badge_bg, badge_fg) =
@@ -380,10 +408,10 @@ fn render_tree_section(
                                     .id((section_id, idx + 1))
                                     .w_full()
                                     .pl(indent)
-                                    .pr(px(6.0))
-                                    .py(px(4.0))
-                                    .gap(px(5.0))
-                                    .rounded(px(5.0))
+                                    .pr(px(4.0))
+                                    .py(px(2.0))
+                                    .gap(px(4.0))
+                                    .rounded(px(4.0))
                                     .items_center()
                                     .cursor_pointer()
                                     .when(is_sel, |el| el.bg(active_bg))
@@ -428,32 +456,47 @@ fn render_tree_section(
                                     })
                                     .child(
                                         div()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded(px(3.5))
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(3.0))
                                             .flex_none()
                                             .bg(badge_bg)
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
+                                            .line_height(px(10.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(badge_fg)
                                             .child(badge_txt),
                                     )
                                     .child(
                                         Icon::new(IconName::File)
-                                            .size(px(13.0))
+                                            .size(px(12.5))
                                             .text_color(theme.muted_foreground),
                                     )
                                     .child(
-                                        div()
+                                        h_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(theme.foreground)
-                                            .child(leaf_name),
+                                            .gap(px(5.0))
+                                            .items_baseline()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.foreground)
+                                                    .child(leaf_name),
+                                            )
+                                            .when_some(parent_hint, |row, dir| {
+                                                row.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(dir),
+                                                )
+                                            }),
                                     )
                                     .when(!staged, |row| {
                                         row.child(
@@ -657,7 +700,7 @@ fn render_conflicted_section(
 pub fn submit_commit_from_inputs(
     repo: &Entity<RepoState>,
     commit_subject_input: &Entity<InputState>,
-    commit_body_input: &Entity<InputState>,
+    commit_body_input: &Entity<EditorState>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -693,36 +736,74 @@ pub fn submit_commit_from_inputs(
     commit_subject_input.update(cx, |inp, cx| {
         inp.set_value(String::new(), window, cx);
     });
-    commit_body_input.update(cx, |inp, cx| {
-        inp.set_value(String::new(), window, cx);
+    commit_body_input.update(cx, |ed, cx| {
+        ed.set_value(String::new(), window, cx);
     });
 }
 
-/// Fork 风格本地更改视图：左侧上下分栏目录树（冲突 / 未暂存 / 已暂存），右侧上 Diff 预览 + 下提交区
+/// Fork 风格本地更改视图：左侧过滤栏 + 树状/扁平更改列表，右侧紧凑 Diff 预览 + 多行提交区
+#[allow(clippy::too_many_arguments)]
 pub fn render_changes_view(
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
     commit_subject_input: &Entity<InputState>,
-    commit_body_input: &Entity<InputState>,
+    commit_body_input: &Entity<EditorState>,
+    changes_filter_input: &Entity<InputState>,
+    diff_search_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
     let state = repo.read(cx);
-    let conflicted = state.working_tree.conflicted.clone();
-    let unstaged = state.working_tree.unstaged.clone();
-    let staged = state.working_tree.staged.clone();
+    let filter_q = state.changes_filter.trim().to_lowercase();
+    let matches_filter = |f: &WorkingTreeFile| {
+        filter_q.is_empty() || f.path.to_lowercase().contains(&filter_q)
+    };
+    let conflicted: Vec<WorkingTreeFile> = state
+        .working_tree
+        .conflicted
+        .iter()
+        .filter(|f| matches_filter(f))
+        .cloned()
+        .collect();
+    let unstaged: Vec<WorkingTreeFile> = state
+        .working_tree
+        .unstaged
+        .iter()
+        .filter(|f| matches_filter(f))
+        .cloned()
+        .collect();
+    let staged: Vec<WorkingTreeFile> = state
+        .working_tree
+        .staged
+        .iter()
+        .filter(|f| matches_filter(f))
+        .cloned()
+        .collect();
     let collapsed = state.collapsed_groups.clone();
+    let flat_mode = state.changes_flat_mode;
     let selected_wt = state.selected_wt_file.clone();
     let wt_diff = state.selected_wt_diff.clone();
     let selected_diff_lines = state.selected_diff_lines.clone();
     let selected_line_count = selected_diff_lines.len();
     let diff_mode = state.diff_mode;
+    let diff_wrap = state.diff_wrap_lines;
+    let diff_search_q = state.diff_search_query.clone();
+    let image_diff_mode = state.image_diff_mode;
     let amend_mode = state.amend_mode;
+    let commit_and_push = state.commit_and_push;
+    let show_history_menu = state.show_commit_history_menu;
+    let recent_messages = if show_history_menu {
+        state.recent_commit_messages(8)
+    } else {
+        Vec::new()
+    };
     let has_head = state.head_oid.is_some();
     let is_busy = state.is_busy;
 
     let conflicted_count = conflicted.len();
     let unstaged_count = unstaged.len();
     let staged_count = staged.len();
+    let total_staged_count = state.working_tree.staged.len();
+    let total_unstaged_count = state.working_tree.unstaged.len();
     let selected_conflict_path = selected_wt.as_ref().and_then(|(p, staged)| {
         if !*staged && conflicted.iter().any(|f| f.path == *p) {
             Some(p.clone())
@@ -730,19 +811,31 @@ pub fn render_changes_view(
             None
         }
     });
-    let unstaged_rows = build_flat_tree(&unstaged, "wt-u", &collapsed);
-    let staged_rows = build_flat_tree(&staged, "wt-s", &collapsed);
+    let unstaged_rows = if flat_mode {
+        build_flat_list(&unstaged)
+    } else {
+        build_flat_tree(&unstaged, "wt-u", &collapsed)
+    };
+    let staged_rows = if flat_mode {
+        build_flat_list(&staged)
+    } else {
+        build_flat_tree(&staged, "wt-s", &collapsed)
+    };
+    let subject_char_count = commit_subject_input.read(cx).value().chars().count();
 
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let repo_commit = repo.clone();
     let subj_for_commit = commit_subject_input.clone();
     let body_for_commit = commit_body_input.clone();
-    let repo_unified = repo.clone();
-    let repo_split = repo.clone();
     let repo_stage_lines = repo.clone();
     let repo_clear_lines = repo.clone();
     let overlay_discard_lines = overlay.clone();
+    let repo_flat = repo.clone();
+    let repo_filter_clear = repo.clone();
+    let filter_input_clear = changes_filter_input.clone();
+    let repo_hist_toggle = repo.clone();
+    let repo_push_toggle = repo.clone();
 
     let unstaged_panel = render_tree_section(
         "wt-unstaged-tree",
@@ -763,7 +856,7 @@ pub fn render_changes_view(
         "wt-s",
         format!("已暂存 ({staged_count})"),
         "全部取消",
-        "暂无已暂存文件（双击文件或文件夹可快速暂存）",
+        "暂无已暂存文件（双击文件或按 Space 快速暂存）",
         true,
         staged_rows,
         &selected_wt,
@@ -778,7 +871,7 @@ pub fn render_changes_view(
         v_resizable("tine-changes-trees-with-conflicts")
             .child(
                 resizable_panel()
-                    .size(px(170.0))
+                    .size(px(160.0))
                     .size_range(px(90.0)..px(500.0))
                     .child(conflicted_panel),
             )
@@ -810,6 +903,65 @@ pub fn render_changes_view(
             .into_any_element()
     };
 
+    let left_column = v_flex()
+        .size_full()
+        .bg(theme.sidebar)
+        .child(
+            // 顶部紧凑过滤栏 + 树状/扁平切换（28px）
+            h_flex()
+                .w_full()
+                .h(px(28.0))
+                .px(px(6.0))
+                .gap(px(4.0))
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.title_bar)
+                .child(div().flex_1().min_w_0().child(Input::new(changes_filter_input).xsmall()))
+                .when(!filter_q.is_empty(), |bar| {
+                    bar.child(
+                        div()
+                            .id("wt-filter-clear")
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, window, cx| {
+                                filter_input_clear.update(cx, |inp, cx| {
+                                    inp.set_value(String::new(), window, cx);
+                                });
+                                repo_filter_clear.update(cx, |r, cx| {
+                                    r.set_changes_filter(String::new(), cx);
+                                });
+                            })
+                            .child("×"),
+                    )
+                })
+                .child(
+                    Button::new("wt-toggle-flat-mode")
+                        .xsmall()
+                        .with_variant(if flat_mode {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .label(if flat_mode { "列表" } else { "树状" })
+                        .on_click(move |_, _, cx| {
+                            repo_flat.update(cx, |r, cx| r.toggle_changes_flat_mode(cx));
+                        }),
+                ),
+        )
+        .child(div().flex_1().w_full().min_h_0().child(left_trees));
+
+    let diff_opts = DiffRenderOptions {
+        wrap_lines: diff_wrap,
+        search_query: &diff_search_q,
+        image_mode: image_diff_mode,
+        repo: Some(repo),
+    };
+
     let right_pane = v_flex()
         .size_full()
         .bg(theme.background)
@@ -822,8 +974,9 @@ pub fn render_changes_view(
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(34.0))
-                        .px(px(12.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .gap(px(6.0))
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -834,13 +987,13 @@ pub fn render_changes_view(
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.5))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(12.0))
                                 .text_color(theme.foreground)
                                 .child(match &selected_wt {
                                     Some((path, true)) => format!("[已暂存] {path}"),
                                     Some((path, false)) => format!("[未暂存] {path}"),
-                                    None => "单击左侧文件查看 Diff，双击文件或文件夹快速暂存/取消暂存"
-                                        .to_string(),
+                                    None => "单击文件查看 Diff，↑/↓ 切换、Space 快捷暂存".to_string(),
                                 }),
                         )
                         .child(
@@ -852,20 +1005,16 @@ pub fn render_changes_view(
                                     let path_for_discard = sel_path.clone();
                                     bar.child(
                                         div()
-                                            .pr(px(4.0))
-                                            .text_size(px(11.5))
+                                            .pr(px(2.0))
+                                            .text_size(px(11.0))
                                             .text_color(rgb(0x3B82F6))
-                                            .child(format!("已选 {selected_line_count} 行")),
+                                            .child(format!("已选{selected_line_count}行")),
                                     )
                                     .child(
                                         Button::new("wt-stage-sel-lines")
                                             .primary()
                                             .xsmall()
-                                            .label(if sel_staged {
-                                                "取消暂存选中行"
-                                            } else {
-                                                "暂存选中行"
-                                            })
+                                            .label(if sel_staged { "取消暂存" } else { "暂存行" })
                                             .on_click(move |_, _, cx| {
                                                 if sel_staged {
                                                     repo_stage_lines.update(cx, |r, cx| {
@@ -883,7 +1032,7 @@ pub fn render_changes_view(
                                             Button::new("wt-discard-sel-lines")
                                                 .danger()
                                                 .xsmall()
-                                                .label("丢弃选中行")
+                                                .label("丢弃行")
                                                 .on_click(move |_, _, cx| {
                                                     overlay_discard_lines.update(cx, |o, cx| {
                                                         o.open_confirm(
@@ -909,39 +1058,16 @@ pub fn render_changes_view(
                                             }),
                                     )
                                     .child(
-                                        div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border),
+                                        div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border),
                                     )
                                 })
-                                .child(
-                                    Button::new("wt-diff-unified")
-                                        .xsmall()
-                                        .with_variant(if diff_mode == DiffViewMode::Unified {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        })
-                                        .label("合并视图")
-                                        .on_click(move |_, _, cx| {
-                                            repo_unified.update(cx, |r, cx| {
-                                                r.set_diff_mode(DiffViewMode::Unified, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("wt-diff-split")
-                                        .xsmall()
-                                        .with_variant(if diff_mode == DiffViewMode::SideBySide {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        })
-                                        .label("分栏视图")
-                                        .on_click(move |_, _, cx| {
-                                            repo_split.update(cx, |r, cx| {
-                                                r.set_diff_mode(DiffViewMode::SideBySide, cx)
-                                            });
-                                        }),
-                                ),
+                                .child(render_diff_controls(
+                                    "wt-diff-ctrl",
+                                    repo,
+                                    diff_search_input,
+                                    wt_diff.as_ref(),
+                                    cx,
+                                )),
                         ),
                 )
                 .when_some(selected_conflict_path, |pane, cpath| {
@@ -960,8 +1086,8 @@ pub fn render_changes_view(
                     pane.child(
                         h_flex()
                             .w_full()
-                            .px(px(12.0))
-                            .py(px(7.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
                             .bg(bg)
                             .border_b_1()
                             .border_color(theme.border)
@@ -973,7 +1099,7 @@ pub fn render_changes_view(
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(fg)
                                     .child(format!("合并冲突文件：{cpath}")),
@@ -981,12 +1107,12 @@ pub fn render_changes_view(
                             .child(
                                 h_flex()
                                     .flex_none()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .child(
                                         Button::new("wt-open-3way-editor")
                                             .primary()
                                             .xsmall()
-                                            .label("打开三方合并编辑器")
+                                            .label("三方合并编辑器")
                                             .on_click(move |_, _, cx| {
                                                 open_merge_conflict_editor(
                                                     &ov_ed,
@@ -1000,7 +1126,7 @@ pub fn render_changes_view(
                                         Button::new("wt-quick-ours")
                                             .outline()
                                             .xsmall()
-                                            .label("采用当前 (Ours)")
+                                            .label("采用当前")
                                             .on_click(move |_, _, cx| {
                                                 repo_ours.update(cx, |r, cx| {
                                                     r.run_resolve_conflict_ours(
@@ -1014,7 +1140,7 @@ pub fn render_changes_view(
                                         Button::new("wt-quick-theirs")
                                             .outline()
                                             .xsmall()
-                                            .label("采用传入 (Theirs)")
+                                            .label("采用传入")
                                             .on_click(move |_, _, cx| {
                                                 repo_theirs.update(cx, |r, cx| {
                                                     r.run_resolve_conflict_theirs(
@@ -1041,22 +1167,28 @@ pub fn render_changes_view(
                                     overlay,
                                 };
                                 match diff_mode {
-                                    DiffViewMode::Unified => {
-                                        render_unified_diff_interactive(file, interactive, cx)
-                                    }
-                                    DiffViewMode::SideBySide => {
-                                        render_split_diff_interactive(file, interactive, cx)
-                                    }
+                                    DiffViewMode::Unified => render_unified_diff_interactive(
+                                        file,
+                                        interactive,
+                                        diff_opts,
+                                        cx,
+                                    ),
+                                    DiffViewMode::SideBySide => render_split_diff_interactive(
+                                        file,
+                                        interactive,
+                                        diff_opts,
+                                        cx,
+                                    ),
                                 }
                             }
                             _ => v_flex()
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(13.0))
+                                .text_size(px(12.5))
                                 .text_color(theme.muted_foreground)
                                 .child(if selected_wt.is_some() {
-                                    "该文件暂无文本 Diff 内容（可能为空文件或二进制文件）"
+                                    "该文件暂无文本 Diff 内容（可能为空文件或不支持预览的二进制文件）"
                                 } else {
                                     "单击左侧树中任意文件即可查看实时代码变更"
                                 })
@@ -1065,16 +1197,138 @@ pub fn render_changes_view(
                 ),
         )
         .child(
-            // 右下：提交信息填写与提交区（支持 Amend 修改上次提交与 Ctrl+Enter 快捷提交）
+            // 右下：紧凑 Fork 风格提交区（标题字数提示 + 历史消息复用 + 多行正文编辑器 + Amend / 提交并推送）
             v_flex()
                 .w_full()
-                .p(px(10.0))
-                .gap(px(8.0))
+                .p(px(8.0))
+                .gap(px(5.0))
                 .border_t_1()
                 .border_color(theme.border)
                 .bg(theme.title_bar)
-                .child(Input::new(commit_subject_input).small())
-                .child(Input::new(commit_body_input).small())
+                .when(show_history_menu, |panel| {
+                    let subj_pick = commit_subject_input.clone();
+                    let repo_pick = repo.clone();
+                    panel.child(
+                        v_flex()
+                            .w_full()
+                            .max_h(px(140.0))
+                            .p(px(4.0))
+                            .gap(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(theme.popover)
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("最近提交消息（点击填入）"),
+                            )
+                            .children(if recent_messages.is_empty() {
+                                vec![
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child("暂无历史提交记录")
+                                        .into_any_element(),
+                                ]
+                            } else {
+                                recent_messages
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, msg)| {
+                                        let msg_fill = msg.clone();
+                                        let subj_c = subj_pick.clone();
+                                        let repo_c = repo_pick.clone();
+                                        div()
+                                            .id(("commit-hist-msg", i))
+                                            .w_full()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.foreground)
+                                            .hover(|h| h.bg(theme.secondary))
+                                            .on_click(move |_, window, cx| {
+                                                subj_c.update(cx, |inp, cx| {
+                                                    inp.set_value(msg_fill.clone(), window, cx);
+                                                });
+                                                repo_c.update(cx, |r, cx| {
+                                                    r.close_commit_history_menu(cx);
+                                                });
+                                            })
+                                            .child(msg)
+                                            .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(commit_subject_input).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(4.0))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(11.0))
+                                .text_color(if subject_char_count > 72 {
+                                    Hsla::from(rgb(0xEF4444))
+                                } else if subject_char_count > 50 {
+                                    Hsla::from(rgb(0xD97706))
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(format!("{subject_char_count}/50")),
+                        )
+                        .child(
+                            Button::new("btn-commit-history-menu")
+                                .xsmall()
+                                .with_variant(if show_history_menu {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label("历史")
+                                .on_click(move |_, _, cx| {
+                                    repo_hist_toggle
+                                        .update(cx, |r, cx| r.toggle_commit_history_menu(cx));
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(62.0))
+                        .rounded(px(5.0))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .overflow_hidden()
+                        .child(
+                            Editor::new(commit_body_input)
+                                .h_full()
+                                .w_full()
+                                .bordered(false),
+                        ),
+                )
                 .child({
                     let repo_amend = repo.clone();
                     let subj_amend = commit_subject_input.clone();
@@ -1083,30 +1337,30 @@ pub fn render_changes_view(
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(12.0))
+                                .gap(px(10.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(11.5))
                                         .text_color(if conflicted_count > 0 {
                                             Hsla::from(rgb(0xEF4444))
                                         } else {
                                             theme.muted_foreground
                                         })
                                         .child(if conflicted_count > 0 {
-                                            format!("存在 {conflicted_count} 个冲突 · 已暂存 {staged_count}，未暂存 {unstaged_count}")
+                                            format!("冲突 {conflicted_count} · 已暂存 {total_staged_count}，未暂存 {total_unstaged_count}")
                                         } else {
-                                            format!("已暂存 {staged_count} 个，未暂存 {unstaged_count} 个")
+                                            format!("已暂存 {total_staged_count}，未暂存 {total_unstaged_count}")
                                         }),
                                 )
                                 .when(has_head, |row| {
                                     row.child(
                                         Checkbox::new("chk-commit-amend")
                                             .checked(amend_mode)
-                                            .label("修改上次提交 (Amend)")
+                                            .label("Amend")
                                             .on_click(move |checked, window, cx| {
                                                 let next = *checked;
                                                 let prefill = if next {
@@ -1127,35 +1381,50 @@ pub fn render_changes_view(
                                                         inp.set_value(s, window, cx);
                                                     });
                                                     if !b.is_empty() {
-                                                        body_amend.update(cx, |inp, cx| {
-                                                            inp.set_value(b, window, cx);
+                                                        body_amend.update(cx, |ed, cx| {
+                                                            ed.set_value(b, window, cx);
                                                         });
                                                     }
                                                 }
                                             }),
                                     )
-                                }),
+                                })
+                                .child(
+                                    Checkbox::new("chk-commit-and-push")
+                                        .checked(commit_and_push)
+                                        .label("提交并推送")
+                                        .on_click(move |checked, _, cx| {
+                                            let next = *checked;
+                                            repo_push_toggle.update(cx, |r, cx| {
+                                                r.set_commit_and_push(next, cx);
+                                            });
+                                        }),
+                                ),
                         )
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(10.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("Ctrl+Enter 提交"),
+                                        .child("Ctrl+Enter"),
                                 )
                                 .child(
                                     Button::new("btn-commit-submit")
                                         .primary()
-                                        .small()
+                                        .xsmall()
                                         .label(if is_busy {
-                                            "正在提交...".to_string()
+                                            "处理中...".to_string()
+                                        } else if amend_mode && commit_and_push {
+                                            format!("Amend 并推送 ({total_staged_count})")
                                         } else if amend_mode {
-                                            format!("修改上次提交 ({staged_count})")
+                                            format!("修改上次提交 ({total_staged_count})")
+                                        } else if commit_and_push {
+                                            format!("提交并推送 ({total_staged_count})")
                                         } else {
-                                            format!("提交 ({staged_count})")
+                                            format!("提交 ({total_staged_count})")
                                         })
                                         .on_click(move |_, window, cx| {
                                             submit_commit_from_inputs(
@@ -1174,9 +1443,9 @@ pub fn render_changes_view(
     h_resizable("tine-changes-split")
         .child(
             resizable_panel()
-                .size(px(340.0))
-                .size_range(px(220.0)..px(560.0))
-                .child(left_trees),
+                .size(px(300.0))
+                .size_range(px(200.0)..px(540.0))
+                .child(left_column),
         )
         .child(resizable_panel().child(right_pane))
 }

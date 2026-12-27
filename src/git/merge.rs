@@ -147,10 +147,13 @@ pub struct ConflictFileData {
     pub ours_label: String,
     pub theirs_label: String,
     /// Stage 1: 共同祖先内容（BothAdded 或缺失时为 None）
+    #[allow(dead_code)]
     pub base_content: Option<String>,
     /// Stage 2: 当前分支内容（DeletedByUs 时为 None）
+    #[allow(dead_code)]
     pub ours_content: Option<String>,
     /// Stage 3: 传入分支内容（DeletedByThem 时为 None）
+    #[allow(dead_code)]
     pub theirs_content: Option<String>,
     /// 工作区当前文件内容（含冲突标记）
     pub workdir_content: String,

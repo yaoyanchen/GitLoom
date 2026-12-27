@@ -9,9 +9,9 @@ use crate::git::cli;
 use crate::git::patch::{PatchMode, build_hunk_patch, build_lines_patch};
 use crate::git::reader::GitReader;
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffViewMode, FilePreviewContent,
-    MainViewMode, RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry,
-    WorkingTreeStatus,
+    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffLoadOptions, DiffViewMode,
+    FilePreviewContent, ImageDiffMode, MainViewMode, RepoOperationState, StashEntry,
+    SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeStatus,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -102,6 +102,10 @@ pub struct RepoState {
     pub active_view: MainViewMode,
     pub detail_tab: DetailTab,
     pub diff_mode: DiffViewMode,
+    pub diff_options: DiffLoadOptions,
+    pub diff_wrap_lines: bool,
+    pub diff_search_query: String,
+    pub image_diff_mode: ImageDiffMode,
     pub branch_scope: BranchScope,
     pub branch_sort: SortOrder,
     pub tag_sort: SortOrder,
@@ -146,6 +150,14 @@ pub struct RepoState {
     pub selected_diff_lines: HashSet<(usize, usize)>,
     /// 提交区「修改上次提交 (Amend)」开关
     pub amend_mode: bool,
+    /// 提交区「提交并推送」开关
+    pub commit_and_push: bool,
+    /// 提交区「历史提交消息」下拉面板开关
+    pub show_commit_history_menu: bool,
+    /// 本地更改列表视图模式：false=目录树，true=扁平列表
+    pub changes_flat_mode: bool,
+    /// 本地更改文件搜索过滤关键字
+    pub changes_filter: String,
     pub is_loading: bool,
     pub is_loading_diff: bool,
     pub is_busy: bool,
@@ -174,6 +186,10 @@ impl RepoState {
             active_view: MainViewMode::History,
             detail_tab: DetailTab::Details,
             diff_mode: DiffViewMode::Unified,
+            diff_options: DiffLoadOptions::default(),
+            diff_wrap_lines: false,
+            diff_search_query: String::new(),
+            image_diff_mode: ImageDiffMode::SideBySide,
             branch_scope: BranchScope::AllBranches,
             branch_sort: SortOrder::AlphaAsc,
             tag_sort: SortOrder::AlphaAsc,
@@ -213,6 +229,10 @@ impl RepoState {
             selected_wt_diff: None,
             selected_diff_lines: HashSet::new(),
             amend_mode: false,
+            commit_and_push: false,
+            show_commit_history_menu: false,
+            changes_flat_mode: false,
+            changes_filter: String::new(),
             is_loading: false,
             is_loading_diff: false,
             is_busy: false,
@@ -524,13 +544,14 @@ impl RepoState {
 
         let path = self.repo_path.clone();
         let target_oid = oid.clone();
+        let diff_opts = self.diff_options;
         let bg = cx.background_executor().clone();
 
         self._diff_task = Some(cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
                     let reader = GitReader::open(&path)?;
-                    reader.load_commit_detail(&target_oid)
+                    reader.load_commit_detail_with_options(&target_oid, diff_opts)
                 })
                 .await;
 
@@ -599,13 +620,14 @@ impl RepoState {
 
         let repo_path = self.repo_path.clone();
         let target = file_path.clone();
+        let diff_opts = self.diff_options;
         let bg = cx.background_executor().clone();
 
         self._wt_diff_task = Some(cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
                     let reader = GitReader::open(&repo_path)?;
-                    reader.load_working_tree_file_diff(&target, staged)
+                    reader.load_working_tree_file_diff_with_options(&target, staged, diff_opts)
                 })
                 .await;
 
@@ -843,15 +865,171 @@ impl RepoState {
         amend: bool,
         cx: &mut Context<Self>,
     ) {
+        let push_after = self.commit_and_push;
         self.amend_mode = false;
-        let label = if amend {
-            "修改上次提交 (Commit --amend)"
-        } else {
-            "提交 (Commit)"
+        self.show_commit_history_menu = false;
+        let current_branch = self.current_branch_name().map(str::to_string);
+        let upstream = self
+            .branches
+            .iter()
+            .find(|b| b.is_head && !b.is_remote)
+            .and_then(|b| b.upstream.clone());
+        let default_remote = self.remotes.first().cloned();
+        let label = match (amend, push_after) {
+            (true, true) => "修改上次提交并推送 (Amend & Push)",
+            (true, false) => "修改上次提交 (Commit --amend)",
+            (false, true) => "提交并推送 (Commit & Push)",
+            (false, false) => "提交 (Commit)",
         };
         self.run_git_action(label, cx, move |p| {
-            cli::commit_with_amend(&p, &subject, &body, amend)
+            let commit_out = cli::commit_with_amend(&p, &subject, &body, amend)?;
+            if !push_after {
+                return Ok(commit_out);
+            }
+            if let Some(up) = upstream {
+                let (remote, target) = up
+                    .split_once('/')
+                    .map(|(r, b)| (r.to_string(), b.to_string()))
+                    .unwrap_or_else(|| ("origin".to_string(), up.clone()));
+                let local_branch = current_branch.unwrap_or_else(|| target.clone());
+                cli::push_with_options(&p, &local_branch, &remote, &target, false, false, amend)
+            } else if let (Some(remote), Some(branch)) = (default_remote, current_branch) {
+                cli::push_with_options(&p, &branch, &remote, &branch, true, false, amend)
+            } else {
+                Ok(format!("{commit_out}（未配置远程仓库，已跳过推送）"))
+            }
         });
+    }
+
+    /// 切换 Diff 忽略空白字符选项并立即重载当前 Diff
+    pub fn toggle_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.ignore_whitespace = !self.diff_options.ignore_whitespace;
+        self.reload_active_diffs(cx);
+    }
+
+    /// 循环切换 Diff 上下文行数（3 行 -> 10 行 -> 全部 -> 3 行）
+    pub fn cycle_context_lines(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.context_lines = match self.diff_options.context_lines {
+            0..=5 => 10,
+            6..=50 => 100_000,
+            _ => 3,
+        };
+        self.reload_active_diffs(cx);
+    }
+
+    fn reload_active_diffs(&mut self, cx: &mut Context<Self>) {
+        if let Some(oid) = self.selected_commit.clone() {
+            self.select_commit(oid, cx);
+        }
+        if let Some((path, staged)) = self.selected_wt_file.clone() {
+            self.select_working_tree_file(path, staged, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_diff_wrap(&mut self, cx: &mut Context<Self>) {
+        self.diff_wrap_lines = !self.diff_wrap_lines;
+        cx.notify();
+    }
+
+    pub fn set_diff_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.diff_search_query = query;
+        cx.notify();
+    }
+
+    pub fn set_image_diff_mode(&mut self, mode: ImageDiffMode, cx: &mut Context<Self>) {
+        self.image_diff_mode = mode;
+        cx.notify();
+    }
+
+    pub fn set_commit_and_push(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.commit_and_push = enabled;
+        cx.notify();
+    }
+
+    pub fn toggle_commit_history_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_commit_history_menu = !self.show_commit_history_menu;
+        cx.notify();
+    }
+
+    pub fn close_commit_history_menu(&mut self, cx: &mut Context<Self>) {
+        if self.show_commit_history_menu {
+            self.show_commit_history_menu = false;
+            cx.notify();
+        }
+    }
+
+    /// 返回最近若干条去重后的提交标题，用于提交区历史消息快捷复用
+    pub fn recent_commit_messages(&self, limit: usize) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(limit);
+        for c in &self.commits {
+            let s = c.summary.trim();
+            if !s.is_empty() && seen.insert(s.to_string()) {
+                out.push(s.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn toggle_changes_flat_mode(&mut self, cx: &mut Context<Self>) {
+        self.changes_flat_mode = !self.changes_flat_mode;
+        cx.notify();
+    }
+
+    pub fn set_changes_filter(&mut self, query: String, cx: &mut Context<Self>) {
+        self.changes_filter = query;
+        cx.notify();
+    }
+
+    /// 本地更改视图下使用 ↑ / ↓ 键盘切换选中文件（自动遵循文件过滤条件）
+    pub fn step_selected_wt_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let q = self.changes_filter.trim().to_lowercase();
+        let matches = |p: &str| q.is_empty() || p.to_lowercase().contains(&q);
+        let mut items: Vec<(String, bool)> = Vec::new();
+        for f in &self.working_tree.conflicted {
+            if matches(&f.path) {
+                items.push((f.path.clone(), false));
+            }
+        }
+        for f in &self.working_tree.unstaged {
+            if matches(&f.path) {
+                items.push((f.path.clone(), false));
+            }
+        }
+        for f in &self.working_tree.staged {
+            if matches(&f.path) {
+                items.push((f.path.clone(), true));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected_wt_file
+            .as_ref()
+            .and_then(|sel| items.iter().position(|item| item == sel));
+        let next_idx = match cur {
+            Some(i) => (i as isize + delta).clamp(0, (items.len() - 1) as isize) as usize,
+            None => 0,
+        };
+        let (path, staged) = items[next_idx].clone();
+        self.select_working_tree_file(path, staged, cx);
+    }
+
+    /// 本地更改视图下按 Space 快捷暂存或取消暂存当前选中文件
+    pub fn toggle_stage_selected_wt_file(&mut self, cx: &mut Context<Self>) {
+        let Some((path, staged)) = self.selected_wt_file.clone() else {
+            return;
+        };
+        if staged {
+            self.run_unstage_file(path, cx);
+        } else {
+            self.run_stage_file(path, cx);
+        }
     }
 
     pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {

@@ -1,21 +1,26 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{
-    CommitDetail, DiffFile, DiffLine, DiffViewMode, FileChangeKind, FilePreviewContent, RefBadge,
-    TreeDirEntry,
+    CommitDetail, DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind, FilePreviewContent,
+    ImageDiffData, ImageDiffMode, ImageSide, RefBadge, TreeDirEntry,
 };
 use crate::state::repo_state::{DetailTab, RepoState, StatusBannerKind};
 use crate::ui::avatar::render_author_avatar;
 use crate::ui::commit_graph::render_ref_badge;
 use crate::ui::context_menu::{ConfirmModalKind, UiOverlayState};
+use crate::ui::syntax::{
+    build_styled_line, compute_intraline_diff, detect_language, find_search_matches,
+};
 
 fn format_full_timestamp(ts: i64) -> String {
     DateTime::from_timestamp(ts, 0)
@@ -26,50 +31,15 @@ fn format_full_timestamp(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn file_kind_badge(kind: FileChangeKind, is_dark: bool) -> (&'static str, Rgba, Rgba) {
+/// 对标 Fork 的高辨识度文件状态小徽标（新增/未跟踪统一用绿色 `+`）
+pub(crate) fn file_kind_badge(kind: FileChangeKind, _is_dark: bool) -> (&'static str, Rgba, Rgba) {
     match kind {
-        FileChangeKind::Added => {
-            if is_dark {
-                ("A", rgba(0x14532D88), rgb(0x4ADE80))
-            } else {
-                ("A", rgba(0xDCFCE7FF), rgb(0x15803D))
-            }
-        }
-        FileChangeKind::Modified => {
-            if is_dark {
-                ("M", rgba(0x78350F88), rgb(0xFBBF24))
-            } else {
-                ("M", rgba(0xFEF3C7FF), rgb(0xB45309))
-            }
-        }
-        FileChangeKind::Deleted => {
-            if is_dark {
-                ("D", rgba(0x7F1D1D88), rgb(0xF87171))
-            } else {
-                ("D", rgba(0xFEE2E2FF), rgb(0xB91C1C))
-            }
-        }
-        FileChangeKind::Renamed => {
-            if is_dark {
-                ("R", rgba(0x1E3A8A88), rgb(0x60A5FA))
-            } else {
-                ("R", rgba(0xDBEAFEFF), rgb(0x1D4ED8))
-            }
-        }
-        FileChangeKind::Untracked => {
-            if is_dark {
-                ("?", rgba(0x37415188), rgb(0x9CA3AF))
-            } else {
-                ("?", rgba(0xF3F4F6FF), rgb(0x4B5563))
-            }
-        }
-        FileChangeKind::Conflicted => {
-            if is_dark {
-                ("!", rgba(0x991B1B99), rgb(0xFCA5A5))
-            } else {
-                ("!", rgba(0xFEE2E2FF), rgb(0xDC2626))
-            }
-        }
+        FileChangeKind::Added => ("+", rgba(0x16A34AFF), rgb(0xFFFFFF)),
+        FileChangeKind::Untracked => ("+", rgba(0x22C55EFF), rgb(0xFFFFFF)),
+        FileChangeKind::Modified => ("M", rgba(0xD97706FF), rgb(0xFFFFFF)),
+        FileChangeKind::Deleted => ("D", rgba(0xDC2626FF), rgb(0xFFFFFF)),
+        FileChangeKind::Renamed => ("R", rgba(0x2563EBFF), rgb(0xFFFFFF)),
+        FileChangeKind::Conflicted => ("!", rgba(0xB91C1CFF), rgb(0xFFFFFF)),
     }
 }
 
@@ -429,6 +399,26 @@ fn render_details_tab(
         .into_any_element()
 }
 
+/// Diff 渲染控制选项（换行、查找关键字、图片对比模式与复制反馈回调）
+#[derive(Clone, Copy)]
+pub(crate) struct DiffRenderOptions<'a> {
+    pub wrap_lines: bool,
+    pub search_query: &'a str,
+    pub image_mode: ImageDiffMode,
+    pub repo: Option<&'a Entity<RepoState>>,
+}
+
+impl Default for DiffRenderOptions<'static> {
+    fn default() -> Self {
+        Self {
+            wrap_lines: false,
+            search_query: "",
+            image_mode: ImageDiffMode::SideBySide,
+            repo: None,
+        }
+    }
+}
+
 /// 本地更改 Diff 的按块/按行交互上下文
 pub(crate) struct InteractiveDiffCtx<'a> {
     pub staged: bool,
@@ -438,30 +428,494 @@ pub(crate) struct InteractiveDiffCtx<'a> {
 }
 
 pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
-    render_unified_diff_impl(file, None, cx)
+    render_unified_diff_impl(file, None, DiffRenderOptions::default(), cx)
+}
+
+pub(crate) fn render_unified_diff_with_options(
+    file: &DiffFile,
+    opts: DiffRenderOptions<'_>,
+    cx: &App,
+) -> AnyElement {
+    render_unified_diff_impl(file, None, opts, cx)
 }
 
 pub(crate) fn render_unified_diff_interactive(
     file: &DiffFile,
     interactive: InteractiveDiffCtx<'_>,
+    opts: DiffRenderOptions<'_>,
     cx: &App,
 ) -> AnyElement {
-    render_unified_diff_impl(file, Some(interactive), cx)
+    render_unified_diff_impl(file, Some(interactive), opts, cx)
+}
+
+/// 统计当前 Diff 文件中搜索关键字命中的总次数
+pub(crate) fn count_diff_search_hits(file: &DiffFile, query: &str) -> usize {
+    if query.trim().is_empty() {
+        return 0;
+    }
+    file.hunks
+        .iter()
+        .flat_map(|h| h.lines.iter())
+        .map(|l| find_search_matches(&l.content, query).len())
+        .sum()
+}
+
+/// 渲染紧凑型 Diff 阅读控制条（Diff 内搜索 / 忽略空白 / 上下文行数 / 换行 / 合并与分栏切换）
+pub(crate) fn render_diff_controls(
+    id_prefix: &'static str,
+    repo: &Entity<RepoState>,
+    diff_search_input: &Entity<InputState>,
+    active_file: Option<&DiffFile>,
+    cx: &App,
+) -> AnyElement {
+    let state = repo.read(cx);
+    let diff_mode = state.diff_mode;
+    let ignore_ws = state.diff_options.ignore_whitespace;
+    let ctx_lines = state.diff_options.context_lines;
+    let wrap_lines = state.diff_wrap_lines;
+    let search_q = state.diff_search_query.clone();
+    let hit_count = active_file
+        .map(|f| count_diff_search_hits(f, &search_q))
+        .unwrap_or(0);
+    let theme = cx.theme();
+
+    let repo_ws = repo.clone();
+    let repo_ctx = repo.clone();
+    let repo_wrap = repo.clone();
+    let repo_unified = repo.clone();
+    let repo_split = repo.clone();
+    let repo_clear = repo.clone();
+    let search_clear = diff_search_input.clone();
+
+    let ctx_label = match ctx_lines {
+        0..=5 => "3行",
+        6..=50 => "10行",
+        _ => "全部",
+    };
+
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap(px(3.0))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(div().w(px(120.0)).child(Input::new(diff_search_input).xsmall()))
+                .when(!search_q.trim().is_empty(), |row| {
+                    row.child(
+                        div()
+                            .px(px(3.0))
+                            .text_size(px(10.5))
+                            .text_color(if hit_count > 0 {
+                                Hsla::from(rgb(0xD97706))
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(format!("{hit_count}处")),
+                    )
+                    .child(
+                        div()
+                            .id((id_prefix, 901usize))
+                            .px(px(4.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, window, cx| {
+                                search_clear.update(cx, |inp, cx| {
+                                    inp.set_value(String::new(), window, cx);
+                                });
+                                repo_clear.update(cx, |r, cx| {
+                                    r.set_diff_search_query(String::new(), cx);
+                                });
+                            })
+                            .child("×"),
+                    )
+                }),
+        )
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+        .child(
+            Button::new((id_prefix, 1usize))
+                .xsmall()
+                .with_variant(if ignore_ws {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label("略空白")
+                .on_click(move |_, _, cx| {
+                    repo_ws.update(cx, |r, cx| r.toggle_ignore_whitespace(cx));
+                }),
+        )
+        .child(
+            Button::new((id_prefix, 2usize))
+                .ghost()
+                .xsmall()
+                .label(format!("上下文:{ctx_label}"))
+                .on_click(move |_, _, cx| {
+                    repo_ctx.update(cx, |r, cx| r.cycle_context_lines(cx));
+                }),
+        )
+        .child(
+            Button::new((id_prefix, 3usize))
+                .xsmall()
+                .with_variant(if wrap_lines {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label("换行")
+                .on_click(move |_, _, cx| {
+                    repo_wrap.update(cx, |r, cx| r.toggle_diff_wrap(cx));
+                }),
+        )
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+        .child(
+            Button::new((id_prefix, 4usize))
+                .xsmall()
+                .with_variant(if diff_mode == DiffViewMode::Unified {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label("合并")
+                .on_click(move |_, _, cx| {
+                    repo_unified.update(cx, |r, cx| r.set_diff_mode(DiffViewMode::Unified, cx));
+                }),
+        )
+        .child(
+            Button::new((id_prefix, 5usize))
+                .xsmall()
+                .with_variant(if diff_mode == DiffViewMode::SideBySide {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label("分栏")
+                .on_click(move |_, _, cx| {
+                    repo_split.update(cx, |r, cx| r.set_diff_mode(DiffViewMode::SideBySide, cx));
+                }),
+        )
+        .into_any_element()
+}
+
+/// 为单个 Hunk 中成对出现的 `-` / `+` 连续行计算行内词级差异范围
+fn compute_hunk_intraline_maps(lines: &[DiffLine]) -> Vec<Vec<Range<usize>>> {
+    let mut result = vec![Vec::new(); lines.len()];
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].origin == '-' {
+            let del_start = i;
+            while i < lines.len() && lines[i].origin == '-' {
+                i += 1;
+            }
+            let del_end = i;
+            let add_start = i;
+            while i < lines.len() && lines[i].origin == '+' {
+                i += 1;
+            }
+            let add_end = i;
+            let pair_count = (del_end - del_start).min(add_end - add_start);
+            for k in 0..pair_count {
+                let (old_r, new_r) = compute_intraline_diff(
+                    &lines[del_start + k].content,
+                    &lines[add_start + k].content,
+                );
+                result[del_start + k] = old_r;
+                result[add_start + k] = new_r;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    result
+}
+
+fn render_image_side_card(
+    title: &'static str,
+    accent: Rgba,
+    side: Option<&ImageSide>,
+    empty_text: &'static str,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let meta_text = match side {
+        Some(s) => {
+            let dim = match (s.width, s.height) {
+                (Some(w), Some(h)) => format!("{w} × {h} · "),
+                _ => String::new(),
+            };
+            format!("{dim}{}", format_byte_size(s.size))
+        }
+        None => empty_text.to_string(),
+    };
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .p(px(10.0))
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .bg(theme.sidebar)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(accent)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(meta_text),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_h(px(180.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(match side {
+                    Some(s) => img(s.path.clone())
+                        .max_w(px(460.0))
+                        .max_h(px(360.0))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => div()
+                        .text_size(px(12.0))
+                        .text_color(theme.muted_foreground)
+                        .child(empty_text)
+                        .into_any_element(),
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_image_diff(
+    image: &ImageDiffData,
+    mode: ImageDiffMode,
+    repo: Option<&Entity<RepoState>>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let repo_sbs = repo.cloned();
+    let repo_old = repo.cloned();
+    let repo_new = repo.cloned();
+
+    v_flex()
+        .id("image-diff-scroll")
+        .size_full()
+        .overflow_y_scrollbar()
+        .p(px(12.0))
+        .gap(px(10.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("图片对比预览"),
+                )
+                .when(repo.is_some(), |bar| {
+                    bar.child(
+                        h_flex()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("img-diff-sbs")
+                                    .xsmall()
+                                    .with_variant(if mode == ImageDiffMode::SideBySide {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("并排对比")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(r) = &repo_sbs {
+                                            r.update(cx, |s, cx| {
+                                                s.set_image_diff_mode(ImageDiffMode::SideBySide, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("img-diff-old")
+                                    .xsmall()
+                                    .with_variant(if mode == ImageDiffMode::OldOnly {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("仅旧图")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(r) = &repo_old {
+                                            r.update(cx, |s, cx| {
+                                                s.set_image_diff_mode(ImageDiffMode::OldOnly, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("img-diff-new")
+                                    .xsmall()
+                                    .with_variant(if mode == ImageDiffMode::NewOnly {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("仅新图")
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(r) = &repo_new {
+                                            r.update(cx, |s, cx| {
+                                                s.set_image_diff_mode(ImageDiffMode::NewOnly, cx)
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                }),
+        )
+        .child(match mode {
+            ImageDiffMode::SideBySide => h_flex()
+                .w_full()
+                .gap(px(12.0))
+                .items_start()
+                .child(render_image_side_card(
+                    "旧版本",
+                    rgba(0xDC2626FF),
+                    image.old.as_ref(),
+                    "无旧版本（新增图片）",
+                    cx,
+                ))
+                .child(render_image_side_card(
+                    "新版本",
+                    rgba(0x16A34AFF),
+                    image.new.as_ref(),
+                    "已删除图片",
+                    cx,
+                ))
+                .into_any_element(),
+            ImageDiffMode::OldOnly => render_image_side_card(
+                "旧版本",
+                rgba(0xDC2626FF),
+                image.old.as_ref(),
+                "无旧版本（新增图片）",
+                cx,
+            ),
+            ImageDiffMode::NewOnly => render_image_side_card(
+                "新版本",
+                rgba(0x16A34AFF),
+                image.new.as_ref(),
+                "已删除图片",
+                cx,
+            ),
+        })
+        .into_any_element()
 }
 
 fn render_hunk_header(
     hunk_idx: usize,
-    header: String,
+    hunk: &DiffHunk,
     file_path: &str,
     hunk_bg: Rgba,
     interactive: Option<&InteractiveDiffCtx<'_>>,
+    repo_for_copy: Option<&Entity<RepoState>>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let mut bar = h_flex()
+    let hunk_code: String = hunk
+        .lines
+        .iter()
+        .filter(|l| l.origin != '-')
+        .map(|l| l.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let copy_repo = repo_for_copy.cloned();
+
+    let mut actions = h_flex().flex_none().gap(px(4.0)).child(
+        Button::new(("hunk-copy", hunk_idx))
+            .ghost()
+            .xsmall()
+            .label("复制块")
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(hunk_code.clone()));
+                if let Some(r) = &copy_repo {
+                    r.update(cx, |s, cx| {
+                        s.show_feedback(StatusBannerKind::Success, "✓ 已复制当前代码块", cx);
+                    });
+                }
+            }),
+    );
+
+    if let Some(ctx) = interactive {
+        let staged = ctx.staged;
+        let repo_stage = ctx.repo.clone();
+        let overlay_discard = ctx.overlay.clone();
+        let path_for_discard = file_path.to_string();
+        actions = actions
+            .when(!staged, |row| {
+                row.child(
+                    Button::new(("hunk-discard", hunk_idx))
+                        .ghost()
+                        .xsmall()
+                        .label("丢弃块")
+                        .on_click(move |_, _, cx| {
+                            overlay_discard.update(cx, |o, cx| {
+                                o.open_confirm(
+                                    ConfirmModalKind::DiscardHunk {
+                                        hunk_idx,
+                                        file_path: path_for_discard.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+            })
+            .child(
+                Button::new(("hunk-stage-toggle", hunk_idx))
+                    .outline()
+                    .xsmall()
+                    .label(if staged { "取消暂存" } else { "暂存块" })
+                    .on_click(move |_, _, cx| {
+                        if staged {
+                            repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
+                        } else {
+                            repo_stage.update(cx, |r, cx| r.run_stage_hunk(hunk_idx, cx));
+                        }
+                    }),
+            );
+    }
+
+    h_flex()
         .w_full()
-        .px(px(10.0))
-        .py(px(3.0))
+        .px(px(8.0))
+        .py(px(2.0))
         .gap(px(8.0))
         .items_center()
         .justify_between()
@@ -471,65 +925,29 @@ fn render_hunk_header(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_size(px(11.5))
                 .text_color(theme.muted_foreground)
-                .child(header),
-        );
-
-    if let Some(ctx) = interactive {
-        let staged = ctx.staged;
-        let repo_stage = ctx.repo.clone();
-        let overlay_discard = ctx.overlay.clone();
-        let path_for_discard = file_path.to_string();
-        bar = bar.child(
-            h_flex()
-                .flex_none()
-                .gap(px(4.0))
-                .when(!staged, |row| {
-                    row.child(
-                        Button::new(("hunk-discard", hunk_idx))
-                            .ghost()
-                            .xsmall()
-                            .label("丢弃块")
-                            .on_click(move |_, _, cx| {
-                                overlay_discard.update(cx, |o, cx| {
-                                    o.open_confirm(
-                                        ConfirmModalKind::DiscardHunk {
-                                            hunk_idx,
-                                            file_path: path_for_discard.clone(),
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                })
-                .child(
-                    Button::new(("hunk-stage-toggle", hunk_idx))
-                        .outline()
-                        .xsmall()
-                        .label(if staged { "取消暂存块" } else { "暂存块" })
-                        .on_click(move |_, _, cx| {
-                            if staged {
-                                repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
-                            } else {
-                                repo_stage.update(cx, |r, cx| r.run_stage_hunk(hunk_idx, cx));
-                            }
-                        }),
-                ),
-        );
-    }
-
-    bar.into_any_element()
+                .child(hunk.header.clone()),
+        )
+        .child(actions)
+        .into_any_element()
 }
 
 fn render_unified_diff_impl(
     file: &DiffFile,
     interactive: Option<InteractiveDiffCtx<'_>>,
+    opts: DiffRenderOptions<'_>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let mono = theme.mono_font_family.clone();
     let is_dark = theme.is_dark();
+    let lang = detect_language(&file.path);
+    let copy_repo = interactive.as_ref().map(|i| i.repo).or(opts.repo);
+
+    if let Some(image) = &file.image_diff {
+        return render_image_diff(image, opts.image_mode, copy_repo, cx);
+    }
 
     let add_bg = if is_dark {
         rgba(0x16653455)
@@ -563,21 +981,30 @@ fn render_unified_diff_impl(
             .into_any_element();
     }
 
-    v_flex()
+    let base = v_flex()
         .id("unified-diff-scroll")
         .size_full()
-        .overflow_y_scrollbar()
         .font_family(mono)
-        .text_size(px(13.0))
+        .text_size(px(12.0))
+        .line_height(px(18.0));
+    let scroll = if opts.wrap_lines {
+        base.overflow_y_scrollbar()
+    } else {
+        base.overflow_scrollbar()
+    };
+
+    scroll
         .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
+            let intraline = compute_hunk_intraline_maps(&hunk.lines);
             v_flex()
                 .w_full()
                 .child(render_hunk_header(
                     hunk_idx,
-                    hunk.header.clone(),
+                    hunk,
                     &file.path,
                     hunk_bg,
                     interactive.as_ref(),
+                    copy_repo,
                     cx,
                 ))
                 .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
@@ -597,12 +1024,22 @@ fn render_unified_diff_impl(
                     let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
                     let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
                     let repo_toggle = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                    let repo_copy_line = copy_repo.cloned();
+                    let line_text_copy = line.content.clone();
+                    let styled = build_styled_line(
+                        &line.content,
+                        lang,
+                        &intraline[line_idx],
+                        opts.search_query,
+                        line.origin,
+                        is_dark,
+                    );
 
                     h_flex()
                         .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
                         .w_full()
                         .px(px(6.0))
-                        .py(px(1.0))
+                        .py(px(0.5))
                         .when_some(bg, |el, color| el.bg(color))
                         .when(is_selected, |el| {
                             el.border_l_2().border_color(rgb(0x3B82F6))
@@ -616,15 +1053,33 @@ fn render_unified_diff_impl(
                                 }
                             })
                         })
+                        .when(!is_selectable, |el| {
+                            el.on_click(move |ev, _, cx| {
+                                if ev.click_count() >= 2 {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        line_text_copy.clone(),
+                                    ));
+                                    if let Some(repo) = &repo_copy_line {
+                                        repo.update(cx, |r, cx| {
+                                            r.show_feedback(
+                                                StatusBannerKind::Success,
+                                                "✓ 已复制该行代码",
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }
+                            })
+                        })
                         .when(interactive.is_some(), |el| {
                             el.child(
                                 div()
-                                    .w(px(18.0))
+                                    .w(px(16.0))
                                     .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(if is_selected {
                                         rgb(0x3B82F6).into()
                                     } else {
@@ -641,7 +1096,7 @@ fn render_unified_diff_impl(
                         })
                         .child(
                             div()
-                                .w(px(44.0))
+                                .w(px(40.0))
                                 .flex_none()
                                 .pr(px(6.0))
                                 .text_right()
@@ -650,16 +1105,16 @@ fn render_unified_diff_impl(
                         )
                         .child(
                             div()
-                                .w(px(44.0))
+                                .w(px(40.0))
                                 .flex_none()
-                                .pr(px(8.0))
+                                .pr(px(6.0))
                                 .text_right()
                                 .text_color(theme.muted_foreground)
                                 .child(new_no),
                         )
                         .child(
                             div()
-                                .w(px(16.0))
+                                .w(px(14.0))
                                 .flex_none()
                                 .text_color(match line.origin {
                                     '+' => rgb(0x22C55E).into(),
@@ -672,8 +1127,9 @@ fn render_unified_diff_impl(
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .when(!opts.wrap_lines, |d| d.whitespace_nowrap())
                                 .text_color(theme.foreground)
-                                .child(line.content.clone()),
+                                .child(styled),
                         )
                 }))
         }))
@@ -681,25 +1137,41 @@ fn render_unified_diff_impl(
 }
 
 pub(crate) fn render_split_diff(file: &DiffFile, cx: &App) -> AnyElement {
-    render_split_diff_impl(file, None, cx)
+    render_split_diff_impl(file, None, DiffRenderOptions::default(), cx)
+}
+
+pub(crate) fn render_split_diff_with_options(
+    file: &DiffFile,
+    opts: DiffRenderOptions<'_>,
+    cx: &App,
+) -> AnyElement {
+    render_split_diff_impl(file, None, opts, cx)
 }
 
 pub(crate) fn render_split_diff_interactive(
     file: &DiffFile,
     interactive: InteractiveDiffCtx<'_>,
+    opts: DiffRenderOptions<'_>,
     cx: &App,
 ) -> AnyElement {
-    render_split_diff_impl(file, Some(interactive), cx)
+    render_split_diff_impl(file, Some(interactive), opts, cx)
 }
 
 fn render_split_diff_impl(
     file: &DiffFile,
     interactive: Option<InteractiveDiffCtx<'_>>,
+    opts: DiffRenderOptions<'_>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let mono = theme.mono_font_family.clone();
     let is_dark = theme.is_dark();
+    let lang = detect_language(&file.path);
+    let copy_repo = interactive.as_ref().map(|i| i.repo).or(opts.repo);
+
+    if let Some(image) = &file.image_diff {
+        return render_image_diff(image, opts.image_mode, copy_repo, cx);
+    }
 
     let add_bg = if is_dark {
         rgba(0x16653455)
@@ -734,17 +1206,19 @@ fn render_split_diff_impl(
         .size_full()
         .overflow_y_scrollbar()
         .font_family(mono)
-        .text_size(px(13.0))
+        .text_size(px(12.0))
+        .line_height(px(18.0))
         .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
             let split_rows = build_split_rows(&hunk.lines);
             v_flex()
                 .w_full()
                 .child(render_hunk_header(
                     hunk_idx,
-                    hunk.header.clone(),
+                    hunk,
                     &file.path,
                     hunk_bg,
                     interactive.as_ref(),
+                    copy_repo,
                     cx,
                 ))
                 .children(split_rows.into_iter().map(|row| {
@@ -758,6 +1232,32 @@ fn render_split_diff_impl(
                         None => Some(empty_bg.into()),
                         _ => None,
                     };
+                    let (old_ranges, new_ranges) = match (row.left, row.right) {
+                        (Some(l), Some(r)) if l.origin == '-' && r.origin == '+' => {
+                            compute_intraline_diff(&l.content, &r.content)
+                        }
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    let left_styled = row.left.map(|l| {
+                        build_styled_line(
+                            &l.content,
+                            lang,
+                            &old_ranges,
+                            opts.search_query,
+                            l.origin,
+                            is_dark,
+                        )
+                    });
+                    let right_styled = row.right.map(|r| {
+                        build_styled_line(
+                            &r.content,
+                            lang,
+                            &new_ranges,
+                            opts.search_query,
+                            r.origin,
+                            is_dark,
+                        )
+                    });
 
                     h_flex()
                         .w_full()
@@ -766,13 +1266,13 @@ fn render_split_diff_impl(
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(6.0))
-                                .py(px(1.0))
+                                .py(px(0.5))
                                 .border_r_1()
                                 .border_color(theme.border)
                                 .when_some(left_bg, |el, c| el.bg(c))
                                 .child(
                                     div()
-                                        .w(px(42.0))
+                                        .w(px(38.0))
                                         .flex_none()
                                         .pr(px(6.0))
                                         .text_right()
@@ -788,13 +1288,11 @@ fn render_split_diff_impl(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(!opts.wrap_lines, |d| {
+                                            d.overflow_x_hidden().whitespace_nowrap()
+                                        })
                                         .text_color(theme.foreground)
-                                        .child(
-                                            row.left
-                                                .map(|l| l.content.clone())
-                                                .unwrap_or_default(),
-                                        ),
+                                        .when_some(left_styled, |d, st| d.child(st)),
                                 ),
                         )
                         .child(
@@ -802,11 +1300,11 @@ fn render_split_diff_impl(
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(6.0))
-                                .py(px(1.0))
+                                .py(px(0.5))
                                 .when_some(right_bg, |el, c| el.bg(c))
                                 .child(
                                     div()
-                                        .w(px(42.0))
+                                        .w(px(38.0))
                                         .flex_none()
                                         .pr(px(6.0))
                                         .text_right()
@@ -822,13 +1320,11 @@ fn render_split_diff_impl(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(!opts.wrap_lines, |d| {
+                                            d.overflow_x_hidden().whitespace_nowrap()
+                                        })
                                         .text_color(theme.foreground)
-                                        .child(
-                                            row.right
-                                                .map(|r| r.content.clone())
-                                                .unwrap_or_default(),
-                                        ),
+                                        .when_some(right_styled, |d, st| d.child(st)),
                                 ),
                         )
                 }))
@@ -1156,6 +1652,7 @@ fn render_file_tree_tab(
                                     .into_any_element()
                             } else {
                                 let text = p.content.as_deref().unwrap_or("");
+                                let lang = detect_language(&p.path);
                                 let lines: Vec<(usize, String)> = text
                                     .lines()
                                     .take(3000)
@@ -1166,20 +1663,28 @@ fn render_file_tree_tab(
                                     .id("commit-tree-preview-scroll")
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scrollbar()
+                                    .overflow_scrollbar()
                                     .font_family(theme.mono_font_family.clone())
-                                    .text_size(px(12.5))
-                                    .py(px(6.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .py(px(4.0))
                                     .children(lines.into_iter().map(|(lineno, content)| {
+                                        let styled = build_styled_line(
+                                            &content,
+                                            lang,
+                                            &[],
+                                            "",
+                                            ' ',
+                                            is_dark,
+                                        );
                                         h_flex()
                                             .w_full()
-                                            .px(px(8.0))
-                                            .py(px(1.0))
+                                            .px(px(6.0))
                                             .child(
                                                 div()
-                                                    .w(px(48.0))
+                                                    .w(px(44.0))
                                                     .flex_none()
-                                                    .pr(px(10.0))
+                                                    .pr(px(8.0))
                                                     .text_right()
                                                     .text_color(theme.muted_foreground)
                                                     .child(lineno.to_string()),
@@ -1188,8 +1693,9 @@ fn render_file_tree_tab(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
+                                                    .whitespace_nowrap()
                                                     .text_color(theme.foreground)
-                                                    .child(content),
+                                                    .child(styled),
                                             )
                                     }))
                                     .into_any_element()
@@ -1213,10 +1719,17 @@ fn render_file_tree_tab(
         .into_any_element()
 }
 
-pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement {
+pub fn render_diff_view(
+    repo: &Entity<RepoState>,
+    diff_search_input: &Entity<InputState>,
+    cx: &App,
+) -> impl IntoElement {
     let state = repo.read(cx);
     let detail_tab = state.detail_tab;
     let diff_mode = state.diff_mode;
+    let diff_wrap = state.diff_wrap_lines;
+    let diff_search_q = state.diff_search_query.clone();
+    let image_diff_mode = state.image_diff_mode;
     let is_loading_diff = state.is_loading_diff;
     let selected_file_idx = state.selected_file_index;
     let detail = state.selected_diff.clone();
@@ -1230,23 +1743,22 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
     let is_loading_tree_preview = state.is_loading_tree_preview;
     let theme = cx.theme();
     let is_dark = theme.is_dark();
+    let active_diff_file = detail.as_ref().and_then(|d| d.files.get(selected_file_idx));
 
     let repo_tab_details = repo.clone();
     let repo_tab_changes = repo.clone();
     let repo_tab_tree = repo.clone();
-    let repo_unified = repo.clone();
-    let repo_split = repo.clone();
 
     v_flex()
         .id("tine-diff-view")
         .size_full()
         .bg(theme.background)
         .child(
-            // 底部面板标签栏：提交详情 | 文件变更 | 文件树  +  Unified / Side-by-Side 切换
+            // 底部面板标签栏：提交详情 | 文件变更 | 文件树 + Diff 阅读控制栏
             h_flex()
                 .w_full()
-                .h(px(36.0))
-                .px(px(12.0))
+                .h(px(30.0))
+                .px(px(10.0))
                 .items_center()
                 .justify_between()
                 .border_b_1()
@@ -1337,41 +1849,13 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                         ),
                 )
                 .when(detail_tab == DetailTab::Changes, |bar| {
-                    bar.child(
-                        h_flex()
-                            .flex_none()
-                            .gap(px(4.0))
-                            .child(
-                                Button::new("diff-mode-unified")
-                                    .xsmall()
-                                    .with_variant(if diff_mode == DiffViewMode::Unified {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label("合并视图")
-                                    .on_click(move |_, _, cx| {
-                                        repo_unified.update(cx, |r, cx| {
-                                            r.set_diff_mode(DiffViewMode::Unified, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("diff-mode-split")
-                                    .xsmall()
-                                    .with_variant(if diff_mode == DiffViewMode::SideBySide {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .label("分栏视图")
-                                    .on_click(move |_, _, cx| {
-                                        repo_split.update(cx, |r, cx| {
-                                            r.set_diff_mode(DiffViewMode::SideBySide, cx);
-                                        });
-                                    }),
-                            ),
-                    )
+                    bar.child(render_diff_controls(
+                        "commit-diff-ctrl",
+                        repo,
+                        diff_search_input,
+                        active_diff_file,
+                        cx,
+                    ))
                 }),
         )
         .child(div().flex_1().w_full().min_h_0().child(match &detail {
@@ -1428,15 +1912,16 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                     })
                                     .child(
                                         div()
-                                            .w(px(18.0))
-                                            .h(px(18.0))
-                                            .rounded(px(4.0))
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(3.0))
                                             .flex_none()
                                             .bg(badge_bg)
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.0))
+                                            .line_height(px(10.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(badge_fg)
                                             .child(badge_txt),
@@ -1446,14 +1931,14 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.0))
                                             .child(f.path.clone()),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
                                             .font_family(theme.mono_font_family.clone())
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.0))
                                             .text_color(theme.muted_foreground)
                                             .child(format!("+{} -{}", f.additions, f.deletions)),
                                     )
@@ -1466,12 +1951,18 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                 let path_reveal = file.path.clone();
                                 let repo_copy = repo.clone();
                                 let repo_reveal = repo.clone();
+                                let diff_opts = DiffRenderOptions {
+                                    wrap_lines: diff_wrap,
+                                    search_query: &diff_search_q,
+                                    image_mode: image_diff_mode,
+                                    repo: Some(repo),
+                                };
                                 v_flex()
                                     .size_full()
                                     .child(
                                         h_flex()
                                             .w_full()
-                                            .h(px(32.0))
+                                            .h(px(28.0))
                                             .px(px(12.0))
                                             .gap(px(8.0))
                                             .items_center()
@@ -1548,8 +2039,12 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                     )
                                     .child(
                                         div().flex_1().w_full().min_h_0().child(match diff_mode {
-                                            DiffViewMode::Unified => render_unified_diff(file, cx),
-                                            DiffViewMode::SideBySide => render_split_diff(file, cx),
+                                            DiffViewMode::Unified => {
+                                                render_unified_diff_with_options(file, diff_opts, cx)
+                                            }
+                                            DiffViewMode::SideBySide => {
+                                                render_split_diff_with_options(file, diff_opts, cx)
+                                            }
                                         }),
                                     )
                                     .into_any_element()

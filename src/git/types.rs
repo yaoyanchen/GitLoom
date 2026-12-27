@@ -15,6 +15,66 @@ pub enum DiffViewMode {
     SideBySide,
 }
 
+/// 图片 Diff 展示模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageDiffMode {
+    #[default]
+    SideBySide,
+    OldOnly,
+    NewOnly,
+}
+
+/// Diff 加载选项（忽略空白字符、上下文行数）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLoadOptions {
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+    #[serde(default = "default_context_lines")]
+    pub context_lines: u32,
+}
+
+fn default_context_lines() -> u32 {
+    3
+}
+
+impl Default for DiffLoadOptions {
+    fn default() -> Self {
+        Self {
+            ignore_whitespace: false,
+            context_lines: default_context_lines(),
+        }
+    }
+}
+
+/// 单侧图片 Diff 数据（已落盘到临时缓存目录供 GPUI img() 直接渲染）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageSide {
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// 图片文件的新旧版本对比数据
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageDiffData {
+    pub old: Option<ImageSide>,
+    pub new: Option<ImageSide>,
+}
+
+/// 判断路径是否为支持预览的图片格式
+pub fn is_image_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -99,6 +159,8 @@ pub struct DiffFile {
     pub additions: usize,
     pub deletions: usize,
     pub hunks: Vec<DiffHunk>,
+    #[serde(default)]
+    pub image_diff: Option<ImageDiffData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
