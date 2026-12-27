@@ -338,7 +338,7 @@ impl GitReader {
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
 
-        let files = self.collect_diff_files(&diff, false)?;
+        let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
 
         let author_sig = commit.author();
         Ok(CommitDetail {
@@ -356,6 +356,7 @@ impl GitReader {
         &self,
         diff: &git2::Diff<'_>,
         new_from_workdir: bool,
+        auto_split_hunks: bool,
     ) -> Result<Vec<DiffFile>> {
         let mut files: Vec<DiffFile> = Vec::with_capacity(diff.deltas().len());
 
@@ -418,6 +419,10 @@ impl GitReader {
                         lines,
                     });
                 }
+            }
+
+            if auto_split_hunks {
+                hunks = crate::git::patch::split_hunks_by_context(hunks);
             }
 
             let image_diff = if is_image_path(&path) {
@@ -718,7 +723,7 @@ impl GitReader {
             self.repo.diff_index_to_workdir(None, Some(&mut opts))?
         };
 
-        let mut files = self.collect_diff_files(&diff, !staged)?;
+        let mut files = self.collect_diff_files(&diff, !staged, load_opts.auto_split_hunks)?;
         if let Some(file) = files.pop() {
             return Ok(Some(file));
         }
@@ -824,7 +829,7 @@ impl GitReader {
                         Some(&untracked_tree),
                         Some(&mut diff_opts),
                     ) {
-                        if let Ok(mut extra_files) = self.collect_diff_files(&untracked_diff, false) {
+                        if let Ok(mut extra_files) = self.collect_diff_files(&untracked_diff, false, true) {
                             for f in &mut extra_files {
                                 f.kind = FileChangeKind::Untracked;
                             }
@@ -1195,7 +1200,7 @@ impl GitReader {
             Some(&commit_tree),
             Some(&mut diff_opts),
         )?;
-        let files = self.collect_diff_files(&diff, false)?;
+        let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
         Ok(files.into_iter().next())
     }
 
@@ -1314,7 +1319,7 @@ impl GitReader {
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
 
-        let files = self.collect_diff_files(&diff, false)?;
+        let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
         let total_additions = files.iter().map(|f| f.additions).sum();
         let total_deletions = files.iter().map(|f| f.deletions).sum();
 

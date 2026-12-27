@@ -796,6 +796,26 @@ impl RepoState {
         });
     }
 
+    /// 后台静默自动抓取（仅在存在远程仓库且当前空闲时执行，失败不弹出干扰性错误横幅）
+    pub fn run_silent_auto_fetch(&mut self, cx: &mut Context<Self>) {
+        if self.remotes.is_empty() || self.is_loading {
+            return;
+        }
+        let repo_path = self.repo_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { cli::fetch(&repo_path) })
+                .await;
+            if res.is_ok() {
+                let _ = this.update(cx, |state, cx| {
+                    state.reload(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn run_pull_with_options(
         &mut self,
         remote: String,
@@ -993,6 +1013,13 @@ impl RepoState {
             6..=50 => 100_000,
             _ => 3,
         };
+        self.reload_active_diffs(cx);
+    }
+
+    /// 切换 Fork 风格自动分块（将同一 Hunk 内被未修改上下文隔开的多处变更拆分为独立子块）
+    pub fn toggle_auto_split_hunks(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.auto_split_hunks = !self.diff_options.auto_split_hunks;
+        self.clear_selected_diff_lines(cx);
         self.reload_active_diffs(cx);
     }
 

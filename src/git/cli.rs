@@ -1166,14 +1166,94 @@ pub fn search_commits_advanced(
         .collect())
 }
 
+/// 从远程 Git URL 推断默认仓库目录名（支持 HTTPS / SSH / 本地路径）
+pub fn infer_repo_name_from_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let last_seg = trimmed
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned = last_seg.strip_suffix(".git").unwrap_or(last_seg).trim();
+    cleaned.to_string()
+}
+
+/// 克隆远程仓库到指定目标目录（不依赖已有仓库路径）
+pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("请输入远程仓库地址");
+    }
+    if dest_dir.exists()
+        && std::fs::read_dir(dest_dir)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false)
+    {
+        bail!("目标目录已存在且非空：{}", dest_dir.display());
+    }
+    if let Some(parent) = dest_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .arg("clone")
+        .arg(url)
+        .arg(dest_dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .with_context(|| "执行 git clone 失败，请确认本机已安装 git.exe".to_string())?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("退出码 {:?}", output.status.code())
+        };
+        bail!("{detail}");
+    }
+}
+
+/// 在指定目录初始化新的 Git 仓库（`git init`）
+pub fn init_repo(dir: &Path) -> Result<String> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建目录失败：{}", dir.display()))?;
+    run_git(dir, &["init"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         RebaseTodoAction, build_rebase_todo_script, delete_remote_branch_args,
-        explorer_full_path, explorer_select_arg, fetch_args, parse_rebase_commits_output,
-        pull_args, push_args,
+        explorer_full_path, explorer_select_arg, fetch_args, infer_repo_name_from_url,
+        parse_rebase_commits_output, pull_args, push_args,
     };
     use std::path::Path;
+
+    #[test]
+    fn test_infer_repo_name_from_url() {
+        assert_eq!(infer_repo_name_from_url("git@host:org/my-repo.git"), "my-repo");
+        assert_eq!(infer_repo_name_from_url("ssh://host/org/tine.git"), "tine");
+        assert_eq!(infer_repo_name_from_url("D:\\Code\\demo-repo\\"), "demo-repo");
+        assert_eq!(infer_repo_name_from_url("   "), "");
+    }
 
     #[test]
     fn test_explorer_full_path_normalizes_git2_forward_slashes() {

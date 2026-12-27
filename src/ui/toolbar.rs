@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::{AppThemeMode, TabPosition};
+use crate::git::cli::init_repo;
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
 use crate::ui::context_menu::{InputModalKind, UiOverlayState};
@@ -85,6 +86,42 @@ pub fn trigger_open_repo_dialog(app_state: Entity<AppState>, cx: &mut App) {
     .detach();
 }
 
+/// 弹出目录选择对话框，在所选目录执行 `git init` 并直接打开新仓库
+pub fn trigger_init_repo_dialog(app_state: Entity<AppState>, cx: &mut App) {
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择要初始化为 Git 仓库的目录".into()),
+    });
+
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = receiver.await
+            && let Some(dir) = paths.into_iter().next()
+        {
+            let dir_for_init = dir.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { init_repo(&dir_for_init) })
+                .await;
+            match res {
+                Ok(_) => {
+                    let _ = app_state.update(cx, |state, cx| {
+                        let _ = state.open_repo(dir, cx);
+                    });
+                }
+                Err(err) => {
+                    let _ = app_state.update(cx, |state, cx| {
+                        state.last_error = Some(format!("初始化仓库失败：{err:#}"));
+                        cx.notify();
+                    });
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 /// 上图标 + 下文字的工具栏按钮（支持右上角数字角标，如待拉取/待推送提交数）
 fn toolbar_icon_btn(
     id: &'static str,
@@ -142,21 +179,39 @@ fn toolbar_icon_btn(
         })
 }
 
-/// 左侧纵向仓库标签栏（「工作区」面板，对标参考图最左列）
-pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl IntoElement {
+/// 左侧纵向仓库标签栏（「工作区」面板，展示分支与领先/落后徽章，支持打开/克隆/初始化）
+pub fn render_left_repo_tabs(
+    app_state: &Entity<AppState>,
+    overlay: &Entity<UiOverlayState>,
+    clone_url_input: &Entity<InputState>,
+    clone_name_input: &Entity<InputState>,
+    cx: &App,
+) -> impl IntoElement {
     let state = app_state.read(cx);
     let active_idx = state.active_repo_index;
-    let items: Vec<(String, usize)> = state
+    let default_clone_parent = state
+        .active_repo()
+        .and_then(|r| r.read(cx).repo_path.parent().map(|p| p.to_path_buf()));
+    let items: Vec<(String, String, usize, usize, usize)> = state
         .open_repos
         .iter()
         .map(|repo| {
             let r = repo.read(cx);
-            (r.display_name(), r.working_tree.total_count())
+            let branch = r
+                .current_branch_name()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "HEAD".to_string());
+            let (ahead, behind) = r.head_ahead_behind();
+            (r.display_name(), branch, r.working_tree.total_count(), ahead, behind)
         })
         .collect();
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let app_for_open = app_state.clone();
+    let app_for_init = app_state.clone();
+    let overlay_for_clone = overlay.clone();
+    let clone_url_c = clone_url_input.clone();
+    let clone_name_c = clone_name_input.clone();
 
     let badge_bg = if is_dark {
         rgba(0x78350F88)
@@ -171,7 +226,7 @@ pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl Int
 
     v_flex()
         .id("tine-left-repo-tabs")
-        .w(px(164.0))
+        .w(px(176.0))
         .h_full()
         .flex_none()
         .bg(theme.sidebar)
@@ -180,39 +235,82 @@ pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl Int
         .p(px(8.0))
         .gap(px(6.0))
         .child(
-            // 顶部标题行：工作区 + 添加按钮
+            // 顶部标题行：工作区 + 打开/克隆/初始化快捷入口
             h_flex()
                 .w_full()
-                .px(px(6.0))
+                .px(px(4.0))
                 .py(px(2.0))
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(Icon::new(IconName::Folder).size(px(14.0)))
+                        .child(Icon::new(IconName::Folder).size(px(13.0)))
                         .child("工作区"),
                 )
                 .child(
-                    div()
-                        .id("left-open-repo-plus")
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded(px(4.0))
-                        .flex()
+                    h_flex()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(theme.muted_foreground)
-                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
-                        .on_click(move |_, _, cx| {
-                            trigger_open_repo_dialog(app_for_open.clone(), cx);
-                        })
-                        .child(Icon::new(IconName::Plus).size(px(14.0))),
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("left-clone-repo-btn")
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                                .on_click(move |_, window, cx| {
+                                    overlay_for_clone.update(cx, |o, cx| {
+                                        o.open_clone_dialog(
+                                            default_clone_parent.clone(),
+                                            &clone_url_c,
+                                            &clone_name_c,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child("克隆"),
+                        )
+                        .child(
+                            div()
+                                .id("left-init-repo-btn")
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                                .on_click(move |_, _, cx| {
+                                    trigger_init_repo_dialog(app_for_init.clone(), cx);
+                                })
+                                .child("新建"),
+                        )
+                        .child(
+                            div()
+                                .id("left-open-repo-plus")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(theme.muted_foreground)
+                                .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                                .on_click(move |_, _, cx| {
+                                    trigger_open_repo_dialog(app_for_open.clone(), cx);
+                                })
+                                .child(Icon::new(IconName::Plus).size(px(13.0))),
+                        ),
                 ),
         )
         .child(
@@ -221,97 +319,141 @@ pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl Int
                 .flex_1()
                 .gap(px(2.0))
                 .overflow_y_scroll()
-                .children(items.into_iter().enumerate().map(|(idx, (name, changes))| {
-                    let is_active = idx == active_idx;
-                    let app_for_tab = app_state.clone();
-                    let app_for_close = app_state.clone();
-                    let app_for_drop = app_state.clone();
-                    let drag_name = name.clone();
-                    let drop_ring = theme.ring;
-                    let drop_bg = theme.secondary.opacity(0.85);
+                .children(items.into_iter().enumerate().map(
+                    |(idx, (name, branch, changes, ahead, behind))| {
+                        let is_active = idx == active_idx;
+                        let app_for_tab = app_state.clone();
+                        let app_for_close = app_state.clone();
+                        let app_for_drop = app_state.clone();
+                        let drag_name = name.clone();
+                        let drop_ring = theme.ring;
+                        let drop_bg = theme.secondary.opacity(0.85);
 
-                    h_flex()
-                        .id(("left-repo-tab", idx))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .justify_between()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(is_active, |el| {
-                            el.bg(theme.secondary)
-                                .text_color(theme.foreground)
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!is_active, |el| {
-                            el.text_color(theme.sidebar_foreground)
-                                .hover(|h| h.bg(theme.secondary.opacity(0.6)))
-                        })
-                        .on_drag(
-                            DraggedRepoTab {
-                                index: idx,
-                                name: drag_name,
-                            },
-                            |drag, _pos, _window, cx| {
-                                cx.new(|_| DraggedRepoTabView {
-                                    name: drag.name.clone(),
-                                })
-                            },
-                        )
-                        .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
-                            if drag.index == idx {
-                                style.opacity(0.5)
-                            } else if drag.index < idx {
-                                style.bg(drop_bg).border_b_2().border_color(drop_ring)
-                            } else {
-                                style.bg(drop_bg).border_t_2().border_color(drop_ring)
-                            }
-                        })
-                        .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
-                            app_for_drop.update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
-                        })
-                        .on_click(move |_, _, cx| {
-                            app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
-                        })
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .when(changes > 0, |row| {
-                            row.child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(99.0))
-                                    .bg(badge_bg)
-                                    .text_size(px(11.0))
+                        v_flex()
+                            .id(("left-repo-tab", idx))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .gap(px(2.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .when(is_active, |el| {
+                                el.bg(theme.secondary)
+                                    .text_color(theme.foreground)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(badge_fg)
-                                    .child(changes.to_string()),
+                            })
+                            .when(!is_active, |el| {
+                                el.text_color(theme.sidebar_foreground)
+                                    .hover(|h| h.bg(theme.secondary.opacity(0.6)))
+                            })
+                            .on_drag(
+                                DraggedRepoTab {
+                                    index: idx,
+                                    name: drag_name,
+                                },
+                                |drag, _pos, _window, cx| {
+                                    cx.new(|_| DraggedRepoTabView {
+                                        name: drag.name.clone(),
+                                    })
+                                },
                             )
-                        })
-                        .child(
-                            div()
-                                .id(("left-repo-close", idx))
-                                .px(px(2.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.muted_foreground.opacity(0.7))
-                                .hover(|h| h.text_color(theme.foreground))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    app_for_close.update(cx, |s, cx| s.close_repo(idx, cx));
-                                })
-                                .child("×"),
-                        )
-                })),
+                            .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
+                                if drag.index == idx {
+                                    style.opacity(0.5)
+                                } else if drag.index < idx {
+                                    style.bg(drop_bg).border_b_2().border_color(drop_ring)
+                                } else {
+                                    style.bg(drop_bg).border_t_2().border_color(drop_ring)
+                                }
+                            })
+                            .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
+                                app_for_drop
+                                    .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
+                            })
+                            .on_click(move |_, _, cx| {
+                                app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .text_size(px(12.5))
+                                    .child(div().flex_1().min_w_0().truncate().child(name))
+                                    .when(changes > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(0.5))
+                                                .rounded(px(99.0))
+                                                .bg(badge_bg)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_fg)
+                                                .child(changes.to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("left-repo-close", idx))
+                                            .px(px(2.0))
+                                            .text_size(px(11.5))
+                                            .text_color(theme.muted_foreground.opacity(0.7))
+                                            .hover(|h| h.text_color(theme.foreground))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                app_for_close
+                                                    .update(cx, |s, cx| s.close_repo(idx, cx));
+                                            })
+                                            .child("×"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(theme.muted_foreground)
+                                    .child(div().flex_1().min_w_0().truncate().child(branch))
+                                    .when(ahead > 0 || behind > 0, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .flex_none()
+                                                .gap(px(3.0))
+                                                .when(ahead > 0, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .text_color(rgb(0x16A34A))
+                                                            .child(format!("↑{ahead}")),
+                                                    )
+                                                })
+                                                .when(behind > 0, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .text_color(rgb(0x3B82F6))
+                                                            .child(format!("↓{behind}")),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            )
+                    },
+                )),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_toolbar(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
     overlay: &Entity<UiOverlayState>,
     modal_input: &Entity<InputState>,
     stash_msg_input: &Entity<InputState>,
+    clone_url_input: &Entity<InputState>,
+    clone_name_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
@@ -319,14 +461,21 @@ pub fn render_toolbar(
     let tab_position = state.tab_position;
     let active_idx = state.active_repo_index;
     let active_repo = state.active_repo();
-    let tab_names: Vec<String> = state
+    let default_clone_parent = active_repo
+        .as_ref()
+        .and_then(|r| r.read(cx).repo_path.parent().map(|p| p.to_path_buf()));
+    let tab_items: Vec<(String, usize, usize, usize)> = state
         .open_repos
         .iter()
-        .map(|repo| repo.read(cx).display_name())
+        .map(|repo| {
+            let r = repo.read(cx);
+            let (ahead, behind) = r.head_ahead_behind();
+            (r.display_name(), r.working_tree.total_count(), ahead, behind)
+        })
         .collect();
-    let active_repo_name = tab_names
+    let active_repo_name = tab_items
         .get(active_idx)
-        .cloned()
+        .map(|(n, _, _, _)| n.clone())
         .unwrap_or_else(|| "Tine".to_string());
     let active_branch = active_repo
         .as_ref()
@@ -643,7 +792,11 @@ pub fn render_toolbar(
                 ),
         )
         .when(tab_position == TabPosition::Top, |wrapper| {
-            // 顶部横向标签模式：在工具栏下方显示清爽的多仓库标签条
+            let app_for_init_top = app_state.clone();
+            let overlay_for_clone_top = overlay.clone();
+            let clone_url_top = clone_url_input.clone();
+            let clone_name_top = clone_name_input.clone();
+            // 顶部横向标签模式：在工具栏下方显示清爽的多仓库标签条（含更改数与领先/落后徽章）
             wrapper.child(
                 h_flex()
                     .w_full()
@@ -654,88 +807,153 @@ pub fn render_toolbar(
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .children(tab_names.into_iter().enumerate().map(|(idx, name)| {
-                        let is_active = idx == active_idx;
-                        let app_for_tab = app_state.clone();
-                        let app_for_close = app_state.clone();
-                        let app_for_drop = app_state.clone();
-                        let drag_name = name.clone();
-                        let drop_ring = theme.ring;
-                        let drop_bg = theme.secondary.opacity(0.85);
-                        h_flex()
-                            .id(("repo-tab", idx))
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .gap(px(6.0))
-                            .rounded(px(5.0))
-                            .items_center()
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(is_active, |el| {
-                                el.bg(theme.background)
-                                    .text_color(theme.foreground)
-                                    .border_1()
-                                    .border_color(theme.border)
-                            })
-                            .when(!is_active, |el| {
-                                el.text_color(theme.muted_foreground)
-                                    .hover(|h| h.bg(theme.secondary))
-                            })
-                            .on_drag(
-                                DraggedRepoTab {
-                                    index: idx,
-                                    name: drag_name,
-                                },
-                                |drag, _pos, _window, cx| {
-                                    cx.new(|_| DraggedRepoTabView {
-                                        name: drag.name.clone(),
-                                    })
-                                },
-                            )
-                            .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
-                                if drag.index == idx {
-                                    style.opacity(0.5)
-                                } else if drag.index < idx {
-                                    style.bg(drop_bg).border_r_2().border_color(drop_ring)
-                                } else {
-                                    style.bg(drop_bg).border_l_2().border_color(drop_ring)
-                                }
-                            })
-                            .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
-                                app_for_drop
-                                    .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
-                            })
-                            .on_click(move |_, _, cx| {
-                                app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
-                            })
-                            .child(name)
-                            .child(
-                                div()
-                                    .id(("top-repo-close", idx))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.muted_foreground)
-                                    .hover(|h| h.text_color(theme.foreground))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        app_for_close.update(cx, |s, cx| s.close_repo(idx, cx));
-                                    })
-                                    .child("×"),
-                            )
-                    }))
+                    .children(tab_items.into_iter().enumerate().map(
+                        |(idx, (name, changes, ahead, behind))| {
+                            let is_active = idx == active_idx;
+                            let app_for_tab = app_state.clone();
+                            let app_for_close = app_state.clone();
+                            let app_for_drop = app_state.clone();
+                            let drag_name = name.clone();
+                            let drop_ring = theme.ring;
+                            let drop_bg = theme.secondary.opacity(0.85);
+                            h_flex()
+                                .id(("repo-tab", idx))
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .gap(px(5.0))
+                                .rounded(px(5.0))
+                                .items_center()
+                                .text_size(px(12.5))
+                                .cursor_pointer()
+                                .when(is_active, |el| {
+                                    el.bg(theme.background)
+                                        .text_color(theme.foreground)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                })
+                                .when(!is_active, |el| {
+                                    el.text_color(theme.muted_foreground)
+                                        .hover(|h| h.bg(theme.secondary))
+                                })
+                                .on_drag(
+                                    DraggedRepoTab {
+                                        index: idx,
+                                        name: drag_name,
+                                    },
+                                    |drag, _pos, _window, cx| {
+                                        cx.new(|_| DraggedRepoTabView {
+                                            name: drag.name.clone(),
+                                        })
+                                    },
+                                )
+                                .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
+                                    if drag.index == idx {
+                                        style.opacity(0.5)
+                                    } else if drag.index < idx {
+                                        style.bg(drop_bg).border_r_2().border_color(drop_ring)
+                                    } else {
+                                        style.bg(drop_bg).border_l_2().border_color(drop_ring)
+                                    }
+                                })
+                                .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
+                                    app_for_drop
+                                        .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
+                                })
+                                .on_click(move |_, _, cx| {
+                                    app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
+                                })
+                                .child(name)
+                                .when(changes > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0xD97706))
+                                            .child(format!("({changes})")),
+                                    )
+                                })
+                                .when(ahead > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x16A34A))
+                                            .child(format!("↑{ahead}")),
+                                    )
+                                })
+                                .when(behind > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x3B82F6))
+                                            .child(format!("↓{behind}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("top-repo-close", idx))
+                                        .text_size(px(12.0))
+                                        .text_color(theme.muted_foreground)
+                                        .hover(|h| h.text_color(theme.foreground))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            app_for_close
+                                                .update(cx, |s, cx| s.close_repo(idx, cx));
+                                        })
+                                        .child("×"),
+                                )
+                        },
+                    ))
                     .child(
                         div()
                             .id("top-open-repo-plus")
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
                             .rounded(px(5.0))
                             .cursor_pointer()
-                            .text_sm()
+                            .text_size(px(12.0))
                             .text_color(theme.muted_foreground)
                             .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
                             .on_click(move |_, _, cx| {
                                 trigger_open_repo_dialog(app_for_open.clone(), cx);
                             })
-                            .child("+ 打开仓库"),
+                            .child("+ 打开"),
+                    )
+                    .child(
+                        div()
+                            .id("top-clone-repo-btn")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, window, cx| {
+                                overlay_for_clone_top.update(cx, |o, cx| {
+                                    o.open_clone_dialog(
+                                        default_clone_parent.clone(),
+                                        &clone_url_top,
+                                        &clone_name_top,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child("克隆"),
+                    )
+                    .child(
+                        div()
+                            .id("top-init-repo-btn")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, _, cx| {
+                                trigger_init_repo_dialog(app_for_init_top.clone(), cx);
+                            })
+                            .child("新建"),
                     ),
             )
         })

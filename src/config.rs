@@ -32,6 +32,9 @@ pub struct AppConfig {
     /// 上次退出或切换时当前激活的仓库路径（重启后直接定位到该仓库）
     #[serde(default)]
     pub active_repo_path: Option<PathBuf>,
+    /// 后台定时自动抓取间隔（分钟，0 表示关闭）
+    #[serde(default = "default_auto_fetch_minutes")]
+    pub auto_fetch_interval_minutes: u64,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
@@ -55,6 +58,10 @@ fn default_avatar_github_id_template() -> Option<String> {
     Some("https://avatars.githubusercontent.com/u/{id}?s=64&v=4".to_string())
 }
 
+fn default_auto_fetch_minutes() -> u64 {
+    5
+}
+
 fn default_window_width() -> f32 {
     1280.0
 }
@@ -70,6 +77,7 @@ impl Default for AppConfig {
             tab_position: TabPosition::Left,
             recent_paths: Vec::new(),
             active_repo_path: None,
+            auto_fetch_interval_minutes: default_auto_fetch_minutes(),
             window_width: default_window_width(),
             window_height: default_window_height(),
             avatar_gravatar_template: default_avatar_gravatar_template(),

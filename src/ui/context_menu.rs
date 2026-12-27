@@ -9,6 +9,10 @@ use crate::git::cli::remote_url_to_web_url;
 use crate::git::types::{BranchInfo, CompareTarget, FileInspectorMode};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
+use std::path::PathBuf;
+
+use crate::ui::clone_dialog::CloneDialogState;
+use crate::ui::command_palette::CommandPaletteState;
 use crate::ui::fetch_dialog::FetchDialogState;
 use crate::ui::merge_editor::{MergeEditorState, open_merge_conflict_editor};
 use crate::ui::pull_dialog::PullDialogState;
@@ -167,6 +171,8 @@ pub struct UiOverlayState {
     pub stash: Option<StashDialogState>,
     pub merge_editor: Option<MergeEditorState>,
     pub remote: Option<RemoteDialogState>,
+    pub clone_dialog: Option<CloneDialogState>,
+    pub command_palette: Option<CommandPaletteState>,
     pub show_shortcuts: bool,
     pub(crate) _remote_test_task: Option<Task<()>>,
 }
@@ -183,6 +189,8 @@ impl UiOverlayState {
             || self.stash.is_some()
             || self.merge_editor.is_some()
             || self.remote.is_some()
+            || self.clone_dialog.is_some()
+            || self.command_palette.is_some()
             || self.show_shortcuts
     }
 
@@ -430,6 +438,55 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_clone_dialog(
+        &mut self,
+        default_parent: Option<PathBuf>,
+        url_input: &Entity<InputState>,
+        name_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all(cx);
+        self.clone_dialog = Some(CloneDialogState::new(default_parent));
+        url_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus_handle(cx).focus(window, cx);
+        });
+        name_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_clone_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.clone_dialog.is_some() {
+            self.clone_dialog = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_command_palette(
+        &mut self,
+        palette_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all(cx);
+        self.command_palette = Some(CommandPaletteState::default());
+        palette_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            self.command_palette = None;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
@@ -442,6 +499,8 @@ impl UiOverlayState {
             self.stash = None;
             self.merge_editor = None;
             self.remote = None;
+            self.clone_dialog = None;
+            self.command_palette = None;
             self.show_shortcuts = false;
             self._remote_test_task = None;
             cx.notify();

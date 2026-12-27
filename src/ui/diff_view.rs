@@ -472,6 +472,7 @@ pub(crate) fn render_diff_controls(
     let diff_mode = state.diff_mode;
     let ignore_ws = state.diff_options.ignore_whitespace;
     let ctx_lines = state.diff_options.context_lines;
+    let auto_split = state.diff_options.auto_split_hunks;
     let wrap_lines = state.diff_wrap_lines;
     let search_q = state.diff_search_query.clone();
     let hit_count = active_file
@@ -481,6 +482,7 @@ pub(crate) fn render_diff_controls(
 
     let repo_ws = repo.clone();
     let repo_ctx = repo.clone();
+    let repo_split_hunks = repo.clone();
     let repo_wrap = repo.clone();
     let repo_unified = repo.clone();
     let repo_split = repo.clone();
@@ -556,6 +558,19 @@ pub(crate) fn render_diff_controls(
                 .label(format!("上下文:{ctx_label}"))
                 .on_click(move |_, _, cx| {
                     repo_ctx.update(cx, |r, cx| r.cycle_context_lines(cx));
+                }),
+        )
+        .child(
+            Button::new((id_prefix, 6usize))
+                .xsmall()
+                .with_variant(if auto_split {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .label("自动分块")
+                .on_click(move |_, _, cx| {
+                    repo_split_hunks.update(cx, |r, cx| r.toggle_auto_split_hunks(cx));
                 }),
         )
         .child(

@@ -1,5 +1,7 @@
 pub mod avatar;
 pub mod changes_view;
+pub mod clone_dialog;
+pub mod command_palette;
 pub mod commit_graph;
 pub mod compare_view;
 pub mod context_menu;

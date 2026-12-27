@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
@@ -13,9 +14,11 @@ pub struct AppState {
     pub active_repo_index: usize,
     pub active_repo_path: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
+    pub auto_fetch_interval_minutes: u64,
     pub last_error: Option<String>,
     window_width: f32,
     window_height: f32,
+    _auto_fetch_task: Task<()>,
 }
 
 impl AppState {
@@ -61,6 +64,29 @@ impl AppState {
             .unwrap_or(0);
         let active_repo_path = opened_paths.get(active_repo_index).cloned();
 
+        let auto_fetch_task = cx.spawn(async move |this, cx| {
+            let mut last_run = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                let interval_mins = this
+                    .read_with(cx, |s, _| s.auto_fetch_interval_minutes)
+                    .unwrap_or(0);
+                if interval_mins == 0 {
+                    last_run = Instant::now();
+                    continue;
+                }
+                if last_run.elapsed() >= Duration::from_secs(interval_mins.saturating_mul(60)) {
+                    last_run = Instant::now();
+                    let repos = this
+                        .read_with(cx, |s, _| s.open_repos.clone())
+                        .unwrap_or_default();
+                    for repo in repos {
+                        let _ = repo.update(cx, |r, cx| r.run_silent_auto_fetch(cx));
+                    }
+                }
+            }
+        });
+
         Self {
             theme: config.theme,
             tab_position: config.tab_position,
@@ -68,9 +94,11 @@ impl AppState {
             active_repo_index,
             active_repo_path,
             recent_paths: config.recent_paths,
+            auto_fetch_interval_minutes: config.auto_fetch_interval_minutes,
             last_error: None,
             window_width: config.window_width,
             window_height: config.window_height,
+            _auto_fetch_task: auto_fetch_task,
         }
     }
 
@@ -170,6 +198,33 @@ impl AppState {
         self.tab_position
     }
 
+    /// 循环切换后台定时自动抓取间隔（关闭 -> 5分钟 -> 15分钟 -> 30分钟 -> 关闭）
+    pub fn cycle_auto_fetch_interval(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.auto_fetch_interval_minutes = match self.auto_fetch_interval_minutes {
+            0 => 5,
+            1..=5 => 15,
+            6..=15 => 30,
+            _ => 0,
+        };
+        self.persist_config();
+        cx.notify();
+        self.auto_fetch_interval_minutes
+    }
+
+    /// 处理拖放到窗口的外部路径（目录直接打开，文件则尝试打开其所在目录的 Git 仓库）
+    pub fn open_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        for raw in paths {
+            let candidate = if raw.is_file() {
+                raw.parent().map(PathBuf::from).unwrap_or_else(|| raw.clone())
+            } else {
+                raw.clone()
+            };
+            if self.open_repo(candidate, cx).is_ok() {
+                break;
+            }
+        }
+    }
+
     pub fn set_active_repo(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.open_repos.len() {
             self.active_repo_index = index;
@@ -220,6 +275,7 @@ impl AppState {
         cfg.tab_position = self.tab_position;
         cfg.recent_paths = self.recent_paths.clone();
         cfg.active_repo_path = self.active_repo_path.clone();
+        cfg.auto_fetch_interval_minutes = self.auto_fetch_interval_minutes;
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
         let _ = cfg.save();

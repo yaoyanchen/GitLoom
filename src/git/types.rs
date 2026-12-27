@@ -27,17 +27,24 @@ pub enum ImageDiffMode {
     NewOnly,
 }
 
-/// Diff 加载选项（忽略空白字符、上下文行数）
+/// Diff 加载选项（忽略空白字符、上下文行数、自动分块）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLoadOptions {
     #[serde(default)]
     pub ignore_whitespace: bool,
     #[serde(default = "default_context_lines")]
     pub context_lines: u32,
+    /// 将同一 Hunk 内被未修改上下文行隔开的多处变更自动拆分为独立子块（类似 Fork）
+    #[serde(default = "default_auto_split_hunks")]
+    pub auto_split_hunks: bool,
 }
 
 fn default_context_lines() -> u32 {
     3
+}
+
+fn default_auto_split_hunks() -> bool {
+    true
 }
 
 impl Default for DiffLoadOptions {
@@ -45,6 +52,7 @@ impl Default for DiffLoadOptions {
         Self {
             ignore_whitespace: false,
             context_lines: default_context_lines(),
+            auto_split_hunks: default_auto_split_hunks(),
         }
     }
 }

@@ -105,8 +105,8 @@ fn render_hunk(
         }
     }
 
-    let old_start = if old_count == 0 { 0 } else { hunk.old_start.max(1) };
-    let new_start = if new_count == 0 { 0 } else { hunk.new_start.max(1) };
+    let old_start = if old_count == 0 { hunk.old_start } else { hunk.old_start.max(1) };
+    let new_start = if new_count == 0 { hunk.new_start } else { hunk.new_start.max(1) };
 
     RenderedHunk {
         old_start,
@@ -192,6 +192,138 @@ pub fn build_lines_patch(
         }
     }
     assemble_patch(file, &rendered_hunks)
+}
+
+/// 提取 `@@ -a,b +c,d @@ suffix` 中的函数上下文后缀（如 ` mod tests {`）
+fn extract_hunk_header_suffix(header: &str) -> &str {
+    if let Some(rest) = header.strip_prefix("@@") {
+        if let Some(end_idx) = rest.find("@@") {
+            return &rest[end_idx + 2..];
+        }
+    }
+    ""
+}
+
+/// 将包含多处被未修改上下文行隔开的变更簇的 DiffHunk 自动拆分为独立子块（类似 Fork）
+pub fn split_hunks_by_context(hunks: Vec<DiffHunk>) -> Vec<DiffHunk> {
+    let mut out = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        // 找出所有连续变更簇（'+' 或 '-' 及其紧随的 EOF 换行标记 '=' / '>' / '<'）
+        let mut clusters: Vec<(usize, usize)> = Vec::new(); // [start, end)
+        let mut i = 0usize;
+        let len = hunk.lines.len();
+        while i < len {
+            let origin = hunk.lines[i].origin;
+            if origin == '+' || origin == '-' {
+                let start = i;
+                i += 1;
+                while i < len
+                    && matches!(hunk.lines[i].origin, '+' | '-' | '=' | '>' | '<')
+                {
+                    i += 1;
+                }
+                clusters.push((start, i));
+            } else {
+                i += 1;
+            }
+        }
+
+        if clusters.len() <= 1 {
+            out.push(hunk);
+            continue;
+        }
+
+        let suffix = extract_hunk_header_suffix(&hunk.header);
+        let mut boundaries: Vec<usize> = Vec::with_capacity(clusters.len() + 1);
+        boundaries.push(0);
+        for pair in clusters.windows(2) {
+            let prev_end = pair[0].1;
+            let next_start = pair[1].0;
+            let gap = next_start.saturating_sub(prev_end);
+            let mut cut = prev_end + gap / 2;
+            // 避免将行尾换行标记（=, >, <）拆到下一个子块开头
+            while cut < next_start && matches!(hunk.lines[cut].origin, '=' | '>' | '<') {
+                cut += 1;
+            }
+            boundaries.push(cut);
+        }
+        boundaries.push(len);
+
+        let mut last_old_lineno: u32 = hunk.old_start.saturating_sub(1);
+        let mut last_new_lineno: u32 = hunk.new_start.saturating_sub(1);
+
+        for seg in boundaries.windows(2) {
+            let seg_start = seg[0];
+            let seg_end = seg[1];
+            if seg_start >= seg_end {
+                continue;
+            }
+            let slice = &hunk.lines[seg_start..seg_end];
+            let mut old_lines = 0u32;
+            let mut new_lines = 0u32;
+            let mut first_old: Option<u32> = None;
+            let mut first_new: Option<u32> = None;
+
+            for line in slice {
+                match line.origin {
+                    ' ' => {
+                        old_lines += 1;
+                        new_lines += 1;
+                        if first_old.is_none() {
+                            first_old = line.old_lineno;
+                        }
+                        if first_new.is_none() {
+                            first_new = line.new_lineno;
+                        }
+                    }
+                    '-' => {
+                        old_lines += 1;
+                        if first_old.is_none() {
+                            first_old = line.old_lineno;
+                        }
+                    }
+                    '+' => {
+                        new_lines += 1;
+                        if first_new.is_none() {
+                            first_new = line.new_lineno;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let old_start = if old_lines > 0 {
+                first_old.unwrap_or(last_old_lineno + 1)
+            } else {
+                last_old_lineno
+            };
+            let new_start = if new_lines > 0 {
+                first_new.unwrap_or(last_new_lineno + 1)
+            } else {
+                last_new_lineno
+            };
+
+            for line in slice {
+                if let Some(n) = line.old_lineno {
+                    last_old_lineno = n;
+                }
+                if let Some(n) = line.new_lineno {
+                    last_new_lineno = n;
+                }
+            }
+
+            let header = format!("@@ -{old_start},{old_lines} +{new_start},{new_lines} @@{suffix}");
+            out.push(DiffHunk {
+                header,
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                lines: slice.to_vec(),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -374,6 +506,69 @@ mod tests {
             .replace("\r\n", "\n");
         assert!(!worktree_text.contains("line11_mod"));
         assert!(worktree_text.contains("line11\nline12"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_split_hunks_by_context_and_real_git_apply() {
+        let dir = make_temp_repo("auto_split");
+        let file_path = dir.join("code.rs");
+        // 相距仅 2 行上下文的两处修改，git 默认会合并为单个 hunk
+        fs::write(
+            &file_path,
+            "fn demo() {\n    let a = 1;\n    let keep1 = 10;\n    let keep2 = 20;\n    let b = 2;\n}\n",
+        )
+        .unwrap();
+        cli::run_git(&dir, &["add", "code.rs"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "init"]).unwrap();
+
+        fs::write(
+            &file_path,
+            "fn demo() {\n    let a = 100;\n    let keep1 = 10;\n    let keep2 = 20;\n    let b = 200;\n    let c = 300;\n}\n",
+        )
+        .unwrap();
+
+        let reader = GitReader::open(&dir).unwrap();
+        // 关闭自动分块时应为单个 hunk
+        let merged = reader
+            .load_working_tree_file_diff_with_options(
+                "code.rs",
+                false,
+                crate::git::types::DiffLoadOptions {
+                    auto_split_hunks: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.hunks.len(), 1);
+
+        // 开启自动分块时应自动拆分为 2 个独立子块
+        let split = reader
+            .load_working_tree_file_diff_with_options(
+                "code.rs",
+                false,
+                crate::git::types::DiffLoadOptions {
+                    auto_split_hunks: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(split.hunks.len(), 2);
+        assert!(split.hunks[0].lines.iter().any(|l| l.content.contains("a = 100")));
+        assert!(split.hunks[1].lines.iter().any(|l| l.content.contains("b = 200")));
+
+        // 仅暂存第 2 个拆分出来的子块，验证 git apply 精确生效且不影响第 1 个子块
+        let patch2 = build_hunk_patch(&split, 1, PatchMode::Forward).unwrap();
+        cli::apply_patch(&dir, &patch2, true, false).unwrap();
+
+        let staged_text = cli::run_git(&dir, &["show", ":code.rs"]).unwrap();
+        assert!(staged_text.contains("let a = 1;"));
+        assert!(!staged_text.contains("let a = 100;"));
+        assert!(staged_text.contains("let b = 200;"));
+        assert!(staged_text.contains("let c = 300;"));
 
         let _ = fs::remove_dir_all(&dir);
     }

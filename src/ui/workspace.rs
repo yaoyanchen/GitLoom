@@ -11,6 +11,11 @@ use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::changes_view::{render_changes_view, submit_commit_from_inputs};
+use crate::ui::clone_dialog::{render_clone_dialog_overlay, submit_clone_dialog};
+use crate::ui::command_palette::{
+    build_palette_items, execute_palette_action, filter_palette_items,
+    render_command_palette_overlay,
+};
 use crate::ui::commit_graph::render_commit_graph;
 use crate::ui::compare_view::render_compare_view;
 use crate::ui::context_menu::{
@@ -29,7 +34,9 @@ use crate::ui::remote_dialog::{render_remote_dialog_overlay, submit_remote_dialo
 use crate::ui::shortcuts_dialog::render_shortcuts_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::stash_view::{render_stash_dialog_overlay, render_stash_view, submit_stash_dialog};
-use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
+use crate::ui::toolbar::{
+    render_left_repo_tabs, render_toolbar, trigger_init_repo_dialog, trigger_open_repo_dialog,
+};
 
 pub struct WorkspaceView {
     app_state: Entity<AppState>,
@@ -48,6 +55,9 @@ pub struct WorkspaceView {
     stash_msg_input: Entity<InputState>,
     remote_name_input: Entity<InputState>,
     remote_url_input: Entity<InputState>,
+    clone_url_input: Entity<InputState>,
+    clone_name_input: Entity<InputState>,
+    palette_input: Entity<InputState>,
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
@@ -66,6 +76,9 @@ pub struct WorkspaceView {
     _stash_msg_subscription: Subscription,
     _remote_name_subscription: Subscription,
     _remote_url_subscription: Subscription,
+    _clone_url_subscription: Subscription,
+    _clone_name_subscription: Subscription,
+    _palette_input_subscription: Subscription,
     _merge_result_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
@@ -100,6 +113,12 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：origin"));
         let remote_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://... 或 git@..."));
+        let clone_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入远程仓库 URL（HTTPS 或 SSH）..."));
+        let clone_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选：自定义目录名..."));
+        let palette_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入命令、视图或仓库名称..."));
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
@@ -283,6 +302,77 @@ impl WorkspaceView {
             },
         );
 
+        let clone_url_sub = cx.subscribe(&clone_url_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    submit_clone_dialog(
+                        &this.overlay,
+                        &this.app_state,
+                        &this.clone_url_input,
+                        &this.clone_name_input,
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+        });
+
+        let clone_name_sub = cx.subscribe(&clone_name_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    submit_clone_dialog(
+                        &this.overlay,
+                        &this.app_state,
+                        &this.clone_url_input,
+                        &this.clone_name_input,
+                        cx,
+                    );
+                }
+                _ => {}
+            }
+        });
+
+        let palette_sub = cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| {
+                        if let Some(p) = o.command_palette.as_mut() {
+                            p.query = q;
+                            p.selected_index = 0;
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(palette_state) = this.overlay.read(cx).command_palette.clone() {
+                        let all_items = build_palette_items(&this.app_state, cx);
+                        let filtered = filter_palette_items(all_items, &palette_state.query);
+                        if !filtered.is_empty() {
+                            let idx = palette_state.selected_index.min(filtered.len() - 1);
+                            let action = filtered[idx].action.clone();
+                            execute_palette_action(
+                                action,
+                                &this.app_state,
+                                &this.overlay,
+                                &this.modal_input,
+                                &this.stash_msg_input,
+                                &this.clone_url_input,
+                                &this.clone_name_input,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let initial_repo = app_state.read(cx).active_repo();
         let mut view = Self {
             app_state,
@@ -301,6 +391,9 @@ impl WorkspaceView {
             stash_msg_input,
             remote_name_input,
             remote_url_input,
+            clone_url_input,
+            clone_name_input,
+            palette_input,
             merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
@@ -319,6 +412,9 @@ impl WorkspaceView {
             _stash_msg_subscription: stash_msg_sub,
             _remote_name_subscription: remote_name_sub,
             _remote_url_subscription: remote_url_sub,
+            _clone_url_subscription: clone_url_sub,
+            _clone_name_subscription: clone_name_sub,
+            _palette_input_subscription: palette_sub,
             _merge_result_subscription: merge_result_sub,
             _repo_subscription: None,
         };
@@ -481,10 +577,32 @@ impl Render for WorkspaceView {
         let merge_editor_el = active_repo.as_ref().and_then(|repo| {
             render_merge_editor_overlay(&self.overlay, repo, &self.merge_result_editor, cx)
         });
+        let clone_dialog_el = render_clone_dialog_overlay(
+            &self.overlay,
+            &self.app_state,
+            &self.clone_url_input,
+            &self.clone_name_input,
+            cx,
+        );
+        let command_palette_el = render_command_palette_overlay(
+            &self.overlay,
+            &self.app_state,
+            &self.palette_input,
+            &self.modal_input,
+            &self.stash_msg_input,
+            &self.clone_url_input,
+            &self.clone_name_input,
+            cx,
+        );
         let shortcuts_el = render_shortcuts_dialog_overlay(&self.overlay, cx);
 
         let app_kb = self.app_state.clone();
+        let app_for_drop = self.app_state.clone();
+        let app_for_welcome_init = self.app_state.clone();
         let overlay_kb = self.overlay.clone();
+        let overlay_for_welcome_clone = self.overlay.clone();
+        let clone_url_welcome = self.clone_url_input.clone();
+        let clone_name_welcome = self.clone_name_input.clone();
         let repo_kb = active_repo.clone();
         let modal_input_kb = self.modal_input.clone();
         let search_input_kb = self.search_input.clone();
@@ -500,12 +618,21 @@ impl Render for WorkspaceView {
         let stash_msg_input_kb = self.stash_msg_input.clone();
         let remote_name_input_kb = self.remote_name_input.clone();
         let remote_url_input_kb = self.remote_url_input.clone();
+        let clone_url_kb = self.clone_url_input.clone();
+        let clone_name_kb = self.clone_name_input.clone();
+        let palette_input_kb = self.palette_input.clone();
 
         let recent_paths_for_welcome = self.app_state.read(cx).recent_paths.clone();
         let app_for_recent = self.app_state.clone();
-        let status_bar_el = active_repo
-            .as_ref()
-            .map(|repo| render_status_bar(repo, &self.overlay, cx));
+        let status_bar_el = active_repo.as_ref().map(|repo| {
+            render_status_bar(
+                &self.app_state,
+                repo,
+                &self.overlay,
+                &self.palette_input,
+                cx,
+            )
+        });
 
         v_flex()
             .id("tine-workspace")
@@ -513,11 +640,85 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .on_drop(move |paths: &ExternalPaths, _window, cx| {
+                app_for_drop.update(cx, |s, cx| s.open_dropped_paths(paths.paths(), cx));
+            })
             .on_key_down(move |event, window, cx| {
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
                 let ctrl = mods.control || mods.platform;
+                // 命令面板（Ctrl+K / Ctrl+P）快捷开关与键盘导航
+                if ctrl
+                    && !mods.shift
+                    && (key.eq_ignore_ascii_case("k") || key.eq_ignore_ascii_case("p"))
+                {
+                    let is_open = overlay_kb.read(cx).command_palette.is_some();
+                    overlay_kb.update(cx, |o, cx| {
+                        if is_open {
+                            o.close_command_palette(cx);
+                        } else {
+                            o.open_command_palette(&palette_input_kb, window, cx);
+                        }
+                    });
+                    return;
+                }
+                if let Some(palette_state) = overlay_kb.read(cx).command_palette.clone() {
+                    if key == "escape" {
+                        overlay_kb.update(cx, |o, cx| o.close_command_palette(cx));
+                        return;
+                    }
+                    let all_items = build_palette_items(&app_kb, cx);
+                    let filtered = filter_palette_items(all_items, &palette_state.query);
+                    if !filtered.is_empty() {
+                        if key == "down" {
+                            let next = (palette_state.selected_index + 1) % filtered.len();
+                            overlay_kb.update(cx, |o, cx| {
+                                if let Some(p) = o.command_palette.as_mut() {
+                                    p.selected_index = next;
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        if key == "up" {
+                            let prev = (palette_state.selected_index + filtered.len() - 1)
+                                % filtered.len();
+                            overlay_kb.update(cx, |o, cx| {
+                                if let Some(p) = o.command_palette.as_mut() {
+                                    p.selected_index = prev;
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        if key == "enter" {
+                            let idx = palette_state.selected_index.min(filtered.len() - 1);
+                            let action = filtered[idx].action.clone();
+                            execute_palette_action(
+                                action,
+                                &app_kb,
+                                &overlay_kb,
+                                &modal_input_kb,
+                                &stash_msg_input_kb,
+                                &clone_url_kb,
+                                &clone_name_kb,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    return;
+                }
                 if key == "escape" {
+                    if overlay_kb
+                        .read(cx)
+                        .clone_dialog
+                        .as_ref()
+                        .is_some_and(|d| d.is_cloning)
+                    {
+                        return;
+                    }
                     if overlay_kb.read(cx).has_any_open() {
                         overlay_kb.update(cx, |o, cx| o.close_all(cx));
                         return;
@@ -767,6 +968,12 @@ impl Render for WorkspaceView {
                     || remote_url_input_kb
                         .read(cx)
                         .focus_handle(cx)
+                        .is_focused(window)
+                    || clone_url_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || clone_name_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || palette_input_kb
+                        .read(cx)
+                        .focus_handle(cx)
                         .is_focused(window);
                 if !any_input_focused {
                     match repo.read(cx).active_view {
@@ -799,6 +1006,8 @@ impl Render for WorkspaceView {
                 &self.overlay,
                 &self.modal_input,
                 &self.stash_msg_input,
+                &self.clone_url_input,
+                &self.clone_name_input,
                 cx,
             ))
             .when_some(app_error, |el, err| {
@@ -1059,7 +1268,13 @@ impl Render for WorkspaceView {
                     .w_full()
                     .min_h_0()
                     .when(tab_position == TabPosition::Left, |el| {
-                        el.child(render_left_repo_tabs(&self.app_state, cx))
+                        el.child(render_left_repo_tabs(
+                            &self.app_state,
+                            &self.overlay,
+                            &self.clone_url_input,
+                            &self.clone_name_input,
+                            cx,
+                        ))
                     })
                     .child(div().flex_1().h_full().min_w_0().child(match active_repo {
                         Some(repo) => {
@@ -1155,16 +1370,50 @@ impl Render for WorkspaceView {
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("选择一个本地 Git 仓库目录即可查看多分支提交历史与 Diff"),
+                                    .child("选择、克隆或直接拖放本地 Git 仓库目录到窗口即可开始"),
                             )
                             .child(
-                                Button::new("welcome-open-repo")
-                                    .primary()
-                                    .small()
-                                    .label("+ 打开本地 Git 仓库 (Ctrl+O)")
-                                    .on_click(move |_, _, cx| {
-                                        trigger_open_repo_dialog(app_for_empty.clone(), cx);
-                                    }),
+                                h_flex()
+                                    .gap(px(8.0))
+                                    .items_center()
+                                    .child(
+                                        Button::new("welcome-open-repo")
+                                            .primary()
+                                            .small()
+                                            .label("+ 打开本地仓库 (Ctrl+O)")
+                                            .on_click(move |_, _, cx| {
+                                                trigger_open_repo_dialog(app_for_empty.clone(), cx);
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("welcome-clone-repo")
+                                            .outline()
+                                            .small()
+                                            .label("克隆远程仓库")
+                                            .on_click(move |_, window, cx| {
+                                                overlay_for_welcome_clone.update(cx, |o, cx| {
+                                                    o.open_clone_dialog(
+                                                        None,
+                                                        &clone_url_welcome,
+                                                        &clone_name_welcome,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("welcome-init-repo")
+                                            .outline()
+                                            .small()
+                                            .label("初始化新仓库")
+                                            .on_click(move |_, _, cx| {
+                                                trigger_init_repo_dialog(
+                                                    app_for_welcome_init.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
                             )
                             .when(!recent_paths_for_welcome.is_empty(), |box_el| {
                                 box_el.child(
@@ -1250,18 +1499,23 @@ impl Render for WorkspaceView {
             .when_some(stash_el, |root, stash| root.child(stash))
             .when_some(remote_el, |root, remote| root.child(remote))
             .when_some(merge_editor_el, |root, me| root.child(me))
+            .when_some(clone_dialog_el, |root, cd| root.child(cd))
+            .when_some(command_palette_el, |root, cp| root.child(cp))
             .when_some(shortcuts_el, |root, sc| root.child(sc))
     }
 }
 
-/// 底部紧凑状态栏：展示当前分支、领先/落后状态、工作区变更统计、提交数及快捷键入口
+/// 底部紧凑状态栏：展示当前分支、领先/落后状态、工作区变更统计、自动抓取状态、命令面板与快捷键入口
 fn render_status_bar(
+    app_state: &Entity<AppState>,
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
+    palette_input: &Entity<InputState>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let state = repo.read(cx);
+    let auto_fetch_mins = app_state.read(cx).auto_fetch_interval_minutes;
     let branch = state
         .current_branch_name()
         .map(ToOwned::to_owned)
@@ -1276,6 +1530,10 @@ fn render_status_bar(
     let is_loading = state.is_loading;
 
     let repo_for_changes = repo.clone();
+    let app_for_af = app_state.clone();
+    let repo_for_af = repo.clone();
+    let overlay_for_palette = overlay.clone();
+    let palette_inp_btn = palette_input.clone();
     let overlay_for_shortcuts = overlay.clone();
 
     h_flex()
@@ -1342,17 +1600,62 @@ fn render_status_bar(
                 }),
         )
         .child(
-            div()
-                .id("status-bar-shortcuts")
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
-                .on_click(move |_, _, cx| {
-                    overlay_for_shortcuts.update(cx, |o, cx| o.toggle_shortcuts(cx));
-                })
-                .child("快捷键 (F1)"),
+            h_flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("status-bar-auto-fetch")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                        .on_click(move |_, _, cx| {
+                            let next = app_for_af.update(cx, |s, cx| s.cycle_auto_fetch_interval(cx));
+                            let msg = if next == 0 {
+                                "已关闭后台定时自动抓取".to_string()
+                            } else {
+                                format!("✓ 后台定时自动抓取已设为每 {next} 分钟")
+                            };
+                            repo_for_af.update(cx, |r, cx| {
+                                r.show_feedback(StatusBannerKind::Info, msg, cx);
+                            });
+                        })
+                        .child(if auto_fetch_mins == 0 {
+                            "自动抓取: 关闭".to_string()
+                        } else {
+                            format!("自动抓取: {auto_fetch_mins}分钟")
+                        }),
+                )
+                .child(
+                    div()
+                        .id("status-bar-palette")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                        .on_click(move |_, window, cx| {
+                            overlay_for_palette.update(cx, |o, cx| {
+                                o.open_command_palette(&palette_inp_btn, window, cx);
+                            });
+                        })
+                        .child("命令面板 (Ctrl+K)"),
+                )
+                .child(
+                    div()
+                        .id("status-bar-shortcuts")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                        .on_click(move |_, _, cx| {
+                            overlay_for_shortcuts.update(cx, |o, cx| o.toggle_shortcuts(cx));
+                        })
+                        .child("快捷键 (F1)"),
+                ),
         )
         .into_any_element()
 }
