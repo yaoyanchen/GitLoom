@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState};
@@ -14,6 +16,11 @@ use crate::git::merge::{
 use crate::git::reader::GitReader;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::UiOverlayState;
+
+/// 公共上下文段自动折叠阈值（超过该行数默认折叠中间未变更行，仅保留首尾上下文）
+pub(crate) const COMMON_FOLD_THRESHOLD: usize = 12;
+/// 折叠长公共上下文段时首尾各保留的可见行数
+pub(crate) const COMMON_FOLD_EDGE_LINES: usize = 4;
 
 /// 三方合并冲突编辑器状态（挂载在 UiOverlayState 上）
 #[derive(Clone, Debug)]
@@ -38,6 +45,8 @@ pub struct MergeEditorState {
     pub pending_editor_sync: Option<String>,
     /// 若结果仍含冲突标记，首次点击「保存并暂存」提示警告，二次点击可强制保存
     pub warn_markers_on_save: bool,
+    /// 已手动展开的长公共上下文段索引集合（默认长公共段折叠以加速大文件冲突渲染）
+    pub expanded_common_segments: HashSet<usize>,
 }
 
 impl MergeEditorState {
@@ -55,6 +64,7 @@ impl MergeEditorState {
             suppress_next_change: false,
             pending_editor_sync: None,
             warn_markers_on_save: false,
+            expanded_common_segments: HashSet::new(),
         }
     }
 
@@ -71,7 +81,63 @@ impl MergeEditorState {
         self.manual_edited = false;
         self.warn_markers_on_save = false;
         self.active_conflict = 0;
+        self.expanded_common_segments.clear();
         self.data = Some(data);
+    }
+
+    /// 判断指定公共上下文段当前是否处于折叠状态
+    pub fn is_common_segment_folded(&self, seg_idx: usize, line_count: usize) -> bool {
+        line_count > COMMON_FOLD_THRESHOLD && !self.expanded_common_segments.contains(&seg_idx)
+    }
+
+    /// 切换单个公共上下文段的展开/折叠状态
+    pub fn toggle_common_segment(&mut self, seg_idx: usize) {
+        if !self.expanded_common_segments.remove(&seg_idx) {
+            self.expanded_common_segments.insert(seg_idx);
+        }
+    }
+
+    /// 当前文件是否存在可折叠的长公共上下文段
+    pub fn has_foldable_common_segments(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| {
+            d.segments.iter().any(|seg| {
+                matches!(seg, MergeSegment::Common { lines, .. } if lines.len() > COMMON_FOLD_THRESHOLD)
+            })
+        })
+    }
+
+    /// 所有可折叠的长公共上下文段是否已全部展开
+    pub fn all_common_segments_expanded(&self) -> bool {
+        let Some(data) = self.data.as_ref() else {
+            return false;
+        };
+        let mut any = false;
+        for (idx, seg) in data.segments.iter().enumerate() {
+            if let MergeSegment::Common { lines, .. } = seg
+                && lines.len() > COMMON_FOLD_THRESHOLD
+            {
+                any = true;
+                if !self.expanded_common_segments.contains(&idx) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+
+    /// 一键展开或折叠全部长公共上下文段
+    pub fn toggle_all_common_segments(&mut self) {
+        if self.all_common_segments_expanded() {
+            self.expanded_common_segments.clear();
+        } else if let Some(data) = self.data.as_ref() {
+            for (idx, seg) in data.segments.iter().enumerate() {
+                if let MergeSegment::Common { lines, .. } = seg
+                    && lines.len() > COMMON_FOLD_THRESHOLD
+                {
+                    self.expanded_common_segments.insert(idx);
+                }
+            }
+        }
     }
 
     pub fn set_error(&mut self, err: String) {
@@ -722,6 +788,7 @@ pub fn render_merge_editor_overlay(
     let ov_all_both = overlay.clone();
     let ov_reset = overlay.clone();
     let ov_toggle_base = overlay.clone();
+    let ov_toggle_all_common = overlay.clone();
     let ov_resync = overlay.clone();
     let ov_save_only = overlay.clone();
     let ov_save_stage = overlay.clone();
@@ -742,6 +809,8 @@ pub fn render_merge_editor_overlay(
     let active_conflict = state.active_conflict;
     let manual_edited = state.manual_edited;
     let warn_markers = state.warn_markers_on_save;
+    let has_foldable_common = state.has_foldable_common_segments();
+    let all_common_expanded = state.all_common_segments_expanded();
 
     let body_el: AnyElement = if state.is_loading {
         v_flex()
@@ -837,48 +906,135 @@ pub fn render_merge_editor_overlay(
                         .gap(px(2.0))
                         .children(data.segments.iter().enumerate().map(|(seg_idx, seg)| match seg {
                             MergeSegment::Common { start_line, lines } => {
-                                // 上下文公共段：若超过 8 行且位于中间，完整展示但用中性浅色区分
-                                h_flex()
-                                    .id(("merge-common-seg", seg_idx))
-                                    .w_full()
-                                    .items_stretch()
-                                    .opacity(0.82)
-                                    .child(render_code_lines_column(
-                                        lines,
-                                        None,
-                                        None,
-                                        theme.foreground.into(),
-                                        theme.muted_foreground.into(),
-                                        mono_font.clone(),
-                                        *start_line,
-                                        None,
-                                    ))
-                                    .when(show_base, |row| {
-                                        row.child(div().w(px(1.0)).bg(theme.border)).child(
-                                            render_code_lines_column(
-                                                lines,
-                                                None,
-                                                None,
-                                                theme.muted_foreground.into(),
-                                                theme.muted_foreground.into(),
-                                                mono_font.clone(),
-                                                *start_line,
-                                                None,
-                                            ),
+                                let render_common_slice = |slice: &[String], slice_start: usize| {
+                                    h_flex()
+                                        .w_full()
+                                        .items_stretch()
+                                        .opacity(0.82)
+                                        .child(render_code_lines_column(
+                                            slice,
+                                            None,
+                                            None,
+                                            theme.foreground.into(),
+                                            theme.muted_foreground.into(),
+                                            mono_font.clone(),
+                                            slice_start,
+                                            None,
+                                        ))
+                                        .when(show_base, |row| {
+                                            row.child(div().w(px(1.0)).bg(theme.border)).child(
+                                                render_code_lines_column(
+                                                    slice,
+                                                    None,
+                                                    None,
+                                                    theme.muted_foreground.into(),
+                                                    theme.muted_foreground.into(),
+                                                    mono_font.clone(),
+                                                    slice_start,
+                                                    None,
+                                                ),
+                                            )
+                                        })
+                                        .child(div().w(px(1.0)).bg(theme.border))
+                                        .child(render_code_lines_column(
+                                            slice,
+                                            None,
+                                            None,
+                                            theme.foreground.into(),
+                                            theme.muted_foreground.into(),
+                                            mono_font.clone(),
+                                            slice_start,
+                                            None,
+                                        ))
+                                };
+
+                                if state.is_common_segment_folded(seg_idx, lines.len()) {
+                                    // 长公共上下文段默认折叠中间未变更行，避免数千行大文件冲突时铺开海量 DOM 节点
+                                    let head = &lines[..COMMON_FOLD_EDGE_LINES];
+                                    let tail_offset = lines.len() - COMMON_FOLD_EDGE_LINES;
+                                    let tail = &lines[tail_offset..];
+                                    let hidden_count = lines.len() - COMMON_FOLD_EDGE_LINES * 2;
+                                    let ov_expand = overlay.clone();
+                                    v_flex()
+                                        .id(("merge-common-seg", seg_idx))
+                                        .w_full()
+                                        .child(render_common_slice(head, *start_line))
+                                        .child(
+                                            h_flex()
+                                                .id(("merge-common-fold-btn", seg_idx))
+                                                .w_full()
+                                                .my(px(2.0))
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary.opacity(0.75))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|h| {
+                                                    h.bg(theme.secondary)
+                                                        .text_color(theme.foreground)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    ov_expand.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.toggle_common_segment(seg_idx);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .child(format!(
+                                                    "⋯ 已折叠 {hidden_count} 行未变更上下文（点击展开）"
+                                                )),
                                         )
-                                    })
-                                    .child(div().w(px(1.0)).bg(theme.border))
-                                    .child(render_code_lines_column(
-                                        lines,
-                                        None,
-                                        None,
-                                        theme.foreground.into(),
-                                        theme.muted_foreground.into(),
-                                        mono_font.clone(),
-                                        *start_line,
-                                        None,
-                                    ))
-                                    .into_any_element()
+                                        .child(render_common_slice(tail, *start_line + tail_offset))
+                                        .into_any_element()
+                                } else if lines.len() > COMMON_FOLD_THRESHOLD {
+                                    let ov_collapse = overlay.clone();
+                                    let total = lines.len();
+                                    v_flex()
+                                        .id(("merge-common-seg", seg_idx))
+                                        .w_full()
+                                        .child(
+                                            h_flex()
+                                                .id(("merge-common-collapse-btn", seg_idx))
+                                                .w_full()
+                                                .mb(px(2.0))
+                                                .px(px(10.0))
+                                                .py(px(2.5))
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary.opacity(0.45))
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .hover(|h| {
+                                                    h.bg(theme.secondary)
+                                                        .text_color(theme.foreground)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    ov_collapse.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.toggle_common_segment(seg_idx);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .child(format!("收起 {total} 行未变更上下文")),
+                                        )
+                                        .child(render_common_slice(lines, *start_line))
+                                        .into_any_element()
+                                } else {
+                                    render_common_slice(lines, *start_line)
+                                        .id(("merge-common-seg", seg_idx))
+                                        .into_any_element()
+                                }
                             }
                             MergeSegment::Conflict(block) => render_conflict_block(
                                 block,
@@ -1218,6 +1374,26 @@ pub fn render_merge_editor_overlay(
                                                     });
                                                 }),
                                         )
+                                        .when(has_foldable_common, |bar| {
+                                            bar.child(
+                                                Button::new("merge-toggle-all-common")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(if all_common_expanded {
+                                                        "折叠长上下文"
+                                                    } else {
+                                                        "展开全部上下文"
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        ov_toggle_all_common.update(cx, |o, cx| {
+                                                            if let Some(m) = o.merge_editor.as_mut() {
+                                                                m.toggle_all_common_segments();
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    }),
+                                            )
+                                        })
                                     })
                                     .child(
                                         Button::new("merge-editor-close")
@@ -1545,5 +1721,36 @@ mod tests {
             state.data.as_ref().map(ConflictFileData::conflict_count),
             Some(0)
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn test_merge_editor_common_segment_folding_toggle() {
+        let mut data = sample_conflict_data();
+        // 将第 2 段公共上下文扩充为 20 行（超过 COMMON_FOLD_THRESHOLD = 12）
+        data.segments[2] = MergeSegment::Common {
+            start_line: 6,
+            lines: (0..20).map(|i| format!("    let ctx_{i} = {i};")).collect(),
+        };
+        let mut state = MergeEditorState::loading("big.rs".to_string(), vec!["big.rs".to_string()]);
+        state.set_loaded(data);
+
+        assert!(state.has_foldable_common_segments());
+        assert!(!state.all_common_segments_expanded());
+        // 短公共段不折叠，长公共段默认折叠
+        assert!(!state.is_common_segment_folded(0, 1));
+        assert!(state.is_common_segment_folded(2, 20));
+
+        // 单段展开与收起
+        state.toggle_common_segment(2);
+        assert!(!state.is_common_segment_folded(2, 20));
+        assert!(state.all_common_segments_expanded());
+
+        // 一键折叠全部再一键展开全部
+        state.toggle_all_common_segments();
+        assert!(state.is_common_segment_folded(2, 20));
+        assert!(!state.all_common_segments_expanded());
+        state.toggle_all_common_segments();
+        assert!(!state.is_common_segment_folded(2, 20));
+        assert!(state.all_common_segments_expanded());
     }
 }

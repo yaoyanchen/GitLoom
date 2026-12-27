@@ -280,6 +280,8 @@ pub struct RepoState {
     pub commit_tree_scroll_handle: UniformListScrollHandle,
     pub tree_preview_scroll_handle: UniformListScrollHandle,
     pub stash_files_scroll_handle: UniformListScrollHandle,
+    /// 侧边栏分支/标签/储藏/子模块/工作树虚拟化滚动句柄
+    pub sidebar_tree_scroll_handle: UniformListScrollHandle,
     pub compare_files_scroll_handle: UniformListScrollHandle,
     pub file_history_scroll_handle: UniformListScrollHandle,
     pub reflog_scroll_handle: UniformListScrollHandle,
@@ -446,6 +448,7 @@ impl RepoState {
             commit_tree_scroll_handle: UniformListScrollHandle::new(),
             tree_preview_scroll_handle: UniformListScrollHandle::new(),
             stash_files_scroll_handle: UniformListScrollHandle::new(),
+            sidebar_tree_scroll_handle: UniformListScrollHandle::new(),
             compare_files_scroll_handle: UniformListScrollHandle::new(),
             file_history_scroll_handle: UniformListScrollHandle::new(),
             reflog_scroll_handle: UniformListScrollHandle::new(),

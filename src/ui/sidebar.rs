@@ -1,18 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::types::{MainViewMode, SubmoduleStatusKind};
+use crate::git::types::{
+    MainViewMode, StashEntry, SubmoduleInfo, SubmoduleStatusKind, WorktreeInfo,
+};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder};
 use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BranchEntry {
     full_name: String,
     leaf_name: String,
@@ -22,6 +26,72 @@ struct BranchEntry {
     oid: String,
     ahead: usize,
     behind: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarSectionMenu {
+    Branches,
+    Remotes,
+    Tags,
+    Stashes,
+    Submodules,
+    Worktrees { has_prunable: bool },
+}
+
+#[derive(Clone, Debug)]
+enum SidebarRow {
+    SectionHeader {
+        group_key: &'static str,
+        title: &'static str,
+        count: usize,
+        is_collapsed: bool,
+        menu: SidebarSectionMenu,
+        is_first: bool,
+    },
+    EmptyHint(&'static str),
+    LocalFolder {
+        folder_name: String,
+        group_key: String,
+        is_collapsed: bool,
+    },
+    RemoteFolder {
+        folder_name: String,
+        group_key: String,
+        is_collapsed: bool,
+        child_count: usize,
+        url: String,
+    },
+    BranchLeaf {
+        entry: BranchEntry,
+        indent_px: f32,
+    },
+    TagItem {
+        name: String,
+        oid: String,
+    },
+    StashItem {
+        index: usize,
+        name: String,
+        message: String,
+        display_msg: String,
+        is_active: bool,
+    },
+    SubmoduleItem {
+        name: String,
+        path: String,
+        url: Option<String>,
+        status: SubmoduleStatusKind,
+        initialized: bool,
+    },
+    WorktreeItem {
+        name: String,
+        path: String,
+        display_label: String,
+        is_main: bool,
+        is_current: bool,
+        is_locked: bool,
+        is_prunable: bool,
+    },
 }
 
 /// 将分支列表按首个 `/` 拆分为根目录项与可折叠文件夹分组（如 feature/xxx、origin/xxx）
@@ -39,6 +109,244 @@ fn group_branches(items: Vec<BranchEntry>) -> (BTreeMap<String, Vec<BranchEntry>
     }
 
     (folders, root_items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sidebar_rows(
+    local_total: usize,
+    local_folders: BTreeMap<String, Vec<BranchEntry>>,
+    local_roots: Vec<BranchEntry>,
+    remote_folders: BTreeMap<String, Vec<BranchEntry>>,
+    remote_roots: Vec<BranchEntry>,
+    remote_urls: &BTreeMap<String, String>,
+    tags: Vec<(String, String)>,
+    stashes: Vec<StashEntry>,
+    submodules: Vec<SubmoduleInfo>,
+    worktrees: Vec<WorktreeInfo>,
+    collapsed: &HashSet<String>,
+    active_view: MainViewMode,
+    selected_stash_index: Option<usize>,
+    repo_root: &Path,
+) -> Vec<SidebarRow> {
+    let mut rows = Vec::with_capacity(
+        16 + local_total + remote_folders.len() + tags.len() + stashes.len() + submodules.len() + worktrees.len(),
+    );
+
+    // 1. 本地分支
+    let local_collapsed = collapsed.contains("section/local_branches");
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/local_branches",
+        title: "本地分支",
+        count: local_total,
+        is_collapsed: local_collapsed,
+        menu: SidebarSectionMenu::Branches,
+        is_first: true,
+    });
+    if !local_collapsed {
+        for (folder_name, children) in local_folders {
+            let group_key = format!("local/{folder_name}");
+            let is_collapsed = collapsed.contains(&group_key);
+            rows.push(SidebarRow::LocalFolder {
+                folder_name,
+                group_key,
+                is_collapsed,
+            });
+            if !is_collapsed {
+                for entry in children {
+                    rows.push(SidebarRow::BranchLeaf {
+                        entry,
+                        indent_px: 26.0,
+                    });
+                }
+            }
+        }
+        for entry in local_roots {
+            rows.push(SidebarRow::BranchLeaf {
+                entry,
+                indent_px: 10.0,
+            });
+        }
+    }
+
+    // 2. 远端分支
+    let remotes_collapsed = collapsed.contains("section/remotes");
+    let remote_count = remote_folders.len();
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/remotes",
+        title: "远端分支",
+        count: remote_count,
+        is_collapsed: remotes_collapsed,
+        menu: SidebarSectionMenu::Remotes,
+        is_first: false,
+    });
+    if !remotes_collapsed {
+        if remote_folders.is_empty() && remote_roots.is_empty() {
+            rows.push(SidebarRow::EmptyHint("暂无远程仓库（右键标题可添加）"));
+        } else {
+            for (folder_name, children) in remote_folders {
+                let group_key = format!("remote/{folder_name}");
+                let is_collapsed = collapsed.contains(&group_key);
+                let url = remote_urls.get(&folder_name).cloned().unwrap_or_default();
+                let child_count = children.len();
+                rows.push(SidebarRow::RemoteFolder {
+                    folder_name,
+                    group_key,
+                    is_collapsed,
+                    child_count,
+                    url,
+                });
+                if !is_collapsed {
+                    for entry in children {
+                        rows.push(SidebarRow::BranchLeaf {
+                            entry,
+                            indent_px: 26.0,
+                        });
+                    }
+                }
+            }
+            for entry in remote_roots {
+                rows.push(SidebarRow::BranchLeaf {
+                    entry,
+                    indent_px: 10.0,
+                });
+            }
+        }
+    }
+
+    // 3. 标签
+    let tags_collapsed = collapsed.contains("section/tags");
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/tags",
+        title: "标签",
+        count: tags.len(),
+        is_collapsed: tags_collapsed,
+        menu: SidebarSectionMenu::Tags,
+        is_first: false,
+    });
+    if !tags_collapsed {
+        if tags.is_empty() {
+            rows.push(SidebarRow::EmptyHint("暂无标签"));
+        } else {
+            for (name, oid) in tags {
+                rows.push(SidebarRow::TagItem { name, oid });
+            }
+        }
+    }
+
+    // 4. 储藏 (Stashes)
+    let stashes_collapsed = collapsed.contains("section/stashes");
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/stashes",
+        title: "储藏",
+        count: stashes.len(),
+        is_collapsed: stashes_collapsed,
+        menu: SidebarSectionMenu::Stashes,
+        is_first: false,
+    });
+    if !stashes_collapsed {
+        if stashes.is_empty() {
+            rows.push(SidebarRow::EmptyHint("暂无储藏"));
+        } else {
+            for s in stashes {
+                let is_active =
+                    active_view == MainViewMode::Stash && selected_stash_index == Some(s.index);
+                // 去掉 git 默认前缀 `On <branch>: ` 或 `WIP on <branch>: ` 让列表更紧凑
+                let display_msg = s
+                    .message
+                    .split_once(": ")
+                    .map(|(_, rest)| rest.to_string())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| s.message.clone());
+                rows.push(SidebarRow::StashItem {
+                    index: s.index,
+                    name: s.name,
+                    message: s.message,
+                    display_msg,
+                    is_active,
+                });
+            }
+        }
+    }
+
+    // 5. 子模块 (Submodules)
+    let sm_collapsed = collapsed.contains("section/submodules");
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/submodules",
+        title: "子模块",
+        count: submodules.len(),
+        is_collapsed: sm_collapsed,
+        menu: SidebarSectionMenu::Submodules,
+        is_first: false,
+    });
+    if !sm_collapsed {
+        if submodules.is_empty() {
+            rows.push(SidebarRow::EmptyHint("暂无子模块"));
+        } else {
+            for sm in submodules {
+                let initialized = !matches!(
+                    sm.status,
+                    SubmoduleStatusKind::Uninitialized | SubmoduleStatusKind::Missing
+                );
+                rows.push(SidebarRow::SubmoduleItem {
+                    name: sm.name,
+                    path: sm.path,
+                    url: sm.url,
+                    status: sm.status,
+                    initialized,
+                });
+            }
+        }
+    }
+
+    // 6. 工作树 (Worktrees)
+    let wt_collapsed = collapsed.contains("section/worktrees");
+    let has_prunable = worktrees.iter().any(|w| w.is_prunable);
+    rows.push(SidebarRow::SectionHeader {
+        group_key: "section/worktrees",
+        title: "工作树",
+        count: worktrees.len(),
+        is_collapsed: wt_collapsed,
+        menu: SidebarSectionMenu::Worktrees { has_prunable },
+        is_first: false,
+    });
+    if !wt_collapsed {
+        if worktrees.is_empty() {
+            rows.push(SidebarRow::EmptyHint("暂无工作树（右键标题可添加）"));
+        } else {
+            for wt in worktrees {
+                let is_current = crate::git::cli::same_repo_path(repo_root, Path::new(&wt.path));
+                let display_label = match &wt.branch {
+                    Some(br) => format!("{} ({})", wt.name, br),
+                    None if wt.is_detached => {
+                        let short: String = wt
+                            .head_oid
+                            .as_deref()
+                            .unwrap_or("")
+                            .chars()
+                            .take(7)
+                            .collect();
+                        if short.is_empty() {
+                            format!("{} (分离头)", wt.name)
+                        } else {
+                            format!("{} ({short})", wt.name)
+                        }
+                    }
+                    None => wt.name.clone(),
+                };
+                rows.push(SidebarRow::WorktreeItem {
+                    name: wt.name,
+                    path: wt.path,
+                    display_label,
+                    is_main: wt.is_main,
+                    is_current,
+                    is_locked: wt.is_locked,
+                    is_prunable: wt.is_prunable,
+                });
+            }
+        }
+    }
+
+    rows
 }
 
 pub fn render_sidebar(
@@ -60,6 +368,7 @@ pub fn render_sidebar(
     let current_branch = state.current_branch_name().map(ToOwned::to_owned);
     let configured_remotes = state.remotes.clone();
     let remote_urls = state.remote_urls.clone();
+    let sidebar_scroll_handle = state.sidebar_tree_scroll_handle.clone();
     let stashes: Vec<_> = state
         .stashes
         .iter()
@@ -170,11 +479,32 @@ pub fn render_sidebar(
             remote_folders.entry(remote.clone()).or_default();
         }
     }
-    let remote_count = remote_folders.len();
-    let tag_count = tags.len();
+
+    let sidebar_rows = Arc::new(build_sidebar_rows(
+        local_total,
+        local_folders,
+        local_roots,
+        remote_folders,
+        remote_roots,
+        &remote_urls,
+        tags,
+        stashes,
+        submodules,
+        worktrees,
+        &collapsed,
+        active_view,
+        selected_stash_index,
+        &repo_root,
+    ));
+    let row_count = sidebar_rows.len();
 
     let theme = cx.theme();
     let is_dark = theme.is_dark();
+    let secondary_bg = theme.secondary;
+    let border_col = theme.border;
+    let muted_fg = theme.muted_foreground;
+    let fg = theme.foreground;
+    let sidebar_fg = theme.sidebar_foreground;
     let repo_changes = repo.clone();
     let repo_history = repo.clone();
     let repo_reflog = repo.clone();
@@ -200,112 +530,11 @@ pub fn render_sidebar(
         rgb(0xB45309)
     };
 
-    let render_branch_leaf = |entry: BranchEntry,
-                              id_prefix: &'static str,
-                              idx: usize,
-                              indent_px: f32,
-                              repo: &Entity<RepoState>,
-                              overlay: &Entity<UiOverlayState>,
-                              current_branch: &Option<String>,
-                              theme: &gpui_kit::component::theme::Theme| {
-        let repo_jump = repo.clone();
-        let repo_dbl = repo.clone();
-        let overlay_dbl = overlay.clone();
-        let overlay_ctx = overlay.clone();
-        let ab_text = match (entry.ahead, entry.behind) {
-            (0, 0) => String::new(),
-            (a, 0) => format!("↑{a}"),
-            (0, b) => format!("↓{b}"),
-            (a, b) => format!("↑{a} ↓{b}"),
-        };
-        let is_head = entry.is_head;
-        let is_remote = entry.is_remote;
-        let full_name = entry.full_name.clone();
-        let full_name_dbl = entry.full_name.clone();
-        let upstream = entry.upstream.clone();
-        let curr_br = current_branch.clone();
-        let oid = entry.oid.clone();
-
-        h_flex()
-            .id((id_prefix, idx))
-            .pl(px(indent_px))
-            .pr(px(6.0))
-            .py(px(1.5))
-            .rounded(px(4.0))
-            .justify_between()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_pointer()
-            .hover(|h| h.bg(theme.secondary))
-            .on_click(move |_, _, cx| {
-                repo_jump.update(cx, |r, cx| r.jump_to_oid(oid.clone(), cx));
-            })
-                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                        if event.click_count == 2 && !is_head {
-                            crate::ui::context_menu::request_checkout_branch(
-                                &overlay_dbl,
-                                &repo_dbl,
-                                full_name_dbl.clone(),
-                                is_remote,
-                                cx,
-                            );
-                        }
-                    })
-            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                cx.stop_propagation();
-                overlay_ctx.update(cx, |o, cx| {
-                    o.open_menu(
-                        ContextMenuKind::Branch {
-                            position: event.position,
-                            branch_name: full_name.clone(),
-                            is_remote,
-                            is_head,
-                            upstream: upstream.clone(),
-                            current_branch: curr_br.clone(),
-                        },
-                        cx,
-                    );
-                });
-            })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(if is_head {
-                        Icon::new(IconName::Check)
-                            .size(px(12.0))
-                            .text_color(rgb(0x16A34A))
-                    } else {
-                        Icon::new(IconName::GitBranch)
-                            .size(px(12.0))
-                            .text_color(theme.muted_foreground)
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .when(is_head, |d| {
-                                d.font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                            })
-                            .when(!is_head, |d| d.text_color(theme.sidebar_foreground))
-                            .child(entry.leaf_name),
-                    ),
-            )
-            .when(!ab_text.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .text_color(theme.muted_foreground)
-                        .child(ab_text),
-                )
-            })
-    };
+    let app_v = app_state.clone();
+    let repo_v = repo.clone();
+    let overlay_v = overlay.clone();
+    let repo_root_v = repo_root.clone();
+    let current_branch_v = current_branch.clone();
 
     v_flex()
         .id("tine-sidebar")
@@ -338,7 +567,7 @@ pub fn render_sidebar(
                 ),
         )
         .child(
-            // 本地更改 & 全部提交
+            // 本地更改 & 全部提交 & Reflog
             v_flex()
                 .gap(px(3.0))
                 .child(
@@ -477,960 +706,793 @@ pub fn render_sidebar(
                 })
         })
         .child(
-            // 可滚动树：本地分支 + 远端分支 + 标签 + 储藏 + 子模块
-            v_flex()
+            // 可滚动虚拟化树：本地分支 + 远端分支 + 标签 + 储藏 + 子模块 + 工作树
+            div()
                 .id("sidebar-tree-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .gap(px(12.0))
-                .child({
-                    // 本地分支
-                    let local_collapsed = collapsed.contains("section/local_branches");
-                    let ov = overlay.clone();
-                    let repo_toggle_loc = repo.clone();
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-branches")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_loc.update(cx, |r, cx| {
-                                        r.toggle_group("section/local_branches".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::BranchesHeader {
-                                                position: event.position,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if local_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("本地分支"),
-                                )
-                                .when(local_total > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(local_total.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!local_collapsed, |sec| {
-                            sec
-                        .children(local_folders.into_iter().enumerate().map(
-                            |(g_idx, (folder_name, children))| {
-                                let group_key = format!("local/{folder_name}");
-                                let is_collapsed = collapsed.contains(&group_key);
-                                let repo_toggle = repo.clone();
-                                let key_for_click = group_key.clone();
-
-                                v_flex()
-                                    .gap(px(0.5))
-                                    .child(
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "sidebar-tree-uniform-list",
+                        row_count,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|idx| match &sidebar_rows[idx] {
+                                    SidebarRow::SectionHeader {
+                                        group_key,
+                                        title,
+                                        count,
+                                        is_collapsed,
+                                        menu,
+                                        is_first,
+                                    } => {
+                                        let repo_toggle = repo_v.clone();
+                                        let ov = overlay_v.clone();
+                                        let gk = *group_key;
+                                        let menu_kind = *menu;
+                                        let collapsed_flag = *is_collapsed;
+                                        let count_val = *count;
                                         h_flex()
-                                            .id(("local-folder", g_idx))
+                                            .id(("sidebar-sec-hdr", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(4.0))
+                                            .gap(px(4.0))
+                                            .rounded(px(4.0))
+                                            .when(!*is_first, |el| {
+                                                el.border_t_1().border_color(border_col.opacity(0.4))
+                                            })
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(muted_fg)
+                                            .on_click(move |_, _, cx| {
+                                                repo_toggle.update(cx, |r, cx| {
+                                                    r.toggle_group(gk.to_string(), cx);
+                                                });
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                let ctx_menu = match menu_kind {
+                                                    SidebarSectionMenu::Branches => {
+                                                        ContextMenuKind::BranchesHeader {
+                                                            position: event.position,
+                                                        }
+                                                    }
+                                                    SidebarSectionMenu::Remotes => {
+                                                        ContextMenuKind::RemotesHeader {
+                                                            position: event.position,
+                                                        }
+                                                    }
+                                                    SidebarSectionMenu::Tags => {
+                                                        ContextMenuKind::TagsHeader {
+                                                            position: event.position,
+                                                        }
+                                                    }
+                                                    SidebarSectionMenu::Stashes => {
+                                                        ContextMenuKind::StashesHeader {
+                                                            position: event.position,
+                                                        }
+                                                    }
+                                                    SidebarSectionMenu::Submodules => {
+                                                        ContextMenuKind::SubmodulesHeader {
+                                                            position: event.position,
+                                                        }
+                                                    }
+                                                    SidebarSectionMenu::Worktrees {
+                                                        has_prunable,
+                                                    } => ContextMenuKind::WorktreesHeader {
+                                                        position: event.position,
+                                                        has_prunable,
+                                                    },
+                                                };
+                                                ov.update(cx, |o, cx| {
+                                                    o.open_menu(ctx_menu, cx);
+                                                });
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        Icon::new(if collapsed_flag {
+                                                            IconName::ChevronRight
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .size(px(11.0)),
+                                                    )
+                                                    .child(*title),
+                                            )
+                                            .when(count_val > 0, |hdr| {
+                                                hdr.child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(muted_fg)
+                                                        .child(count_val.to_string()),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::EmptyHint(text) => div()
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .px(px(10.0))
+                                        .text_size(px(12.0))
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .child(*text)
+                                        .into_any_element(),
+                                    SidebarRow::LocalFolder {
+                                        folder_name,
+                                        group_key,
+                                        is_collapsed,
+                                    } => {
+                                        let repo_toggle = repo_v.clone();
+                                        let gk = group_key.clone();
+                                        let collapsed_flag = *is_collapsed;
+                                        h_flex()
+                                            .id(("sidebar-local-folder", idx))
+                                            .w_full()
+                                            .h(px(24.0))
                                             .px(px(6.0))
-                                            .py(px(1.5))
                                             .gap(px(4.0))
                                             .rounded(px(4.0))
                                             .items_center()
                                             .cursor_pointer()
                                             .text_size(px(12.0))
-                                            .text_color(theme.sidebar_foreground)
-                                            .hover(|h| h.bg(theme.secondary))
+                                            .text_color(sidebar_fg)
+                                            .hover(move |h| h.bg(secondary_bg))
                                             .on_click(move |_, _, cx| {
                                                 repo_toggle.update(cx, |r, cx| {
-                                                    r.toggle_group(key_for_click.clone(), cx);
+                                                    r.toggle_group(gk.clone(), cx);
                                                 });
                                             })
                                             .child(
-                                                Icon::new(if is_collapsed {
+                                                Icon::new(if collapsed_flag {
                                                     IconName::ChevronRight
                                                 } else {
                                                     IconName::ChevronDown
                                                 })
                                                 .size(px(12.0))
-                                                .text_color(theme.muted_foreground),
+                                                .text_color(muted_fg),
                                             )
                                             .child(
                                                 Icon::new(IconName::Folder)
                                                     .size(px(13.0))
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                            .child(folder_name),
-                                    )
-                                    .when(!is_collapsed, |el| {
-                                        el.children(children.into_iter().enumerate().map(
-                                            |(c_idx, entry)| {
-                                                render_branch_leaf(
-                                                    entry,
-                                                    "local-folder-branch",
-                                                    g_idx * 1000 + c_idx,
-                                                    26.0,
-                                                    repo,
-                                                    overlay,
-                                                    &current_branch,
-                                                    theme,
-                                                )
-                                            },
-                                        ))
-                                    })
-                            },
-                        ))
-                        .children(local_roots.into_iter().enumerate().map(|(idx, entry)| {
-                            render_branch_leaf(
-                                entry,
-                                "local-root-branch",
-                                idx,
-                                10.0,
-                                repo,
-                                overlay,
-                                &current_branch,
-                                theme,
-                            )
-                        }))
-                        })
-                })
-                .child({
-                    // 远端分支
-                    let remotes_collapsed = collapsed.contains("section/remotes");
-                    let ov = overlay.clone();
-                    let repo_toggle_rem = repo.clone();
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-remotes")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_rem.update(cx, |r, cx| {
-                                        r.toggle_group("section/remotes".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::RemotesHeader {
-                                                position: event.position,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if remotes_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("远端分支"),
-                                )
-                                .when(remote_count > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(remote_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!remotes_collapsed, |sec| {
-                            sec.when(remote_folders.is_empty() && remote_roots.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .text_size(px(12.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("暂无远程仓库（右键标题可添加）"),
-                                )
-                            })
-                            .children(remote_folders.into_iter().enumerate().map(
-                                |(g_idx, (folder_name, children))| {
-                                    let group_key = format!("remote/{folder_name}");
-                                    let is_collapsed = collapsed.contains(&group_key);
-                                    let repo_toggle = repo.clone();
-                                    let key_for_click = group_key.clone();
-                                    let ov_remote = overlay.clone();
-                                    let r_name_ctx = folder_name.clone();
-                                    let r_url_ctx = remote_urls
-                                        .get(&folder_name)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let child_count = children.len();
-
-                                    v_flex()
-                                        .gap(px(0.5))
-                                        .child(
-                                            h_flex()
-                                                .id(("remote-folder", g_idx))
-                                                .px(px(6.0))
-                                                .py(px(1.5))
-                                                .gap(px(4.0))
-                                                .rounded(px(4.0))
-                                                .items_center()
-                                                .justify_between()
-                                                .cursor_pointer()
-                                                .text_size(px(12.0))
-                                                .text_color(theme.sidebar_foreground)
-                                                .hover(|h| h.bg(theme.secondary))
-                                                .on_click(move |_, _, cx| {
-                                                    repo_toggle.update(cx, |r, cx| {
-                                                        r.toggle_group(key_for_click.clone(), cx);
-                                                    });
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Right,
-                                                    move |event, _, cx| {
-                                                        cx.stop_propagation();
-                                                        ov_remote.update(cx, |o, cx| {
-                                                            o.open_menu(
-                                                                ContextMenuKind::RemoteItem {
-                                                                    position: event.position,
-                                                                    remote_name: r_name_ctx.clone(),
-                                                                    url: r_url_ctx.clone(),
-                                                                },
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .items_center()
-                                                        .gap(px(5.0))
-                                                        .child(
-                                                            Icon::new(if is_collapsed {
-                                                                IconName::ChevronRight
-                                                            } else {
-                                                                IconName::ChevronDown
-                                                            })
-                                                            .size(px(12.0))
-                                                            .text_color(theme.muted_foreground),
-                                                        )
-                                                        .child(
-                                                            Icon::new(IconName::Globe)
-                                                                .size(px(13.0))
-                                                                .text_color(theme.muted_foreground),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .child(folder_name),
-                                                        ),
-                                                )
-                                                .when(child_count > 0, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_size(px(11.0))
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(child_count.to_string()),
-                                                    )
-                                                }),
-                                        )
-                                        .when(!is_collapsed, |el| {
-                                            el.children(children.into_iter().enumerate().map(
-                                                |(c_idx, entry)| {
-                                                    render_branch_leaf(
-                                                        entry,
-                                                        "remote-folder-branch",
-                                                        g_idx * 1000 + c_idx,
-                                                        26.0,
-                                                        repo,
-                                                        overlay,
-                                                        &current_branch,
-                                                        theme,
-                                                    )
-                                                },
-                                            ))
-                                        })
-                                },
-                            ))
-                            .children(remote_roots.into_iter().enumerate().map(|(idx, entry)| {
-                                render_branch_leaf(
-                                    entry,
-                                    "remote-root-branch",
-                                    idx,
-                                    10.0,
-                                    repo,
-                                    overlay,
-                                    &current_branch,
-                                    theme,
-                                )
-                            }))
-                        })
-                })
-                .child({
-                    // 标签
-                    let tags_collapsed = collapsed.contains("section/tags");
-                    let ov = overlay.clone();
-                    let repo_toggle_tags = repo.clone();
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-tags")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_tags.update(cx, |r, cx| {
-                                        r.toggle_group("section/tags".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::TagsHeader {
-                                                position: event.position,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if tags_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("标签"),
-                                )
-                                .when(tag_count > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(tag_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!tags_collapsed && tags.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .text_size(px(12.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child("暂无标签"),
-                            )
-                        })
-                        .when(!tags_collapsed, |sec| {
-                            sec.children(tags.into_iter().enumerate().map(|(idx, (name, oid))| {
-                            let repo_jump = repo.clone();
-                            let ov_tag = overlay.clone();
-                            let tag_name_ctx = name.clone();
-                            let tag_oid_ctx = oid.clone();
-                            h_flex()
-                                .id(("tag-item", idx))
-                                .px(px(10.0))
-                                .py(px(1.5))
-                                .gap(px(5.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(12.0))
-                                .text_color(theme.sidebar_foreground)
-                                .hover(|h| h.bg(theme.secondary))
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov_tag.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::TagItem {
-                                                position: event.position,
-                                                tag_name: tag_name_ctx.clone(),
-                                                oid: tag_oid_ctx.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .on_click(move |_, _, cx| {
-                                    repo_jump.update(cx, |r, cx| r.jump_to_oid(oid.clone(), cx));
-                                })
-                                .child(
-                                    Icon::new(IconName::Tag)
-                                        .size(px(12.5))
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(name))
-                            }))
-                        })
-                })
-                .child({
-                    // 储藏 (Stashes)
-                    let stashes_collapsed = collapsed.contains("section/stashes");
-                    let stash_count = stashes.len();
-                    let repo_toggle_st = repo.clone();
-                    let ov_st_hdr = overlay.clone();
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-stashes")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_st.update(cx, |r, cx| {
-                                        r.toggle_group("section/stashes".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov_st_hdr.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::StashesHeader {
-                                                position: event.position,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if stashes_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("储藏"),
-                                )
-                                .when(stash_count > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(stash_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!stashes_collapsed && stashes.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .text_size(px(12.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child("暂无储藏"),
-                            )
-                        })
-                        .when(!stashes_collapsed, |el| {
-                            el.children(stashes.into_iter().enumerate().map(|(idx, s)| {
-                                let is_active = active_view == MainViewMode::Stash
-                                    && selected_stash_index == Some(s.index);
-                                let repo_sel = repo.clone();
-                                let ov_st = overlay.clone();
-                                let st_index = s.index;
-                                let st_name = s.name.clone();
-                                let st_msg = s.message.clone();
-                                // 去掉 git 默认前缀 `On <branch>: ` 或 `WIP on <branch>: ` 让列表更紧凑
-                                let display_msg = s
-                                    .message
-                                    .split_once(": ")
-                                    .map(|(_, rest)| rest.to_string())
-                                    .filter(|r| !r.is_empty())
-                                    .unwrap_or_else(|| s.message.clone());
-                                h_flex()
-                                    .id(("stash-item", idx))
-                                    .px(px(10.0))
-                                    .py(px(1.5))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .when(is_active, |row| {
-                                        row.bg(active_nav_bg)
-                                            .text_color(active_nav_fg)
-                                            .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .when(!is_active, |row| {
-                                        row.text_color(theme.sidebar_foreground)
-                                            .hover(|h| h.bg(theme.secondary))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        repo_sel.update(cx, |r, cx| r.select_stash(st_index, cx));
-                                    })
-                                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                        cx.stop_propagation();
-                                        ov_st.update(cx, |o, cx| {
-                                            o.open_menu(
-                                                ContextMenuKind::StashItem {
-                                                    position: event.position,
-                                                    index: st_index,
-                                                    name: st_name.clone(),
-                                                    message: st_msg.clone(),
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        Icon::new(IconName::Inbox)
-                                            .size(px(12.5))
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(div().flex_1().min_w_0().truncate().child(display_msg))
-                            }))
-                        })
-                })
-                .child({
-                    // 子模块 (Submodules)
-                    let sm_collapsed = collapsed.contains("section/submodules");
-                    let sm_count = submodules.len();
-                    let repo_toggle_sm = repo.clone();
-                    let ov_sm_hdr = overlay.clone();
-                    v_flex()
-                        .gap(px(2.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-submodules")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_sm.update(cx, |r, cx| {
-                                        r.toggle_group("section/submodules".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov_sm_hdr.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::SubmodulesHeader {
-                                                position: event.position,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if sm_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("子模块"),
-                                )
-                                .when(sm_count > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(sm_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!sm_collapsed && submodules.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .text_size(px(12.5))
-                                    .text_color(theme.muted_foreground)
-                                    .child("暂无子模块"),
-                            )
-                        })
-                        .when(!sm_collapsed, |el| {
-                            el.children(submodules.into_iter().enumerate().map(|(idx, sm)| {
-                                let initialized = !matches!(
-                                    sm.status,
-                                    SubmoduleStatusKind::Uninitialized
-                                        | SubmoduleStatusKind::Missing
-                                );
-                                let app_dbl = app_state.clone();
-                                let full_sub_path = repo_root.join(sm.path.replace('/', "\\"));
-                                let ov_sm = overlay.clone();
-                                let sm_name_ctx = sm.name.clone();
-                                let sm_path_ctx = sm.path.clone();
-                                let sm_url_ctx = sm.url.clone();
-                                let show_badge = sm.status != SubmoduleStatusKind::Clean;
-                                let (badge_bg, badge_fg) = match sm.status {
-                                    SubmoduleStatusKind::Modified
-                                    | SubmoduleStatusKind::OutOfSync => (amber_bg, amber_fg),
-                                    SubmoduleStatusKind::Uninitialized
-                                    | SubmoduleStatusKind::Missing => {
-                                        if is_dark {
-                                            (rgba(0x37415188), rgb(0x9CA3AF))
-                                        } else {
-                                            (rgba(0xF3F4F6FF), rgb(0x4B5563))
-                                        }
-                                    }
-                                    SubmoduleStatusKind::Clean => (amber_bg, amber_fg),
-                                };
-                                h_flex()
-                                    .id(("submodule-item", idx))
-                                    .px(px(10.0))
-                                    .py(px(1.5))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.sidebar_foreground)
-                                    .hover(|h| h.bg(theme.secondary))
-                                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                                        if event.click_count == 2 && initialized {
-                                            app_dbl.update(cx, |s, cx| {
-                                                let _ = s.open_repo(full_sub_path.clone(), cx);
-                                            });
-                                        }
-                                    })
-                                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                        cx.stop_propagation();
-                                        ov_sm.update(cx, |o, cx| {
-                                            o.open_menu(
-                                                ContextMenuKind::SubmoduleItem {
-                                                    position: event.position,
-                                                    name: sm_name_ctx.clone(),
-                                                    path: sm_path_ctx.clone(),
-                                                    url: sm_url_ctx.clone(),
-                                                    initialized,
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                Icon::new(IconName::Folder)
-                                                    .size(px(13.0))
-                                                    .text_color(theme.muted_foreground),
+                                                    .text_color(muted_fg),
                                             )
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .child(sm.name),
-                                            ),
-                                    )
-                                    .when(show_badge, |row| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(badge_bg)
-                                                .text_size(px(10.5))
-                                                .text_color(badge_fg)
-                                                .child(sm.status.label()),
-                                        )
-                                    })
-                            }))
-                        })
-                })
-                .child({
-                    // 工作树 (Worktrees)
-                    let wt_collapsed = collapsed.contains("section/worktrees");
-                    let wt_count = worktrees.len();
-                    let has_prunable = worktrees.iter().any(|w| w.is_prunable);
-                    let repo_toggle_wt = repo.clone();
-                    let ov_wt_hdr = overlay.clone();
-                    v_flex()
-                        .gap(px(1.0))
-                        .child(
-                            h_flex()
-                                .id("sidebar-hdr-worktrees")
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .gap(px(4.0))
-                                .rounded(px(4.0))
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|h| h.bg(theme.secondary))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    repo_toggle_wt.update(cx, |r, cx| {
-                                        r.toggle_group("section/worktrees".to_string(), cx);
-                                    });
-                                })
-                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                    cx.stop_propagation();
-                                    ov_wt_hdr.update(cx, |o, cx| {
-                                        o.open_menu(
-                                            ContextMenuKind::WorktreesHeader {
-                                                position: event.position,
-                                                has_prunable,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            Icon::new(if wt_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0)),
-                                        )
-                                        .child("工作树"),
-                                )
-                                .when(wt_count > 0, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(wt_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .when(!wt_collapsed && worktrees.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(3.0))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.muted_foreground)
-                                    .child("暂无工作树（右键标题可添加）"),
-                            )
-                        })
-                        .when(!wt_collapsed, |el| {
-                            el.children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
-                                let is_current = crate::git::cli::same_repo_path(
-                                    &repo_root,
-                                    std::path::Path::new(&wt.path),
-                                );
-                                let app_dbl = app_state.clone();
-                                let open_path = std::path::PathBuf::from(&wt.path);
-                                let ov_wt = overlay.clone();
-                                let wt_path_ctx = wt.path.clone();
-                                let wt_name_ctx = wt.name.clone();
-                                let wt_is_main = wt.is_main;
-                                let wt_is_locked = wt.is_locked;
-                                let wt_is_prunable = wt.is_prunable;
-                                let display_label = match &wt.branch {
-                                    Some(br) => format!("{} ({})", wt.name, br),
-                                    None if wt.is_detached => {
-                                        let short: String = wt
-                                            .head_oid
-                                            .as_deref()
-                                            .unwrap_or("")
-                                            .chars()
-                                            .take(7)
-                                            .collect();
-                                        if short.is_empty() {
-                                            format!("{} (分离头)", wt.name)
-                                        } else {
-                                            format!("{} ({short})", wt.name)
-                                        }
+                                                    .child(folder_name.clone()),
+                                            )
+                                            .into_any_element()
                                     }
-                                    None => wt.name.clone(),
-                                };
-                                let badge_info = if wt.is_prunable {
-                                    Some(("缺失", amber_bg, amber_fg))
-                                } else if wt.is_locked {
-                                    Some(("锁定", amber_bg, amber_fg))
-                                } else if is_current {
-                                    Some(("当前", active_nav_bg, active_nav_fg))
-                                } else if wt.is_main {
-                                    let bg = if is_dark {
-                                        rgba(0x37415188)
-                                    } else {
-                                        rgba(0xF3F4F6FF)
-                                    };
-                                    let fg = if is_dark {
-                                        rgb(0x9CA3AF)
-                                    } else {
-                                        rgb(0x4B5563)
-                                    };
-                                    Some(("主", bg, fg))
-                                } else {
-                                    None
-                                };
-
-                                h_flex()
-                                    .id(("worktree-item", idx))
-                                    .px(px(10.0))
-                                    .py(px(1.5))
-                                    .gap(px(5.0))
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .when(is_current, |row| {
-                                        row.font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                    })
-                                    .when(!is_current, |row| {
-                                        row.text_color(theme.sidebar_foreground)
-                                    })
-                                    .hover(|h| h.bg(theme.secondary))
-                                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                                        if event.click_count == 2
-                                            && !is_current
-                                            && !wt_is_prunable
-                                        {
-                                            app_dbl.update(cx, |s, cx| {
-                                                let _ = s.open_repo(open_path.clone(), cx);
-                                            });
-                                        }
-                                    })
-                                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                                        cx.stop_propagation();
-                                        ov_wt.update(cx, |o, cx| {
-                                            o.open_menu(
-                                                ContextMenuKind::WorktreeItem {
-                                                    position: event.position,
-                                                    path: wt_path_ctx.clone(),
-                                                    name: wt_name_ctx.clone(),
-                                                    is_main: wt_is_main,
-                                                    is_current,
-                                                    is_locked: wt_is_locked,
-                                                    is_prunable: wt_is_prunable,
-                                                },
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(
+                                    SidebarRow::RemoteFolder {
+                                        folder_name,
+                                        group_key,
+                                        is_collapsed,
+                                        child_count,
+                                        url,
+                                    } => {
+                                        let repo_toggle = repo_v.clone();
+                                        let gk = group_key.clone();
+                                        let ov_remote = overlay_v.clone();
+                                        let r_name_ctx = folder_name.clone();
+                                        let r_url_ctx = url.clone();
+                                        let collapsed_flag = *is_collapsed;
+                                        let count_val = *child_count;
                                         h_flex()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .id(("sidebar-remote-folder", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(6.0))
+                                            .gap(px(4.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(sidebar_fg)
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .on_click(move |_, _, cx| {
+                                                repo_toggle.update(cx, |r, cx| {
+                                                    r.toggle_group(gk.clone(), cx);
+                                                });
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                ov_remote.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::RemoteItem {
+                                                            position: event.position,
+                                                            remote_name: r_name_ctx.clone(),
+                                                            url: r_url_ctx.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        Icon::new(if collapsed_flag {
+                                                            IconName::ChevronRight
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .size(px(12.0))
+                                                        .text_color(muted_fg),
+                                                    )
+                                                    .child(
+                                                        Icon::new(IconName::Globe)
+                                                            .size(px(13.0))
+                                                            .text_color(muted_fg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(folder_name.clone()),
+                                                    ),
+                                            )
+                                            .when(count_val > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .text_color(muted_fg)
+                                                        .child(count_val.to_string()),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::BranchLeaf { entry, indent_px } => {
+                                        let repo_jump = repo_v.clone();
+                                        let repo_dbl = repo_v.clone();
+                                        let overlay_dbl = overlay_v.clone();
+                                        let overlay_ctx = overlay_v.clone();
+                                        let ab_text = match (entry.ahead, entry.behind) {
+                                            (0, 0) => String::new(),
+                                            (a, 0) => format!("↑{a}"),
+                                            (0, b) => format!("↓{b}"),
+                                            (a, b) => format!("↑{a} ↓{b}"),
+                                        };
+                                        let is_head = entry.is_head;
+                                        let is_remote = entry.is_remote;
+                                        let full_name = entry.full_name.clone();
+                                        let full_name_dbl = entry.full_name.clone();
+                                        let upstream = entry.upstream.clone();
+                                        let curr_br = current_branch_v.clone();
+                                        let oid = entry.oid.clone();
+
+                                        h_flex()
+                                            .id(("sidebar-branch-leaf", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .pl(px(*indent_px))
+                                            .pr(px(6.0))
+                                            .rounded(px(4.0))
+                                            .justify_between()
                                             .items_center()
                                             .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .on_click(move |_, _, cx| {
+                                                repo_jump
+                                                    .update(cx, |r, cx| r.jump_to_oid(oid.clone(), cx));
+                                            })
+                                            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                                if event.click_count == 2 && !is_head {
+                                                    crate::ui::context_menu::request_checkout_branch(
+                                                        &overlay_dbl,
+                                                        &repo_dbl,
+                                                        full_name_dbl.clone(),
+                                                        is_remote,
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                overlay_ctx.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::Branch {
+                                                            position: event.position,
+                                                            branch_name: full_name.clone(),
+                                                            is_remote,
+                                                            is_head,
+                                                            upstream: upstream.clone(),
+                                                            current_branch: curr_br.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
                                             .child(
-                                                Icon::new(IconName::FolderOpen)
-                                                    .size(px(12.0))
-                                                    .text_color(if is_current {
-                                                        rgb(0x16A34A).into()
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(if is_head {
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(12.0))
+                                                            .text_color(rgb(0x16A34A))
                                                     } else {
-                                                        theme.muted_foreground
-                                                    }),
+                                                        Icon::new(IconName::GitBranch)
+                                                            .size(px(12.0))
+                                                            .text_color(muted_fg)
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.0))
+                                                            .when(is_head, |d| {
+                                                                d.font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(fg)
+                                                            })
+                                                            .when(!is_head, |d| {
+                                                                d.text_color(sidebar_fg)
+                                                            })
+                                                            .child(entry.leaf_name.clone()),
+                                                    ),
+                                            )
+                                            .when(!ab_text.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .text_color(muted_fg)
+                                                        .child(ab_text),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::TagItem { name, oid } => {
+                                        let repo_jump = repo_v.clone();
+                                        let ov_tag = overlay_v.clone();
+                                        let tag_name_ctx = name.clone();
+                                        let tag_oid_ctx = oid.clone();
+                                        let oid_jump = oid.clone();
+                                        h_flex()
+                                            .id(("sidebar-tag-item", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .gap(px(5.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(sidebar_fg)
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                ov_tag.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::TagItem {
+                                                            position: event.position,
+                                                            tag_name: tag_name_ctx.clone(),
+                                                            oid: tag_oid_ctx.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                repo_jump.update(cx, |r, cx| {
+                                                    r.jump_to_oid(oid_jump.clone(), cx)
+                                                });
+                                            })
+                                            .child(
+                                                Icon::new(IconName::Tag)
+                                                    .size(px(12.5))
+                                                    .text_color(muted_fg),
                                             )
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .child(display_label),
-                                            ),
-                                    )
-                                    .when_some(badge_info, |row, (lbl, bg, fg)| {
-                                        row.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(4.0))
-                                                .py(px(0.5))
-                                                .rounded(px(3.0))
-                                                .bg(bg)
-                                                .text_size(px(10.0))
-                                                .text_color(fg)
-                                                .child(lbl),
-                                        )
-                                    })
-                            }))
-                        })
-                }),
+                                                    .child(name.clone()),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::StashItem {
+                                        index,
+                                        name,
+                                        message,
+                                        display_msg,
+                                        is_active,
+                                    } => {
+                                        let repo_sel = repo_v.clone();
+                                        let ov_st = overlay_v.clone();
+                                        let st_index = *index;
+                                        let st_name = name.clone();
+                                        let st_msg = message.clone();
+                                        let active_flag = *is_active;
+                                        h_flex()
+                                            .id(("sidebar-stash-item", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .gap(px(5.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .when(active_flag, |row| {
+                                                row.bg(active_nav_bg)
+                                                    .text_color(active_nav_fg)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                            })
+                                            .when(!active_flag, |row| {
+                                                row.text_color(sidebar_fg)
+                                                    .hover(move |h| h.bg(secondary_bg))
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                repo_sel
+                                                    .update(cx, |r, cx| r.select_stash(st_index, cx));
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                ov_st.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::StashItem {
+                                                            position: event.position,
+                                                            index: st_index,
+                                                            name: st_name.clone(),
+                                                            message: st_msg.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(
+                                                Icon::new(IconName::Inbox)
+                                                    .size(px(12.5))
+                                                    .text_color(muted_fg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(display_msg.clone()),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::SubmoduleItem {
+                                        name,
+                                        path,
+                                        url,
+                                        status,
+                                        initialized,
+                                    } => {
+                                        let app_dbl = app_v.clone();
+                                        let full_sub_path =
+                                            repo_root_v.join(path.replace('/', "\\"));
+                                        let ov_sm = overlay_v.clone();
+                                        let sm_name_ctx = name.clone();
+                                        let sm_path_ctx = path.clone();
+                                        let sm_url_ctx = url.clone();
+                                        let init_flag = *initialized;
+                                        let show_badge = *status != SubmoduleStatusKind::Clean;
+                                        let (badge_bg, badge_fg) = match status {
+                                            SubmoduleStatusKind::Modified
+                                            | SubmoduleStatusKind::OutOfSync => {
+                                                (amber_bg, amber_fg)
+                                            }
+                                            SubmoduleStatusKind::Uninitialized
+                                            | SubmoduleStatusKind::Missing => {
+                                                if is_dark {
+                                                    (rgba(0x37415188), rgb(0x9CA3AF))
+                                                } else {
+                                                    (rgba(0xF3F4F6FF), rgb(0x4B5563))
+                                                }
+                                            }
+                                            SubmoduleStatusKind::Clean => (amber_bg, amber_fg),
+                                        };
+                                        h_flex()
+                                            .id(("sidebar-submodule-item", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .gap(px(5.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(sidebar_fg)
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                                if event.click_count == 2 && init_flag {
+                                                    app_dbl.update(cx, |s, cx| {
+                                                        let _ =
+                                                            s.open_repo(full_sub_path.clone(), cx);
+                                                    });
+                                                }
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                ov_sm.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::SubmoduleItem {
+                                                            position: event.position,
+                                                            name: sm_name_ctx.clone(),
+                                                            path: sm_path_ctx.clone(),
+                                                            url: sm_url_ctx.clone(),
+                                                            initialized: init_flag,
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        Icon::new(IconName::Folder)
+                                                            .size(px(13.0))
+                                                            .text_color(muted_fg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(name.clone()),
+                                                    ),
+                                            )
+                                            .when(show_badge, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(badge_bg)
+                                                        .text_size(px(10.5))
+                                                        .text_color(badge_fg)
+                                                        .child(status.label()),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                    SidebarRow::WorktreeItem {
+                                        name,
+                                        path,
+                                        display_label,
+                                        is_main,
+                                        is_current,
+                                        is_locked,
+                                        is_prunable,
+                                    } => {
+                                        let app_dbl = app_v.clone();
+                                        let open_path = std::path::PathBuf::from(path);
+                                        let ov_wt = overlay_v.clone();
+                                        let wt_path_ctx = path.clone();
+                                        let wt_name_ctx = name.clone();
+                                        let wt_is_main = *is_main;
+                                        let wt_is_current = *is_current;
+                                        let wt_is_locked = *is_locked;
+                                        let wt_is_prunable = *is_prunable;
+                                        let badge_info = if wt_is_prunable {
+                                            Some(("缺失", amber_bg, amber_fg))
+                                        } else if wt_is_locked {
+                                            Some(("锁定", amber_bg, amber_fg))
+                                        } else if wt_is_current {
+                                            Some(("当前", active_nav_bg, active_nav_fg))
+                                        } else if wt_is_main {
+                                            let bg = if is_dark {
+                                                rgba(0x37415188)
+                                            } else {
+                                                rgba(0xF3F4F6FF)
+                                            };
+                                            let fg_c = if is_dark {
+                                                rgb(0x9CA3AF)
+                                            } else {
+                                                rgb(0x4B5563)
+                                            };
+                                            Some(("主", bg, fg_c))
+                                        } else {
+                                            None
+                                        };
+                                        h_flex()
+                                            .id(("sidebar-worktree-item", idx))
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .px(px(10.0))
+                                            .gap(px(5.0))
+                                            .rounded(px(4.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .when(wt_is_current, |row| {
+                                                row.font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                            })
+                                            .when(!wt_is_current, |row| {
+                                                row.text_color(sidebar_fg)
+                                            })
+                                            .hover(move |h| h.bg(secondary_bg))
+                                            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                                if event.click_count == 2
+                                                    && !wt_is_current
+                                                    && !wt_is_prunable
+                                                {
+                                                    app_dbl.update(cx, |s, cx| {
+                                                        let _ = s.open_repo(open_path.clone(), cx);
+                                                    });
+                                                }
+                                            })
+                                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                                cx.stop_propagation();
+                                                ov_wt.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::WorktreeItem {
+                                                            position: event.position,
+                                                            path: wt_path_ctx.clone(),
+                                                            name: wt_name_ctx.clone(),
+                                                            is_main: wt_is_main,
+                                                            is_current: wt_is_current,
+                                                            is_locked: wt_is_locked,
+                                                            is_prunable: wt_is_prunable,
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        Icon::new(IconName::FolderOpen)
+                                                            .size(px(12.0))
+                                                            .text_color(if wt_is_current {
+                                                                rgb(0x16A34A).into()
+                                                            } else {
+                                                                muted_fg
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(display_label.clone()),
+                                                    ),
+                                            )
+                                            .when_some(badge_info, |row, (lbl, bg, fg_c)| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(4.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.0))
+                                                        .bg(bg)
+                                                        .text_size(px(10.0))
+                                                        .text_color(fg_c)
+                                                        .child(lbl),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                })
+                                .collect()
+                        },
+                    )
+                    .size_full()
+                    .track_scroll(&sidebar_scroll_handle),
+                )
+                .child(
+                    Scrollbar::vertical(&sidebar_scroll_handle).mode(ScrollbarMode::Always),
+                ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_branch(name: &str, is_remote: bool, is_head: bool) -> BranchEntry {
+        BranchEntry {
+            full_name: name.to_string(),
+            leaf_name: name.to_string(),
+            is_remote,
+            is_head,
+            upstream: None,
+            oid: "abc1234".to_string(),
+            ahead: 0,
+            behind: 0,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_build_sidebar_rows_collapse_and_empty_states() {
+        let local = vec![
+            make_branch("main", false, true),
+            make_branch("feature/a", false, false),
+            make_branch("feature/b", false, false),
+        ];
+        let (local_folders, local_roots) = group_branches(local);
+        let mut collapsed = HashSet::new();
+        collapsed.insert("local/feature".to_string());
+        collapsed.insert("section/tags".to_string());
+
+        let rows = build_sidebar_rows(
+            3,
+            local_folders,
+            local_roots,
+            BTreeMap::new(),
+            Vec::new(),
+            &BTreeMap::new(),
+            vec![("v1.0.0".to_string(), "deadbeef".to_string())],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &collapsed,
+            MainViewMode::History,
+            None,
+            Path::new("D:\\Code\\Tine"),
+        );
+
+        // 本地分支：Header + LocalFolder(feature, collapsed) + BranchLeaf(main)
+        assert!(matches!(
+            &rows[0],
+            SidebarRow::SectionHeader {
+                title: "本地分支",
+                count: 3,
+                is_first: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[1],
+            SidebarRow::LocalFolder {
+                folder_name,
+                is_collapsed: true,
+                ..
+            } if folder_name == "feature"
+        ));
+        assert!(matches!(
+            &rows[2],
+            SidebarRow::BranchLeaf { entry, .. } if entry.full_name == "main"
+        ));
+        // 折叠的 section/tags 不应展开任何 TagItem
+        assert!(rows.iter().all(|r| !matches!(r, SidebarRow::TagItem { .. })));
+        // 空的远端/储藏/子模块/工作树区块应输出 EmptyHint
+        let empty_hints = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::EmptyHint(_)))
+            .count();
+        assert_eq!(empty_hints, 4);
+    }
 }

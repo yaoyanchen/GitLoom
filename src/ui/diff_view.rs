@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -814,6 +815,11 @@ pub(crate) fn virtual_diff_search_hit_row(
     None
 }
 
+/// 连续删除/新增块超过该行数时跳过行内词级差异（大块重写逐行配对既无语义价值又消耗滚动帧 CPU）
+const MAX_INTRALINE_BLOCK_LEN: usize = 40;
+/// 单行超过该字节数时跳过行内词级差异，避免超长压缩行拖慢渲染
+const MAX_INTRALINE_LINE_BYTES: usize = 512;
+
 #[derive(Clone, Copy)]
 enum UnifiedVirtualRow {
     HunkHeader { hunk_idx: usize },
@@ -827,32 +833,181 @@ enum SplitVirtualRow {
         hunk_idx: usize,
         left_idx: Option<usize>,
         right_idx: Option<usize>,
+        allow_intraline: bool,
     },
 }
 
-/// 仅针对单个可见行按需计算其对应的行内词级差异范围（用于大文件 Diff 虚拟化渲染）
+struct CachedVirtualDiffLayout {
+    file_ptr: usize,
+    path: String,
+    additions: usize,
+    deletions: usize,
+    hunk_count: usize,
+    total_lines: usize,
+    first_header: String,
+    last_header: String,
+    unified_rows: Arc<Vec<UnifiedVirtualRow>>,
+    unified_width: f32,
+    split_rows: Option<Arc<Vec<SplitVirtualRow>>>,
+    split_width: f32,
+}
+
+thread_local! {
+    static VIRTUAL_DIFF_LAYOUT_CACHE: RefCell<Option<CachedVirtualDiffLayout>> = const { RefCell::new(None) };
+}
+
+fn build_split_virtual_rows(file: &DiffFile) -> Vec<SplitVirtualRow> {
+    let mut rows = Vec::new();
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        rows.push(SplitVirtualRow::HunkHeader { hunk_idx });
+        let lines = &hunk.lines;
+        let mut i = 0usize;
+        while i < lines.len() {
+            if lines[i].origin == '-' {
+                let del_start = i;
+                while i < lines.len() && lines[i].origin == '-' {
+                    i += 1;
+                }
+                let del_len = i - del_start;
+                let add_start = i;
+                while i < lines.len() && lines[i].origin == '+' {
+                    i += 1;
+                }
+                let add_len = i - add_start;
+                let allow_intraline =
+                    del_len <= MAX_INTRALINE_BLOCK_LEN && add_len <= MAX_INTRALINE_BLOCK_LEN;
+                let max_len = del_len.max(add_len);
+                for k in 0..max_len {
+                    rows.push(SplitVirtualRow::Pair {
+                        hunk_idx,
+                        left_idx: if k < del_len { Some(del_start + k) } else { None },
+                        right_idx: if k < add_len { Some(add_start + k) } else { None },
+                        allow_intraline,
+                    });
+                }
+            } else if lines[i].origin == '+' {
+                rows.push(SplitVirtualRow::Pair {
+                    hunk_idx,
+                    left_idx: None,
+                    right_idx: Some(i),
+                    allow_intraline: false,
+                });
+                i += 1;
+            } else {
+                rows.push(SplitVirtualRow::Pair {
+                    hunk_idx,
+                    left_idx: Some(i),
+                    right_idx: Some(i),
+                    allow_intraline: false,
+                });
+                i += 1;
+            }
+        }
+    }
+    rows
+}
+
+fn ensure_virtual_diff_cache(file: &DiffFile) -> (Arc<Vec<UnifiedVirtualRow>>, f32) {
+    let file_ptr = file as *const DiffFile as usize;
+    let total_lines: usize = file.hunks.iter().map(|h| h.lines.len()).sum();
+    let hunk_count = file.hunks.len();
+    let first_header = file.hunks.first().map(|h| h.header.as_str()).unwrap_or("");
+    let last_header = file.hunks.last().map(|h| h.header.as_str()).unwrap_or("");
+
+    VIRTUAL_DIFF_LAYOUT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let hit = slot.as_ref().is_some_and(|c| {
+            c.file_ptr == file_ptr
+                && c.hunk_count == hunk_count
+                && c.total_lines == total_lines
+                && c.additions == file.additions
+                && c.deletions == file.deletions
+                && c.path == file.path
+                && c.first_header == first_header
+                && c.last_header == last_header
+        });
+        if !hit {
+            let mut unified_rows = Vec::with_capacity(hunk_count + total_lines);
+            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+                unified_rows.push(UnifiedVirtualRow::HunkHeader { hunk_idx });
+                for line_idx in 0..hunk.lines.len() {
+                    unified_rows.push(UnifiedVirtualRow::Line { hunk_idx, line_idx });
+                }
+            }
+            let unified_width = virtual_diff_content_width(file, DiffViewMode::Unified);
+            let split_width = virtual_diff_content_width(file, DiffViewMode::SideBySide);
+            *slot = Some(CachedVirtualDiffLayout {
+                file_ptr,
+                path: file.path.clone(),
+                additions: file.additions,
+                deletions: file.deletions,
+                hunk_count,
+                total_lines,
+                first_header: first_header.to_string(),
+                last_header: last_header.to_string(),
+                unified_rows: Arc::new(unified_rows),
+                unified_width,
+                split_rows: None,
+                split_width,
+            });
+        }
+        let c = slot.as_ref().expect("virtual diff cache initialized");
+        (c.unified_rows.clone(), c.unified_width)
+    })
+}
+
+fn ensure_split_virtual_diff_cache(file: &DiffFile) -> (Arc<Vec<SplitVirtualRow>>, f32) {
+    let _ = ensure_virtual_diff_cache(file);
+    VIRTUAL_DIFF_LAYOUT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let c = slot.as_mut().expect("virtual diff cache initialized");
+        let rows = c
+            .split_rows
+            .get_or_insert_with(|| Arc::new(build_split_virtual_rows(file)))
+            .clone();
+        (rows, c.split_width)
+    })
+}
+
+/// 仅针对单个可见行按需计算其对应的行内词级差异范围（用于大文件 Diff 虚拟化渲染，超大重写块自动跳过）
 fn compute_line_intraline_ranges(lines: &[DiffLine], line_idx: usize) -> Vec<Range<usize>> {
     let Some(line) = lines.get(line_idx) else {
         return Vec::new();
     };
+    if line.content.len() > MAX_INTRALINE_LINE_BYTES {
+        return Vec::new();
+    }
     match line.origin {
         '-' => {
             let mut del_start = line_idx;
             while del_start > 0 && lines[del_start - 1].origin == '-' {
                 del_start -= 1;
+                if line_idx - del_start >= MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
             }
             let mut del_end = line_idx + 1;
             while del_end < lines.len() && lines[del_end].origin == '-' {
                 del_end += 1;
+                if del_end - del_start > MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
             }
             let add_start = del_end;
             let mut add_end = add_start;
             while add_end < lines.len() && lines[add_end].origin == '+' {
                 add_end += 1;
+                if add_end - add_start > MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
             }
             let offset = line_idx - del_start;
             if offset < add_end - add_start {
-                compute_intraline_diff(&line.content, &lines[add_start + offset].content).0
+                let other = &lines[add_start + offset].content;
+                if other.len() > MAX_INTRALINE_LINE_BYTES {
+                    return Vec::new();
+                }
+                compute_intraline_diff(&line.content, other).0
             } else {
                 Vec::new()
             }
@@ -861,15 +1016,32 @@ fn compute_line_intraline_ranges(lines: &[DiffLine], line_idx: usize) -> Vec<Ran
             let mut add_start = line_idx;
             while add_start > 0 && lines[add_start - 1].origin == '+' {
                 add_start -= 1;
+                if line_idx - add_start >= MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
+            }
+            let mut add_end = line_idx + 1;
+            while add_end < lines.len() && lines[add_end].origin == '+' {
+                add_end += 1;
+                if add_end - add_start > MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
             }
             let del_end = add_start;
             let mut del_start = del_end;
             while del_start > 0 && lines[del_start - 1].origin == '-' {
                 del_start -= 1;
+                if del_end - del_start > MAX_INTRALINE_BLOCK_LEN {
+                    return Vec::new();
+                }
             }
             let offset = line_idx - add_start;
             if offset < del_end - del_start {
-                compute_intraline_diff(&lines[del_start + offset].content, &line.content).1
+                let other = &lines[del_start + offset].content;
+                if other.len() > MAX_INTRALINE_LINE_BYTES {
+                    return Vec::new();
+                }
+                compute_intraline_diff(other, &line.content).1
             } else {
                 Vec::new()
             }
@@ -1102,14 +1274,21 @@ fn compute_hunk_intraline_maps(lines: &[DiffLine]) -> Vec<Vec<Range<usize>>> {
                 i += 1;
             }
             let add_end = i;
-            let pair_count = (del_end - del_start).min(add_end - add_start);
-            for k in 0..pair_count {
-                let (old_r, new_r) = compute_intraline_diff(
-                    &lines[del_start + k].content,
-                    &lines[add_start + k].content,
-                );
-                result[del_start + k] = old_r;
-                result[add_start + k] = new_r;
+            let del_len = del_end - del_start;
+            let add_len = add_end - add_start;
+            if del_len <= MAX_INTRALINE_BLOCK_LEN && add_len <= MAX_INTRALINE_BLOCK_LEN {
+                let pair_count = del_len.min(add_len);
+                for k in 0..pair_count {
+                    let old_s = &lines[del_start + k].content;
+                    let new_s = &lines[add_start + k].content;
+                    if old_s.len() <= MAX_INTRALINE_LINE_BYTES
+                        && new_s.len() <= MAX_INTRALINE_LINE_BYTES
+                    {
+                        let (old_r, new_r) = compute_intraline_diff(old_s, new_s);
+                        result[del_start + k] = old_r;
+                        result[add_start + k] = new_r;
+                    }
+                }
             }
         } else {
             i += 1;
@@ -1333,14 +1512,20 @@ fn render_hunk_header(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let hunk_code: String = hunk
-        .lines
-        .iter()
-        .filter(|l| l.origin != '-')
-        .map(|l| l.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
     let copy_repo = repo_for_copy.cloned();
+    // 有 repo 句柄时仅在真正点击「复制块」时按需拼接，避免超大块每帧重复分配上千行字符串
+    let fallback_hunk_code = if copy_repo.is_none() {
+        Some(
+            hunk.lines
+                .iter()
+                .filter(|l| l.origin != '-')
+                .map(|l| l.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        None
+    };
 
     let mut actions = h_flex().flex_none().items_center().gap(px(4.0));
 
@@ -1390,7 +1575,23 @@ fn render_hunk_header(
             .xsmall()
             .label("复制块")
             .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(hunk_code.clone()));
+                let text = if let Some(r) = &copy_repo {
+                    r.read(cx)
+                        .active_diff_file()
+                        .and_then(|f| f.hunks.get(hunk_idx))
+                        .map(|h| {
+                            h.lines
+                                .iter()
+                                .filter(|l| l.origin != '-')
+                                .map(|l| l.content.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default()
+                } else {
+                    fallback_hunk_code.clone().unwrap_or_default()
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(r) = &copy_repo {
                     r.update(cx, |s, cx| {
                         s.show_feedback(StatusBannerKind::Success, "✓ 已复制当前代码块", cx);
@@ -1483,17 +1684,8 @@ fn render_unified_diff_impl(
     // 大文件且未开启自动换行时启用虚拟化列表，仅对可视区间内的行执行语法高亮与行内差异计算
     let diff_content: AnyElement = if !opts.wrap_lines && should_virtualize_diff(file) {
         if let Some(repo_entity) = copy_repo {
-            let mut rows = Vec::with_capacity(
-                file.hunks.len() + file.hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
-            );
-            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-                rows.push(UnifiedVirtualRow::HunkHeader { hunk_idx });
-                for line_idx in 0..hunk.lines.len() {
-                    rows.push(UnifiedVirtualRow::Line { hunk_idx, line_idx });
-                }
-            }
-            let row_count = rows.len();
-            let rows_arc = Arc::new(rows);
+            let (rows_arc, cached_width) = ensure_virtual_diff_cache(file);
+            let row_count = rows_arc.len();
             let (virtual_scroll_handle, horizontal_scroll_handle) = {
                 let s = repo_entity.read(cx);
                 (
@@ -1501,7 +1693,7 @@ fn render_unified_diff_impl(
                     s.diff_horizontal_scroll_handle.clone(),
                 )
             };
-            let content_width = virtual_diff_content_width(file, DiffViewMode::Unified)
+            let content_width = cached_width
                 .max(f32::from(horizontal_scroll_handle.bounds().size.width))
                 .max(1.0);
             let repo_v = repo_entity.clone();
@@ -1740,12 +1932,20 @@ fn render_unified_diff_impl(
                         .id("unified-diff-virtual-hscroll")
                         .size_full()
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&horizontal_scroll_handle)
                         .child(
                             div()
                                 .w(px(content_width))
                                 .h_full()
                                 .flex_none()
+                                .on_scroll(|ev, _, cx| {
+                                    let delta = ev.delta.pixel_delta(px(20.0));
+                                    // 纯纵向滚轮/触控板竖滑在到达外层横向容器前截断，避免竖滚时横向滚动条自动右移
+                                    if delta.x.abs() <= px(0.5) && !ev.modifiers.shift {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .child(list),
                         ),
                 )
@@ -2238,19 +2438,8 @@ fn render_split_diff_impl(
     // 大文件分栏 Diff 且未开启自动换行时启用虚拟化列表，仅对可视区间内的行对执行高亮与词级差异计算
     if !opts.wrap_lines && should_virtualize_diff(file) {
         if let Some(repo_entity) = copy_repo {
-            let mut rows = Vec::new();
-            for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-                rows.push(SplitVirtualRow::HunkHeader { hunk_idx });
-                for sr in build_split_rows(&hunk.lines) {
-                    rows.push(SplitVirtualRow::Pair {
-                        hunk_idx,
-                        left_idx: sr.left_idx,
-                        right_idx: sr.right_idx,
-                    });
-                }
-            }
-            let row_count = rows.len();
-            let rows_arc = Arc::new(rows);
+            let (rows_arc, cached_width) = ensure_split_virtual_diff_cache(file);
+            let row_count = rows_arc.len();
             let (virtual_scroll_handle, horizontal_scroll_handle) = {
                 let s = repo_entity.read(cx);
                 (
@@ -2258,7 +2447,7 @@ fn render_split_diff_impl(
                     s.diff_horizontal_scroll_handle.clone(),
                 )
             };
-            let content_width = virtual_diff_content_width(file, DiffViewMode::SideBySide)
+            let content_width = cached_width
                 .max(f32::from(horizontal_scroll_handle.bounds().size.width))
                 .max(1.0);
             let repo_v = repo_entity.clone();
@@ -2316,6 +2505,7 @@ fn render_split_diff_impl(
                                 hunk_idx,
                                 left_idx,
                                 right_idx,
+                                allow_intraline,
                             } => {
                                 let Some(hunk) = active_file.hunks.get(hunk_idx) else {
                                     return div().h(px(24.0)).into_any_element();
@@ -2333,7 +2523,13 @@ fn render_split_diff_impl(
                                     _ => None,
                                 };
                                 let (old_ranges, new_ranges) = match (left, right) {
-                                    (Some(l), Some(r)) if l.origin == '-' && r.origin == '+' => {
+                                    (Some(l), Some(r))
+                                        if allow_intraline
+                                            && l.origin == '-'
+                                            && r.origin == '+'
+                                            && l.content.len() <= MAX_INTRALINE_LINE_BYTES
+                                            && r.content.len() <= MAX_INTRALINE_LINE_BYTES =>
+                                    {
                                         compute_intraline_diff(&l.content, &r.content)
                                     }
                                     _ => (Vec::new(), Vec::new()),
@@ -2463,12 +2659,20 @@ fn render_split_diff_impl(
                         .id("split-diff-virtual-hscroll")
                         .size_full()
                         .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
                         .track_scroll(&horizontal_scroll_handle)
                         .child(
                             div()
                                 .w(px(content_width))
                                 .h_full()
                                 .flex_none()
+                                .on_scroll(|ev, _, cx| {
+                                    let delta = ev.delta.pixel_delta(px(20.0));
+                                    // 纯纵向滚轮/触控板竖滑在到达外层横向容器前截断，避免竖滚时横向滚动条自动右移
+                                    if delta.x.abs() <= px(0.5) && !ev.modifiers.shift {
+                                        cx.stop_propagation();
+                                    }
+                                })
                                 .child(list),
                         ),
                 )
@@ -3937,5 +4141,79 @@ mod tests {
         // 分栏左右两侧各自都要能容纳最长行，不能被对侧压缩后由 overflow_x_hidden 裁掉
         assert!(split_w / 2.0 >= 400.0 * 7.5 + 50.0);
         assert!(split_w / 2.0 >= 120.0 * 12.0 + 50.0);
+    }
+
+    #[core::prelude::v1::test]
+    fn test_intraline_guard_skips_giant_rewrite_block_and_layout_cache_hits() {
+        use super::{
+            MAX_INTRALINE_BLOCK_LEN, compute_line_intraline_ranges, ensure_split_virtual_diff_cache,
+            ensure_virtual_diff_cache,
+        };
+
+        // 小块配对正常计算行内差异
+        let small_lines = vec![
+            DiffLine {
+                origin: '-',
+                old_lineno: Some(1),
+                new_lineno: None,
+                content: "let alpha = 1;".to_string(),
+            },
+            DiffLine {
+                origin: '+',
+                old_lineno: None,
+                new_lineno: Some(1),
+                content: "let beta = 1;".to_string(),
+            },
+        ];
+        assert!(!compute_line_intraline_ranges(&small_lines, 0).is_empty());
+        assert!(!compute_line_intraline_ranges(&small_lines, 1).is_empty());
+
+        // 超大连续重写块自动跳过行内词级差异，避免滚动每帧跑数十次无意义 word-diff
+        let mut giant_lines = Vec::new();
+        for i in 0..=MAX_INTRALINE_BLOCK_LEN {
+            giant_lines.push(DiffLine {
+                origin: '-',
+                old_lineno: Some((i + 1) as u32),
+                new_lineno: None,
+                content: format!("let old_{i} = {i};"),
+            });
+        }
+        for i in 0..=MAX_INTRALINE_BLOCK_LEN {
+            giant_lines.push(DiffLine {
+                origin: '+',
+                old_lineno: None,
+                new_lineno: Some((i + 1) as u32),
+                content: format!("let new_{i} = {i};"),
+            });
+        }
+        assert!(compute_line_intraline_ranges(&giant_lines, 0).is_empty());
+        assert!(compute_line_intraline_ranges(&giant_lines, MAX_INTRALINE_BLOCK_LEN + 1).is_empty());
+
+        // 同一 DiffFile 连续滚动帧命中布局缓存，直接复用同一个 Arc
+        let file = DiffFile {
+            path: "rewrite.rs".to_string(),
+            kind: FileChangeKind::Modified,
+            additions: MAX_INTRALINE_BLOCK_LEN + 1,
+            deletions: MAX_INTRALINE_BLOCK_LEN + 1,
+            hunks: vec![DiffHunk {
+                header: "@@ -1,41 +1,41 @@".to_string(),
+                old_start: 1,
+                old_lines: (MAX_INTRALINE_BLOCK_LEN + 1) as u32,
+                new_start: 1,
+                new_lines: (MAX_INTRALINE_BLOCK_LEN + 1) as u32,
+                lines: giant_lines,
+            }],
+            hunks_loaded: true,
+            image_diff: None,
+        };
+        let (u1, w1) = ensure_virtual_diff_cache(&file);
+        let (u2, w2) = ensure_virtual_diff_cache(&file);
+        assert!(std::sync::Arc::ptr_eq(&u1, &u2));
+        assert_eq!(w1, w2);
+
+        let (s1, sw1) = ensure_split_virtual_diff_cache(&file);
+        let (s2, sw2) = ensure_split_virtual_diff_cache(&file);
+        assert!(std::sync::Arc::ptr_eq(&s1, &s2));
+        assert_eq!(sw1, sw2);
     }
 }
