@@ -29,9 +29,14 @@ pub struct AppConfig {
     pub theme: AppThemeMode,
     #[serde(default)]
     pub tab_position: TabPosition,
+    /// 最近打开过的仓库路径历史（用于欢迎页最近列表与旧配置回退恢复，最多保留 12 条）
     #[serde(default)]
     pub recent_paths: Vec<PathBuf>,
-    /// 上次退出或切换时当前激活的仓库路径（重启后直接定位到该仓库）
+    /// 上次实际打开着的仓库标签路径列表（`None` 表示旧配置未记录，回退按 `recent_paths` 恢复；
+    /// `Some` 精确表示上次打开的标签集合，`Some(空)` 代表用户已关闭全部标签）
+    #[serde(default)]
+    pub open_repo_paths: Option<Vec<PathBuf>>,
+    /// 上次激活的仓库路径（重启恢复标签后用于定位激活标签）
     #[serde(default)]
     pub active_repo_path: Option<PathBuf>,
     /// 后台定时自动抓取间隔（分钟，0 表示关闭）
@@ -97,6 +102,7 @@ impl Default for AppConfig {
             theme: AppThemeMode::Dark,
             tab_position: TabPosition::Left,
             recent_paths: Vec::new(),
+            open_repo_paths: None,
             active_repo_path: None,
             auto_fetch_interval_minutes: default_auto_fetch_minutes(),
             default_diff_mode: DiffViewMode::Unified,
@@ -148,6 +154,42 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_repo_paths_toml_roundtrip() {
+        // 旧版 config.toml 没有 open_repo_paths 字段时应反序列化为 None（走旧版兼容恢复）
+        let legacy: AppConfig = toml::from_str(
+            "recent_paths = [\"D:/work/repo_a\"]\nactive_repo_path = \"D:/work/repo_a\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.open_repo_paths, None);
+
+        // 用户关闭全部标签后应持久化为空列表 Some([])，且往返序列化后不丢失、不混淆成 None
+        let closed_all = AppConfig {
+            open_repo_paths: Some(Vec::new()),
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&closed_all).unwrap();
+        let restored: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(restored.open_repo_paths, Some(Vec::new()));
+
+        let subset = AppConfig {
+            open_repo_paths: Some(vec![
+                PathBuf::from("D:/work/repo_b"),
+                PathBuf::from("D:/work/repo_c"),
+            ]),
+            recent_paths: vec![
+                PathBuf::from("D:/work/repo_a"),
+                PathBuf::from("D:/work/repo_b"),
+                PathBuf::from("D:/work/repo_c"),
+            ],
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&subset).unwrap();
+        let restored: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(restored.open_repo_paths, subset.open_repo_paths);
+        assert_eq!(restored.recent_paths, subset.recent_paths);
+    }
 
     #[test]
     fn avatar_defaults_keep_user_template_opt_in() {

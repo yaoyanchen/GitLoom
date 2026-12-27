@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -15,6 +15,8 @@ pub struct AppState {
     pub active_repo_index: usize,
     pub active_repo_path: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
+    /// 当前已打开标签的路径快照（由标签变更方法同步维护），用于持久化精确恢复上次实际打开的标签
+    open_repo_paths: Vec<PathBuf>,
     /// 本次会话最近关闭的仓库路径栈（供 Ctrl+Shift+T 恢复）
     pub recently_closed_repos: Vec<PathBuf>,
     /// 命令面板最近执行过的命令 ID（按最近使用倒序排列）
@@ -35,15 +37,20 @@ impl AppState {
         let mut open_repos = Vec::new();
         let mut opened_paths: Vec<PathBuf> = Vec::new();
 
-        // 优先恢复最近打开过的有效 Git 仓库（最多恢复 8 个标签页）
+        // 优先按上次实际打开的标签精确恢复（已关闭的标签不再恢复）；旧配置未记录时回退最近历史前 8 个
         let d_mode = config.default_diff_mode;
         let d_split = config.default_auto_split_hunks;
         let d_wrap = config.default_diff_wrap_lines;
         let d_ws = config.default_ignore_whitespace;
 
-        for path in config.recent_paths.iter().take(8) {
-            if path.exists() && GitReader::open(path).is_ok() && !opened_paths.contains(path) {
-                let path = path.clone();
+        let (candidates, allow_cwd_fallback) = resolve_startup_open_paths(
+            config.open_repo_paths.as_deref(),
+            &config.recent_paths,
+            config.active_repo_path.as_deref(),
+        );
+
+        for path in candidates {
+            if path.exists() && GitReader::open(&path).is_ok() && !opened_paths.contains(&path) {
                 opened_paths.push(path.clone());
                 open_repos.push(cx.new(|cx| {
                     let mut r = RepoState::new(path, cx);
@@ -53,24 +60,9 @@ impl AppState {
             }
         }
 
-        // 若上次激活的仓库不在上述列表中且仍然有效，也一并恢复
-        if let Some(last_active) = config.active_repo_path.as_ref() {
-            if !opened_paths.contains(last_active)
-                && last_active.exists()
-                && GitReader::open(last_active).is_ok()
-            {
-                opened_paths.push(last_active.clone());
-                let p = last_active.clone();
-                open_repos.push(cx.new(|cx| {
-                    let mut r = RepoState::new(p, cx);
-                    r.apply_default_diff_prefs(d_mode, d_split, d_wrap, d_ws, false, cx);
-                    r
-                }));
-            }
-        }
-
-        // 如果历史记录为空，检查当前工作目录是否为有效 Git 仓库
+        // 仅旧配置或首次使用未恢复到任何标签时回退检查当前目录；用户已明确全关标签时不自动补开 cwd
         if open_repos.is_empty()
+            && allow_cwd_fallback
             && let Ok(cwd) = std::env::current_dir()
             && let Ok(reader) = GitReader::open(&cwd)
         {
@@ -120,6 +112,7 @@ impl AppState {
             active_repo_index,
             active_repo_path,
             recent_paths: config.recent_paths,
+            open_repo_paths: opened_paths,
             recently_closed_repos: Vec::new(),
             recent_palette_commands: config.recent_palette_commands,
             auto_fetch_interval_minutes: config.auto_fetch_interval_minutes,
@@ -162,7 +155,7 @@ impl AppState {
             .position(|repo| repo.read(cx).repo_path == normalized)
         {
             self.active_repo_index = existing_idx;
-            self.active_repo_path = Some(normalized);
+            self.sync_active_repo_path(cx);
             self.persist_config();
             cx.notify();
             return Ok(());
@@ -179,7 +172,7 @@ impl AppState {
         });
         self.open_repos.push(entity);
         self.active_repo_index = self.open_repos.len() - 1;
-        self.active_repo_path = Some(normalized.clone());
+        self.sync_active_repo_path(cx);
 
         self.recent_paths.retain(|p| p != &normalized);
         self.recent_paths.insert(0, normalized);
@@ -191,6 +184,11 @@ impl AppState {
     }
 
     fn sync_active_repo_path(&mut self, cx: &App) {
+        self.open_repo_paths = self
+            .open_repos
+            .iter()
+            .map(|r| r.read(cx).repo_path.clone())
+            .collect();
         if self.open_repos.is_empty() {
             self.active_repo_index = 0;
             self.active_repo_path = None;
@@ -442,6 +440,7 @@ impl AppState {
             .map(|r| r.read(cx).repo_path.clone())
             .collect();
         self.recent_paths = merge_open_order_into_recent(&open_paths, &self.recent_paths, 12);
+        self.open_repo_paths = open_paths;
         self.persist_config();
         cx.notify();
     }
@@ -451,6 +450,7 @@ impl AppState {
         cfg.theme = self.theme;
         cfg.tab_position = self.tab_position;
         cfg.recent_paths = self.recent_paths.clone();
+        cfg.open_repo_paths = Some(self.open_repo_paths.clone());
         cfg.active_repo_path = self.active_repo_path.clone();
         cfg.auto_fetch_interval_minutes = self.auto_fetch_interval_minutes;
         cfg.default_diff_mode = self.default_diff_mode;
@@ -494,6 +494,38 @@ fn push_recently_closed_path(stack: &mut Vec<PathBuf>, path: PathBuf, limit: usi
     }
 }
 
+/// 计算启动时尝试恢复的候选仓库路径（去重保序，不含文件系统有效性检查）以及是否允许 cwd 兜底。
+/// - `open_repo_paths` 为 `Some`：精确恢复上次实际打开的标签路径（空列表代表已全部关闭，不额外补开其他仓库，也不回退 cwd）；
+/// - `open_repo_paths` 为 `None`（旧配置）：取最近历史前 8 个去重后追加未包含的激活仓库，并保留 cwd 兜底。
+fn resolve_startup_open_paths(
+    open_repo_paths: Option<&[PathBuf]>,
+    recent_paths: &[PathBuf],
+    active_repo_path: Option<&Path>,
+) -> (Vec<PathBuf>, bool) {
+    if let Some(open_paths) = open_repo_paths {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for p in open_paths {
+            if !candidates.contains(p) {
+                candidates.push(p.clone());
+            }
+        }
+        return (candidates, false);
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for p in recent_paths.iter().take(8) {
+        if !candidates.contains(p) {
+            candidates.push(p.clone());
+        }
+    }
+    if let Some(active) = active_repo_path
+        && !candidates.iter().any(|p| p == active)
+    {
+        candidates.push(active.to_path_buf());
+    }
+    (candidates, true)
+}
+
 /// 按 MRU 顺序记录命令 ID（最新执行置于下标 0，去重并限制长度）
 fn record_mru_id(list: &mut Vec<String>, id: &str, limit: usize) {
     let id = id.trim();
@@ -509,7 +541,86 @@ fn record_mru_id(list: &mut Vec<String>, id: &str, limit: usize) {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{merge_open_order_into_recent, push_recently_closed_path, record_mru_id};
+    use super::{
+        merge_open_order_into_recent, push_recently_closed_path, record_mru_id,
+        resolve_startup_open_paths,
+    };
+
+    #[test]
+    fn test_startup_open_paths_excludes_closed_repo() {
+        // 最近历史为 r3,r2,r1，用户关掉了 r2、r3 只留下 r1：重启只能恢复 r1
+        let recent = vec![
+            PathBuf::from("example/r3"),
+            PathBuf::from("example/r2"),
+            PathBuf::from("example/r1"),
+        ];
+        let open = vec![PathBuf::from("example/r1")];
+        let (candidates, allow_cwd) =
+            resolve_startup_open_paths(Some(&open), &recent, Some(&PathBuf::from("example/r1")));
+        assert_eq!(candidates, vec![PathBuf::from("example/r1")]);
+        assert!(!allow_cwd);
+    }
+
+    #[test]
+    fn test_startup_open_paths_explicit_empty_means_all_closed() {
+        // 用户把所有标签全叉光：重启不恢复任何历史仓库，也不能自动打开 cwd 里的仓库
+        let recent = vec![PathBuf::from("example/r1"), PathBuf::from("example/r2")];
+        let open: Vec<PathBuf> = Vec::new();
+        let (candidates, allow_cwd) = resolve_startup_open_paths(Some(&open), &recent, None);
+        assert!(candidates.is_empty());
+        assert!(!allow_cwd);
+    }
+
+    #[test]
+    fn test_startup_open_paths_explicit_preserves_current_tab_order_and_dedup() {
+        // 关闭 r1 后又重新打开（append 到末尾），顺序应跟随当前标签顺序而非最近历史顺序
+        let recent = vec![
+            PathBuf::from("example/r1"),
+            PathBuf::from("example/r3"),
+            PathBuf::from("example/r2"),
+        ];
+        let open = vec![
+            PathBuf::from("example/r2"),
+            PathBuf::from("example/r3"),
+            PathBuf::from("example/r1"),
+            PathBuf::from("example/r2"),
+        ];
+        let (candidates, allow_cwd) = resolve_startup_open_paths(Some(&open), &recent, None);
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("example/r2"),
+                PathBuf::from("example/r3"),
+                PathBuf::from("example/r1"),
+            ]
+        );
+        assert!(!allow_cwd);
+    }
+
+    #[test]
+    fn test_startup_open_paths_legacy_fallback_keeps_recent_and_active() {
+        // 旧配置无 open_repo_paths：维持原有「前 8 个最近历史 + 不在其中的激活仓库追加末尾」与 cwd 兜底
+        let recent: Vec<PathBuf> = (1..=10)
+            .map(|i| PathBuf::from(format!("example/r{i}")))
+            .collect();
+        let active = PathBuf::from("example/r10");
+        let (candidates, allow_cwd) = resolve_startup_open_paths(None, &recent, Some(&active));
+        let mut expected: Vec<PathBuf> = recent.iter().take(8).cloned().collect();
+        expected.push(active);
+        assert_eq!(candidates, expected);
+        assert!(allow_cwd);
+
+        // 旧配置含重复项时同样去重
+        let dup_recent = vec![PathBuf::from("example/r1"), PathBuf::from("example/r1")];
+        let (candidates, allow_cwd) = resolve_startup_open_paths(None, &dup_recent, None);
+        assert_eq!(candidates, vec![PathBuf::from("example/r1")]);
+        assert!(allow_cwd);
+
+        // 首次使用（既无标签列表也无历史）保留 cwd 兜底
+        let (candidates, allow_cwd) = resolve_startup_open_paths(None, &[], None);
+        assert!(candidates.is_empty());
+        assert!(allow_cwd);
+    }
 
     #[test]
     fn test_merge_open_order_into_recent_preserves_drag_order() {
