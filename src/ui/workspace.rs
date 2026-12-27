@@ -68,6 +68,8 @@ pub struct WorkspaceView {
     clone_name_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     branch_switcher_input: Entity<InputState>,
+    shortcuts_search_input: Entity<InputState>,
+    workspace_focus_handle: FocusHandle,
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
@@ -92,6 +94,7 @@ pub struct WorkspaceView {
     _clone_name_subscription: Subscription,
     _palette_input_subscription: Subscription,
     _branch_switcher_subscription: Subscription,
+    _shortcuts_search_subscription: Subscription,
     _merge_result_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
@@ -134,6 +137,9 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令、视图或仓库名称..."));
         let branch_switcher_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入分支名模糊搜索（回车检出）..."));
+        let shortcuts_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键（按键或功能说明）..."));
+        let workspace_focus_handle = cx.focus_handle();
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
@@ -376,6 +382,16 @@ impl WorkspaceView {
             }
         });
 
+        let shortcuts_search_sub = cx.subscribe(
+            &shortcuts_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| o.set_shortcuts_query(q, cx));
+                }
+            },
+        );
+
         let palette_sub = cx.subscribe_in(
             &palette_input,
             window,
@@ -468,6 +484,8 @@ impl WorkspaceView {
             clone_name_input,
             palette_input,
             branch_switcher_input,
+            shortcuts_search_input,
+            workspace_focus_handle,
             merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
@@ -492,6 +510,7 @@ impl WorkspaceView {
             _clone_name_subscription: clone_name_sub,
             _palette_input_subscription: palette_sub,
             _branch_switcher_subscription: branch_switcher_sub,
+            _shortcuts_search_subscription: shortcuts_search_sub,
             _merge_result_subscription: merge_result_sub,
             _repo_subscription: None,
         };
@@ -626,6 +645,25 @@ impl Render for WorkspaceView {
             });
         }
 
+        if self.overlay.read(cx).shortcuts_needs_focus {
+            self.overlay.update(cx, |o, _| o.shortcuts_needs_focus = false);
+            self.shortcuts_search_input.update(cx, |inp, cx| {
+                inp.set_value(String::new(), window, cx);
+                inp.focus_handle(cx).focus(window, cx);
+            });
+        }
+        if self.overlay.read(cx).shortcuts_needs_blur {
+            self.overlay.update(cx, |o, _| o.shortcuts_needs_blur = false);
+            if self
+                .shortcuts_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                self.workspace_focus_handle.focus(window, cx);
+            }
+        }
+
         let viewport = window.viewport_size();
         let vp_w: f32 = viewport.width.into();
         let vp_h: f32 = viewport.height.into();
@@ -728,7 +766,12 @@ impl Render for WorkspaceView {
         });
         let activity_log_el = render_activity_log_drawer(&self.overlay, cx);
         let settings_el = render_settings_dialog_overlay(&self.overlay, &self.app_state, cx);
-        let shortcuts_el = render_shortcuts_dialog_overlay(&self.overlay, cx);
+        let shortcuts_el = render_shortcuts_dialog_overlay(
+            &self.overlay,
+            &self.shortcuts_search_input,
+            viewport,
+            cx,
+        );
 
         let app_kb = self.app_state.clone();
         let app_for_drop = self.app_state.clone();
@@ -756,6 +799,7 @@ impl Render for WorkspaceView {
         let clone_name_kb = self.clone_name_input.clone();
         let palette_input_kb = self.palette_input.clone();
         let branch_switcher_kb = self.branch_switcher_input.clone();
+        let shortcuts_search_kb = self.shortcuts_search_input.clone();
 
         let recent_paths_for_welcome = self.app_state.read(cx).recent_paths.clone();
         let app_for_recent = self.app_state.clone();
@@ -771,6 +815,7 @@ impl Render for WorkspaceView {
 
         v_flex()
             .id("tine-workspace")
+            .track_focus(&self.workspace_focus_handle)
             .relative()
             .size_full()
             .bg(theme.background)
@@ -1171,25 +1216,32 @@ impl Render for WorkspaceView {
                     || branch_switcher_kb
                         .read(cx)
                         .focus_handle(cx)
+                        .is_focused(window)
+                    || shortcuts_search_kb
+                        .read(cx)
+                        .focus_handle(cx)
                         .is_focused(window);
                 if !any_input_focused {
                     match repo.read(cx).active_view {
-                        MainViewMode::History => {
-                            if key == "up" {
-                                repo.update(cx, |r, cx| r.step_selected_commit(-1, cx));
-                            } else if key == "down" {
-                                repo.update(cx, |r, cx| r.step_selected_commit(1, cx));
-                            }
-                        }
-                        MainViewMode::Changes => {
-                            if key == "up" {
-                                repo.update(cx, |r, cx| r.step_selected_wt_file(-1, cx));
-                            } else if key == "down" {
-                                repo.update(cx, |r, cx| r.step_selected_wt_file(1, cx));
-                            } else if key == "space" {
-                                repo.update(cx, |r, cx| r.toggle_stage_selected_wt_file(cx));
-                            }
-                        }
+                        MainViewMode::History => match key {
+                            "up" => repo.update(cx, |r, cx| r.step_selected_commit(-1, cx)),
+                            "down" => repo.update(cx, |r, cx| r.step_selected_commit(1, cx)),
+                            "pageup" => repo.update(cx, |r, cx| r.step_selected_commit(-15, cx)),
+                            "pagedown" => repo.update(cx, |r, cx| r.step_selected_commit(15, cx)),
+                            "home" => repo.update(cx, |r, cx| r.jump_selected_commit_edge(false, cx)),
+                            "end" => repo.update(cx, |r, cx| r.jump_selected_commit_edge(true, cx)),
+                            _ => {}
+                        },
+                        MainViewMode::Changes => match key {
+                            "up" => repo.update(cx, |r, cx| r.step_selected_wt_file(-1, cx)),
+                            "down" => repo.update(cx, |r, cx| r.step_selected_wt_file(1, cx)),
+                            "pageup" => repo.update(cx, |r, cx| r.step_selected_wt_file(-10, cx)),
+                            "pagedown" => repo.update(cx, |r, cx| r.step_selected_wt_file(10, cx)),
+                            "home" => repo.update(cx, |r, cx| r.jump_selected_wt_file_edge(false, cx)),
+                            "end" => repo.update(cx, |r, cx| r.jump_selected_wt_file_edge(true, cx)),
+                            "space" => repo.update(cx, |r, cx| r.toggle_stage_selected_wt_file(cx)),
+                            _ => {}
+                        },
                         MainViewMode::Stash
                         | MainViewMode::Reflog
                         | MainViewMode::FileInspector
@@ -1525,6 +1577,7 @@ impl Render for WorkspaceView {
                                 .into_any_element(),
                                 MainViewMode::FileInspector => render_file_inspector_view(
                                     &repo,
+                                    &self.overlay,
                                     &self.diff_search_input,
                                     cx,
                                 )

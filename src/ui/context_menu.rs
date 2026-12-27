@@ -5,7 +5,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::cli::remote_url_to_web_url;
+use crate::git::cli::{preferred_commit_web_url, remote_url_to_web_url};
 use crate::git::types::{BranchInfo, CompareTarget, FileInspectorMode};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
@@ -65,6 +65,7 @@ pub enum ContextMenuKind {
         path: String,
         commit_oid: String,
         in_file_tree: bool,
+        is_deleted: bool,
     },
     WorkingTreeItem {
         position: Point<Pixels>,
@@ -95,6 +96,15 @@ pub enum ContextMenuKind {
         path: String,
         url: Option<String>,
         initialized: bool,
+    },
+    BlameLine {
+        position: Point<Pixels>,
+        oid: String,
+        short_oid: String,
+        author: String,
+        date: String,
+        lineno: usize,
+        content: String,
     },
 }
 
@@ -208,6 +218,9 @@ pub struct UiOverlayState {
     pub show_activity_log: bool,
     pub activity_log_only_errors: bool,
     pub show_shortcuts: bool,
+    pub shortcuts_query: String,
+    pub shortcuts_needs_focus: bool,
+    pub shortcuts_needs_blur: bool,
     pub(crate) _remote_test_task: Option<Task<()>>,
 }
 
@@ -476,9 +489,15 @@ impl UiOverlayState {
     pub fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
         if self.show_shortcuts {
             self.show_shortcuts = false;
+            self.shortcuts_query.clear();
+            self.shortcuts_needs_focus = false;
+            self.shortcuts_needs_blur = true;
         } else {
             self.menu = None;
             self.show_shortcuts = true;
+            self.shortcuts_query.clear();
+            self.shortcuts_needs_focus = true;
+            self.shortcuts_needs_blur = false;
         }
         cx.notify();
     }
@@ -486,8 +505,16 @@ impl UiOverlayState {
     pub fn close_shortcuts(&mut self, cx: &mut Context<Self>) {
         if self.show_shortcuts {
             self.show_shortcuts = false;
+            self.shortcuts_query.clear();
+            self.shortcuts_needs_focus = false;
+            self.shortcuts_needs_blur = true;
             cx.notify();
         }
+    }
+
+    pub fn set_shortcuts_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.shortcuts_query = query;
+        cx.notify();
     }
 
     pub fn open_clone_dialog(
@@ -610,7 +637,12 @@ impl UiOverlayState {
             self.command_palette = None;
             self.branch_switcher = None;
             self.show_settings = false;
-            self.show_shortcuts = false;
+            if self.show_shortcuts {
+                self.show_shortcuts = false;
+                self.shortcuts_query.clear();
+                self.shortcuts_needs_focus = false;
+                self.shortcuts_needs_blur = true;
+            }
             self._remote_test_task = None;
             cx.notify();
         }
@@ -1558,6 +1590,51 @@ pub fn render_context_menu_overlay(
                 .into_any_element(),
             );
 
+            if let Some(web_url) = preferred_commit_web_url(&repo.read(cx).remote_urls, &oid) {
+                list.push(menu_divider(theme).into_any_element());
+                let (r_web, o_web, u_web) = (repo.clone(), overlay.clone(), web_url.clone());
+                list.push(
+                    menu_item(
+                        "ctx-commit-open-browser",
+                        "在浏览器中打开提交",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_web.update(cx, |s, cx| s.close_menu(cx));
+                            r_web.update(cx, |r, cx| {
+                                r.run_open_remote_in_browser(u_web.clone(), cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+                let (r_link, o_link, u_link) = (repo.clone(), overlay.clone(), web_url);
+                list.push(
+                    menu_item(
+                        "ctx-commit-copy-link",
+                        "复制提交链接",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_link.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(u_link.clone()));
+                            r_link.update(cx, |r, cx| {
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    "✓ 已复制提交链接到剪贴板",
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
             (position, list)
         }
         ContextMenuKind::BranchesHeader { position } => {
@@ -2142,6 +2219,25 @@ pub fn render_context_menu_overlay(
             );
             list.push(menu_divider(theme).into_any_element());
 
+            let (r_open_def, o_open_def, p_open_def) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-open-default",
+                    "用默认程序打开",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_open_def.update(cx, |s, cx| s.close_menu(cx));
+                        r_open_def.update(cx, |r, cx| {
+                            r.run_open_file_in_default_app(p_open_def.clone(), cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
             let (r_exp, o_exp, p_exp) = (repo.clone(), overlay.clone(), path.clone());
             list.push(
                 menu_item(
@@ -2166,6 +2262,7 @@ pub fn render_context_menu_overlay(
             path,
             commit_oid,
             in_file_tree,
+            is_deleted,
         } => {
             let mut list: Vec<AnyElement> = Vec::new();
             let repo_root = repo.read(cx).repo_path.clone();
@@ -2333,6 +2430,82 @@ pub fn render_context_menu_overlay(
                 .into_any_element(),
             );
 
+            list.push(menu_divider(theme).into_any_element());
+
+            // 复制该提交快照中的文件文本内容
+            let (r_cc, o_cc, oid_cc, p_cc) = (
+                repo.clone(),
+                overlay.clone(),
+                commit_oid.clone(),
+                path.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-cf-copy-content",
+                    if is_deleted {
+                        "复制删除前文件内容"
+                    } else {
+                        "复制文件内容"
+                    },
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cc.update(cx, |s, cx| s.close_menu(cx));
+                        r_cc.update(cx, |r, cx| {
+                            r.run_copy_commit_file_content(oid_cc.clone(), p_cc.clone(), cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            // 将该提交快照中的文件另存为（已删除文件自动读取删除前父提交版本）
+            let (r_sa, o_sa, oid_sa, p_sa) = (
+                repo.clone(),
+                overlay.clone(),
+                commit_oid.clone(),
+                path.clone(),
+            );
+            let suggested_name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            list.push(
+                menu_item(
+                    "ctx-cf-save-as",
+                    if is_deleted {
+                        "另存删除前版本..."
+                    } else {
+                        "另存为..."
+                    },
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_sa.update(cx, |s, cx| s.close_menu(cx));
+                        let repo_dir = r_sa.read(cx).repo_path.clone();
+                        let receiver = cx.prompt_for_new_path(&repo_dir, Some(&suggested_name));
+                        let repo_handle = r_sa.clone();
+                        let oid_save = oid_sa.clone();
+                        let path_save = p_sa.clone();
+                        cx.spawn(async move |cx| {
+                            if let Ok(Ok(Some(dest))) = receiver.await {
+                                let _ = repo_handle.update(cx, |r, cx| {
+                                    r.run_save_commit_file_as(
+                                        oid_save.clone(),
+                                        path_save.clone(),
+                                        dest,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    },
+                )
+                .into_any_element(),
+            );
+
             (position, list)
         }
         ContextMenuKind::WorkingTreeItem {
@@ -2347,6 +2520,27 @@ pub fn render_context_menu_overlay(
             let target_paths: Vec<String> = target_items.iter().map(|(p, _)| p.clone()).collect();
             let leaf_name = rel_path.rsplit('/').next().unwrap_or(&rel_path).to_string();
             let repo_root = repo.read(cx).repo_path.clone();
+
+            if !is_dir {
+                let (r_open, o_open, rp_open) = (repo.clone(), overlay.clone(), rel_path.clone());
+                list.push(
+                    menu_item(
+                        "ctx-wt-open-default",
+                        "用默认程序打开",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_open.update(cx, |s, cx| s.close_menu(cx));
+                            r_open.update(cx, |r, cx| {
+                                r.run_open_file_in_default_app(rp_open.clone(), cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
             // 在文件资源管理器中显示
             let (r_exp, o_exp, rp_exp) = (repo.clone(), overlay.clone(), rel_path.clone());
@@ -2973,6 +3167,147 @@ pub fn render_context_menu_overlay(
                     .into_any_element(),
                 );
             }
+            (position, list)
+        }
+        ContextMenuKind::BlameLine {
+            position,
+            oid,
+            short_oid,
+            author,
+            date,
+            lineno,
+            content,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let can_jump = !oid.is_empty() && !oid.starts_with("0000000");
+            if can_jump {
+                let (r_jmp, o_jmp, oid_jmp) = (repo.clone(), overlay.clone(), oid.clone());
+                list.push(
+                    menu_item(
+                        "ctx-blame-jump",
+                        format!("跳转到提交 {short_oid}"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_jmp.update(cx, |s, cx| s.close_menu(cx));
+                            r_jmp.update(cx, |r, cx| r.jump_to_oid(oid_jmp.clone(), cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+                list.push(menu_divider(theme).into_any_element());
+            }
+
+            if can_jump {
+                let (r_sha, o_sha, oid_cp, short_cp) = (
+                    repo.clone(),
+                    overlay.clone(),
+                    oid.clone(),
+                    short_oid.clone(),
+                );
+                list.push(
+                    menu_item(
+                        "ctx-blame-copy-sha",
+                        "复制完整 SHA",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_sha.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(oid_cp.clone()));
+                            r_sha.update(cx, |r, cx| {
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 已复制 SHA：{short_cp}"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            if !author.trim().is_empty() {
+                let (r_au, o_au, au_cp) = (repo.clone(), overlay.clone(), author.clone());
+                list.push(
+                    menu_item(
+                        "ctx-blame-copy-author",
+                        format!("复制作者（{author}）"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_au.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(au_cp.clone()));
+                            r_au.update(cx, |r, cx| {
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 已复制作者：{au_cp}"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            if !date.trim().is_empty() {
+                let (r_dt, o_dt, dt_cp) = (repo.clone(), overlay.clone(), date.clone());
+                list.push(
+                    menu_item(
+                        "ctx-blame-copy-date",
+                        format!("复制日期（{date}）"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_dt.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(dt_cp.clone()));
+                            r_dt.update(cx, |r, cx| {
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 已复制日期：{dt_cp}"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            let line_info = format!("{short_oid} | {author} | {date} | L{lineno}: {content}");
+            let (r_all, o_all) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-blame-copy-line",
+                    "复制该行完整信息",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_all.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(line_info.clone()));
+                        r_all.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制第 {lineno} 行 Blame 信息"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
             (position, list)
         }
     };

@@ -10,6 +10,7 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::git::cli::preferred_commit_web_url;
 use crate::git::types::{
     CommitDetail, DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind, FileInspectorMode,
     FilePreviewContent, ImageDiffData, ImageDiffMode, ImageSide, RefBadge, TreeDirEntry,
@@ -190,17 +191,22 @@ fn render_details_tab(
                         })
                         .child(
                             h_flex()
+                                .w_full()
+                                .flex_wrap()
                                 .items_center()
-                                .gap(px(10.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .w(px(64.0))
+                                        .flex_none()
                                         .text_size(px(11.5))
                                         .text_color(theme.muted_foreground)
                                         .child("SHA"),
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(theme.mono_font_family.clone())
                                         .text_size(px(12.5))
                                         .text_color(theme.foreground)
@@ -224,6 +230,47 @@ fn render_details_tab(
                                                 );
                                             });
                                         }),
+                                )
+                                .when_some(
+                                    preferred_commit_web_url(&repo.read(cx).remote_urls, &detail.oid),
+                                    |row, web_url| {
+                                        let url_open = web_url.clone();
+                                        let url_copy = web_url;
+                                        let repo_open = repo.clone();
+                                        let repo_copy_link = repo.clone();
+                                        row.child(
+                                            Button::new("btn-open-commit-browser")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("浏览器打开")
+                                                .on_click(move |_, _, cx| {
+                                                    repo_open.update(cx, |r, cx| {
+                                                        r.run_open_remote_in_browser(
+                                                            url_open.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("btn-copy-commit-link")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("复制链接")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(url_copy.clone()),
+                                                    );
+                                                    repo_copy_link.update(cx, |r, cx| {
+                                                        r.show_feedback(
+                                                            StatusBannerKind::Success,
+                                                            "✓ 已复制提交链接到剪贴板",
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    },
                                 ),
                         )
                         .child(
@@ -352,6 +399,7 @@ fn render_details_tab(
                     let overlay_ctx = overlay.clone();
                     let ctx_path = f.path.clone();
                     let ctx_oid = detail.oid.clone();
+                    let ctx_is_deleted = f.kind == FileChangeKind::Deleted;
                     h_flex()
                         .id(("detail-file-row", idx))
                         .w_full()
@@ -377,6 +425,7 @@ fn render_details_tab(
                                         path,
                                         commit_oid: oid,
                                         in_file_tree: false,
+                                        is_deleted: ctx_is_deleted,
                                     },
                                     cx,
                                 );
@@ -1751,6 +1800,7 @@ fn render_file_tree_tab(
                                                         path,
                                                         commit_oid: oid,
                                                         in_file_tree: true,
+                                                        is_deleted: false,
                                                     },
                                                     cx,
                                                 );
@@ -2140,6 +2190,7 @@ pub fn render_diff_view(
                                 let overlay_ctx = overlay.clone();
                                 let ctx_path = f.path.clone();
                                 let ctx_oid = d.oid.clone();
+                                let ctx_is_deleted = f.kind == FileChangeKind::Deleted;
                                 h_flex()
                                     .id(("diff-file-item", idx))
                                     .w_full()
@@ -2171,6 +2222,7 @@ pub fn render_diff_view(
                                                     path,
                                                     commit_oid: oid,
                                                     in_file_tree: false,
+                                                    is_deleted: ctx_is_deleted,
                                                 },
                                                 cx,
                                             );

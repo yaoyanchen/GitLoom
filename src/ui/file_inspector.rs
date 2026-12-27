@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use crate::git::types::{DiffViewMode, FileChangeKind, FileInspectorMode};
 use crate::state::repo_state::RepoState;
+use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
 use crate::ui::diff_view::{
     DiffRenderOptions, render_diff_controls, render_image_diff, render_split_diff_with_options,
     render_unified_diff_with_options,
@@ -69,6 +70,7 @@ fn status_badge_style(kind: FileChangeKind, is_dark: bool) -> (&'static str, Hsl
 /// 渲染「文件历史 / Git Blame」检查器主视图
 pub fn render_file_inspector_view(
     repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
     diff_search_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
@@ -449,16 +451,47 @@ pub fn render_file_inspector_view(
                             let oid_jump = bl.oid.clone();
                             let can_jump = !bl.oid.is_empty() && !bl.oid.starts_with("0000000");
                             let repo_jump = repo.clone();
+                            let ov_ctx = overlay.clone();
+                            let oid_ctx = bl.oid.clone();
+                            let short_ctx = bl.short_oid.clone();
+                            let author_ctx = bl.author.clone();
+                            let date_ctx = format_short_date(bl.timestamp);
+                            let lineno_ctx = bl.lineno;
+                            let content_ctx = bl.content.clone();
+                            let row_hover_bg = if is_dark {
+                                rgba(0x33415544)
+                            } else {
+                                rgba(0xE2E8F066)
+                            };
 
                             h_flex()
                                 .id(("blame-line", idx))
                                 .w_full()
+                                .hover(move |h| h.bg(row_hover_bg))
+                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                    cx.stop_propagation();
+                                    ov_ctx.update(cx, |o, cx| {
+                                        o.open_menu(
+                                            ContextMenuKind::BlameLine {
+                                                position: event.position,
+                                                oid: oid_ctx.clone(),
+                                                short_oid: short_ctx.clone(),
+                                                author: author_ctx.clone(),
+                                                date: date_ctx.clone(),
+                                                lineno: lineno_ctx,
+                                                content: content_ctx.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })
                                 .when(bl.is_group_start && idx > 0, |row| {
                                     row.border_t_1().border_color(group_border)
                                 })
                                 .child(
-                                    // 左侧 Blame 归属槽：短 SHA（点击跳转提交）+ 作者 + 日期
+                                    // 左侧 Blame 归属槽：短 SHA + 作者 + 日期（点击归属槽任意行均可跳转提交，避免误触右侧代码区）
                                     h_flex()
+                                        .id(("blame-gutter", idx))
                                         .w(px(236.0))
                                         .flex_none()
                                         .px(px(8.0))
@@ -467,9 +500,15 @@ pub fn render_file_inspector_view(
                                         .bg(gutter_bg)
                                         .border_r_1()
                                         .border_color(theme.border)
+                                        .when(can_jump, |el| {
+                                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                                repo_jump.update(cx, |r, cx| {
+                                                    r.jump_to_oid(oid_jump.clone(), cx);
+                                                });
+                                            })
+                                        })
                                         .child(if bl.is_group_start {
                                             div()
-                                                .id(("blame-sha", idx))
                                                 .w(px(56.0))
                                                 .flex_none()
                                                 .text_size(px(11.0))
@@ -477,15 +516,6 @@ pub fn render_file_inspector_view(
                                                     sha_color.into()
                                                 } else {
                                                     theme.muted_foreground
-                                                })
-                                                .when(can_jump, |el| {
-                                                    el.cursor_pointer().on_click(
-                                                        move |_, _, cx| {
-                                                            repo_jump.update(cx, |r, cx| {
-                                                                r.jump_to_oid(oid_jump.clone(), cx);
-                                                            });
-                                                        },
-                                                    )
                                                 })
                                                 .child(bl.short_oid.clone())
                                                 .into_any_element()

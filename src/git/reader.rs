@@ -22,6 +22,49 @@ use crate::git::types::{
 /// 基于 git2 (libgit2) 的只读仓库访问器
 ///
 /// 每次查询均可在后台线程独立打开或使用，避免阻塞 GPUI 主渲染线程。
+/// 将提交快照原始字节解码为可安全复制到剪贴板的文本。
+/// 支持无 BOM / 带 BOM 的 UTF-8 以及带 BOM 的 UTF-16LE / UTF-16BE；
+/// 对包含 NUL 的二进制内容或非 UTF-8 本地编码（如 GBK）返回明确中文错误，避免静默乱码。
+pub fn decode_bytes_for_clipboard(bytes: &[u8]) -> Result<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(ToOwned::to_owned)
+            .map_err(|_| anyhow::anyhow!("文件包含无效的 UTF-8 字节序列，为避免乱码已取消复制；请改用「另存为...」"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            anyhow::bail!("UTF-16LE 文件字节长度异常，无法解码为文本");
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|_| anyhow::anyhow!("UTF-16LE 文件包含非法代理项，无法解码为文本"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 {
+            anyhow::bail!("UTF-16BE 文件字节长度异常，无法解码为文本");
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|_| anyhow::anyhow!("UTF-16BE 文件包含非法代理项，无法解码为文本"));
+    }
+    if bytes.contains(&0) {
+        anyhow::bail!("该文件为二进制文件，无法复制文本内容");
+    }
+    std::str::from_utf8(bytes)
+        .map(ToOwned::to_owned)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "该文件不是 UTF-8 / UTF-16 编码（可能为 GBK 等本地编码），为避免乱码已取消复制；请改用「另存为...」"
+            )
+        })
+}
+
 pub struct GitReader {
     repo_path: PathBuf,
     repo: Repository,
@@ -987,6 +1030,48 @@ impl GitReader {
         Ok((children_map, expanded_dirs))
     }
 
+    /// 读取指定提交中单个文件的完整原始字节（供「复制内容 / 另存为」使用）。
+    /// 若该文件在当前提交中被删除，自动回退读取首个父提交中的删除前快照；
+    /// 若传入 `max_bytes`，在分配字节前先按 `blob.size()` 做大小上限预检。
+    pub fn read_commit_file_bytes(
+        &self,
+        commit_oid: &str,
+        file_path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        let oid = Oid::from_str(commit_oid)
+            .with_context(|| format!("无效的 Commit Hash: {commit_oid}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let entry = match tree.get_path(Path::new(file_path)) {
+            Ok(e) => e,
+            Err(_) => {
+                if let Ok(parent) = commit.parent(0)
+                    && let Ok(parent_tree) = parent.tree()
+                    && let Ok(parent_entry) = parent_tree.get_path(Path::new(file_path))
+                {
+                    parent_entry
+                } else {
+                    anyhow::bail!("该提交及其父提交中均找不到文件: {file_path}");
+                }
+            }
+        };
+        let obj = entry.to_object(&self.repo)?;
+        let Some(blob) = obj.as_blob() else {
+            anyhow::bail!("目标路径不是文件内容: {file_path}");
+        };
+        if let Some(limit) = max_bytes
+            && blob.size() > limit
+        {
+            let size_mb = blob.size() as f64 / (1024.0 * 1024.0);
+            let limit_mb = limit as f64 / (1024.0 * 1024.0);
+            anyhow::bail!(
+                "文件过大（{size_mb:.1} MB），超过复制上限（{limit_mb:.0} MB），请改用「另存为...」"
+            );
+        }
+        Ok(blob.content().to_vec())
+    }
+
     /// 读取指定提交中单个文件的内容预览（自动检测二进制并限制大文件预览大小）
     pub fn load_blob_preview(
         &self,
@@ -1838,6 +1923,67 @@ mod tests {
         // 继续完成合并提交
         cli::merge_continue(&dir).unwrap();
         assert_eq!(reader.operation_state(), RepoOperationState::None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decode_bytes_for_clipboard_encodings_and_binary() {
+        assert_eq!(decode_bytes_for_clipboard("你好 Tine".as_bytes()).unwrap(), "你好 Tine");
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("带 BOM 的中文".as_bytes());
+        assert_eq!(decode_bytes_for_clipboard(&utf8_bom).unwrap(), "带 BOM 的中文");
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in "你好A".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_bytes_for_clipboard(&utf16_le).unwrap(), "你好A");
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in "你好B".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_bytes_for_clipboard(&utf16_be).unwrap(), "你好B");
+
+        let gbk_bytes = vec![0xC4, 0xE3, 0xBA, 0xC3];
+        let gbk_err = decode_bytes_for_clipboard(&gbk_bytes).unwrap_err().to_string();
+        assert!(gbk_err.contains("UTF-8"));
+
+        let mut late_nul = vec![b'a'; 9000];
+        late_nul.push(0);
+        let bin_err = decode_bytes_for_clipboard(&late_nul).unwrap_err().to_string();
+        assert!(bin_err.contains("二进制"));
+    }
+
+    #[test]
+    fn test_read_commit_file_bytes_normal_deleted_limit_and_dir() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("read_commit_file_bytes");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/hello.txt"), "hello snapshot").unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "add file"]).unwrap();
+        let add_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        fs::remove_file(dir.join("sub/hello.txt")).unwrap();
+        cli::run_git(&dir, &["add", "-A"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "delete file"]).unwrap();
+        let del_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let bytes = reader.read_commit_file_bytes(&add_oid, "sub/hello.txt", None).unwrap();
+        assert_eq!(bytes, b"hello snapshot");
+        assert!(reader.read_commit_file_bytes(&add_oid, "sub/hello.txt", Some(4)).is_err());
+        assert!(reader.read_commit_file_bytes(&add_oid, "sub", None).is_err());
+        let recovered = reader.read_commit_file_bytes(&del_oid, "sub/hello.txt", None).unwrap();
+        assert_eq!(recovered, b"hello snapshot");
+        assert!(reader.read_commit_file_bytes(&del_oid, "missing.txt", None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

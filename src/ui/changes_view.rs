@@ -146,6 +146,55 @@ fn build_flat_list(entries: &[WorkingTreeFile]) -> Vec<FlatTreeRow> {
         .collect()
 }
 
+/// 按当前视图模式（树状/列表）、过滤关键字和目录折叠状态生成可见工作区文件的视觉顺序，
+/// 供本地更改列表的键盘导航（↑/↓/PageUp/PageDown/Home/End）与渲染顺序保持严格一致。
+pub(crate) fn visible_wt_file_order(
+    conflicted: &[WorkingTreeFile],
+    unstaged: &[WorkingTreeFile],
+    staged: &[WorkingTreeFile],
+    filter_query: &str,
+    flat_mode: bool,
+    collapsed_dirs: &HashSet<String>,
+) -> Vec<(String, bool)> {
+    let q = filter_query.trim().to_lowercase();
+    let filter_slice = |src: &[WorkingTreeFile]| -> Vec<WorkingTreeFile> {
+        if q.is_empty() {
+            src.to_vec()
+        } else {
+            src.iter()
+                .filter(|f| f.path.to_lowercase().contains(&q))
+                .cloned()
+                .collect()
+        }
+    };
+
+    let mut out = Vec::new();
+    for f in filter_slice(conflicted) {
+        out.push((f.path, false));
+    }
+
+    let collect_section = |entries: &[WorkingTreeFile],
+                           section_key: &str,
+                           is_staged: bool,
+                           out: &mut Vec<(String, bool)>| {
+        let filtered = filter_slice(entries);
+        let rows = if flat_mode {
+            build_flat_list(&filtered)
+        } else {
+            build_flat_tree(&filtered, section_key, collapsed_dirs)
+        };
+        for row in rows {
+            if let FlatTreeRow::File { entry, .. } = row {
+                out.push((entry.path, is_staged));
+            }
+        }
+    };
+
+    collect_section(unstaged, "wt-u", false, &mut out);
+    collect_section(staged, "wt-s", true, &mut out);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tree_section(
     section_id: &'static str,
@@ -162,6 +211,7 @@ fn render_tree_section(
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.is_dark();
+    let is_flat_mode = repo.read(cx).changes_flat_mode;
     let has_items = !rows.is_empty();
     let repo_all = repo.clone();
     let folder_color = if is_dark {
@@ -381,7 +431,7 @@ fn render_tree_section(
                                 entry,
                                 depth,
                             } => {
-                                let indent = if parent_hint.is_some() {
+                                let indent = if is_flat_mode {
                                     px(6.0)
                                 } else {
                                     px((depth as f32) * 14.0 + 16.0)
@@ -1429,4 +1479,89 @@ pub fn render_changes_view(
                 .child(left_column),
         )
         .child(resizable_panel().child(right_pane))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::visible_wt_file_order;
+    use crate::git::types::{FileChangeKind, WorkingTreeFile};
+
+    fn wt(path: &str, kind: FileChangeKind) -> WorkingTreeFile {
+        WorkingTreeFile {
+            path: path.to_string(),
+            kind: Some(kind),
+        }
+    }
+
+    #[test]
+    fn test_visible_wt_file_order_tree_dir_first_collapsed_and_filter() {
+        let conflicted = vec![wt("conflict.rs", FileChangeKind::Conflicted)];
+        let unstaged = vec![
+            wt("a.txt", FileChangeKind::Modified),
+            wt("b/c.txt", FileChangeKind::Modified),
+            wt("hidden_dir/x.rs", FileChangeKind::Untracked),
+        ];
+        let staged = vec![wt("staged.rs", FileChangeKind::Added)];
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert("wt-u/hidden_dir".to_string());
+
+        // 树状模式：目录优先（b/c.txt 在 a.txt 之前），且折叠目录 hidden_dir 内文件不可见
+        let tree_order = visible_wt_file_order(
+            &conflicted,
+            &unstaged,
+            &staged,
+            "",
+            false,
+            &collapsed,
+        );
+        assert_eq!(
+            tree_order,
+            vec![
+                ("conflict.rs".to_string(), false),
+                ("b/c.txt".to_string(), false),
+                ("a.txt".to_string(), false),
+                ("staged.rs".to_string(), true),
+            ]
+        );
+
+        // 扁平列表模式：按路径字典序且不受目录折叠影响
+        let flat_order = visible_wt_file_order(
+            &conflicted,
+            &unstaged,
+            &staged,
+            "",
+            true,
+            &collapsed,
+        );
+        assert_eq!(
+            flat_order,
+            vec![
+                ("conflict.rs".to_string(), false),
+                ("a.txt".to_string(), false),
+                ("b/c.txt".to_string(), false),
+                ("hidden_dir/x.rs".to_string(), false),
+                ("staged.rs".to_string(), true),
+            ]
+        );
+
+        // 过滤关键字生效
+        let filtered = visible_wt_file_order(
+            &conflicted,
+            &unstaged,
+            &staged,
+            ".rs",
+            false,
+            &collapsed,
+        );
+        assert_eq!(
+            filtered,
+            vec![
+                ("conflict.rs".to_string(), false),
+                ("staged.rs".to_string(), true),
+            ]
+        );
+    }
 }

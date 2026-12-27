@@ -602,6 +602,50 @@ pub fn reveal_in_explorer(repo_path: &Path, rel_path: &str) -> Result<String> {
     Ok(format!("已在资源管理器中打开 {}", full_path.display()))
 }
 
+/// 通过 Windows 原生 `ShellExecuteW` 直接打开本地文件或 HTTP(S) 链接，完全绕过 `cmd.exe` 避免元字符注入
+#[cfg(target_os = "windows")]
+fn shell_execute_open(target: &str) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res <= 32 {
+        bail!("系统调用 ShellExecuteW 失败（错误码 {res}）");
+    }
+    Ok(())
+}
+
 /// 使用系统默认关联程序打开仓库工作区中的指定文件
 pub fn open_file_in_default_app(repo_path: &Path, rel_path: &str) -> Result<String> {
     let full_path_text = explorer_full_path(repo_path, rel_path);
@@ -611,10 +655,7 @@ pub fn open_file_in_default_app(repo_path: &Path, rel_path: &str) -> Result<Stri
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", &full_path_text]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        shell_execute_open(&full_path_text)
             .with_context(|| format!("使用默认程序打开文件失败：{rel_path}"))?;
     }
     Ok(format!("已打开文件 {rel_path}"))
@@ -643,9 +684,7 @@ pub fn open_url_in_browser(url: &str) -> Result<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]).creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn().with_context(|| format!("在浏览器中打开 {url} 失败"))?;
+        shell_execute_open(url).with_context(|| format!("在浏览器中打开 {url} 失败"))?;
     }
     Ok(format!("已在浏览器中打开 {url}"))
 }
@@ -1204,7 +1243,13 @@ pub fn remote_url_to_web_url(url: &str) -> Option<String> {
     }
     if let Some(rest) = u.strip_prefix("git@") {
         let (host, path) = rest.split_once(':')?;
-        let cleaned = path.trim_start_matches('/').strip_suffix(".git").unwrap_or(path.trim_start_matches('/'));
+        if host.eq_ignore_ascii_case("ssh.dev.azure.com") {
+            return None;
+        }
+        let cleaned = path
+            .trim_start_matches('/')
+            .strip_suffix(".git")
+            .unwrap_or(path.trim_start_matches('/'));
         if !host.is_empty() && !cleaned.is_empty() {
             return Some(format!("https://{host}/{cleaned}"));
         }
@@ -1213,11 +1258,57 @@ pub fn remote_url_to_web_url(url: &str) -> Option<String> {
     if let Some(rest) = u.strip_prefix("ssh://") {
         let without_user = rest.split('@').next_back().unwrap_or(rest);
         let cleaned = without_user.strip_suffix(".git").unwrap_or(without_user);
-        if cleaned.contains('/') {
-            return Some(format!("https://{cleaned}"));
+        if let Some((host_port, path)) = cleaned.split_once('/') {
+            let host = host_port.split(':').next().unwrap_or(host_port);
+            if host.eq_ignore_ascii_case("ssh.dev.azure.com") {
+                return None;
+            }
+            if !host.is_empty() && !path.is_empty() {
+                return Some(format!("https://{host}/{path}"));
+            }
         }
     }
     None
+}
+
+/// 根据远程 URL 与提交哈希拼接各托管平台（GitHub / GitLab / Gitea / Bitbucket 等）的网页提交链接
+pub fn remote_commit_web_url(url: &str, oid: &str) -> Option<String> {
+    let oid = oid.trim();
+    if oid.is_empty() {
+        return None;
+    }
+    let web = remote_url_to_web_url(url)?;
+    let base = web.trim_end_matches('/');
+    let host = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or(base)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.contains("bitbucket") {
+        Some(format!("{base}/commits/{oid}"))
+    } else {
+        Some(format!("{base}/commit/{oid}"))
+    }
+}
+
+/// 从仓库远端地址映射中优先选择 `origin`（其次 `upstream` 或首个有效远端）拼接提交网页链接
+pub fn preferred_commit_web_url(
+    remote_urls: &std::collections::BTreeMap<String, String>,
+    oid: &str,
+) -> Option<String> {
+    for preferred in ["origin", "upstream"] {
+        if let Some(url) = remote_urls.get(preferred)
+            && let Some(link) = remote_commit_web_url(url, oid)
+        {
+            return Some(link);
+        }
+    }
+    remote_urls
+        .values()
+        .find_map(|url| remote_commit_web_url(url, oid))
 }
 
 /// 在 HTTPS 与 SSH（SCP 风格 `git@host:owner/repo.git`）协议间一键互转
@@ -1540,6 +1631,45 @@ mod tests {
         let ssh_url = "git@example.com:owner/repo.git";
         assert_eq!(super::remote_url_to_web_url(ssh_url).as_deref(), Some(https_url));
         assert_eq!(super::remote_url_to_web_url(https_git).as_deref(), Some(https_url));
+        let expected_commit = format!("{https_url}/commit/abc1234");
+        assert_eq!(
+            super::remote_commit_web_url(ssh_url, "abc1234").as_deref(),
+            Some(expected_commit.as_str())
+        );
+        assert_eq!(
+            super::remote_commit_web_url(https_git, "abc1234").as_deref(),
+            Some(expected_commit.as_str())
+        );
+        let bb_ssh = "git@bitbucket.local:owner/repo.git";
+        let bb_expected = concat!("https://", "bitbucket.local", "/owner/repo/commits/abc1234");
+        assert_eq!(
+            super::remote_commit_web_url(bb_ssh, "abc1234").as_deref(),
+            Some(bb_expected)
+        );
+        let ssh_with_port = "ssh://git@example.com:2222/owner/repo.git";
+        assert_eq!(
+            super::remote_commit_web_url(ssh_with_port, "abc1234").as_deref(),
+            Some(expected_commit.as_str())
+        );
+        assert_eq!(
+            super::remote_commit_web_url("git@ssh.dev.azure.com:v3/org/proj/repo", "abc1234"),
+            None
+        );
+        assert_eq!(super::remote_commit_web_url(ssh_url, "  "), None);
+        let mut remotes = std::collections::BTreeMap::new();
+        remotes.insert("backup".to_string(), bb_ssh.to_string());
+        remotes.insert("upstream".to_string(), ssh_url.to_string());
+        let expected_preferred = format!("{https_url}/commit/deadbeef");
+        assert_eq!(
+            super::preferred_commit_web_url(&remotes, "deadbeef").as_deref(),
+            Some(expected_preferred.as_str())
+        );
+        remotes.insert("origin".to_string(), bb_ssh.to_string());
+        let bb_deadbeef = concat!("https://", "bitbucket.local", "/owner/repo/commits/deadbeef");
+        assert_eq!(
+            super::preferred_commit_web_url(&remotes, "deadbeef").as_deref(),
+            Some(bb_deadbeef)
+        );
         assert_eq!(
             super::toggle_remote_url_protocol(https_url),
             Some((ssh_url.to_string(), "SSH"))

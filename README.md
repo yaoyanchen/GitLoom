@@ -98,6 +98,9 @@ cargo test               # 运行单元测试
 | `Ctrl + Tab / Shift+Tab` | 切换下一个 / 上一个仓库标签页 |
 | `Ctrl + O` | 打开本地 Git 仓库 |
 | `Ctrl + W` | 关闭当前仓库标签页 |
+| `↑ / ↓` | 在提交历史或本地更改中上下切换条目 |
+| `PageUp / PageDown` | 在提交历史或本地更改中快速翻页切换 |
+| `Home / End / Ctrl + Home / End` | 跳转到提交历史或本地更改列表首条 / 末条 |
 | `F5 / Ctrl + R` | 刷新当前仓库状态 |
 | `Ctrl + Shift + F` | 打开抓取（Fetch）弹窗 |
 | `Ctrl + Shift + L` | 打开拉取（Pull）弹窗 |
@@ -107,7 +110,7 @@ cargo test               # 运行单元测试
 | `Ctrl + Shift + B` | 新建分支 |
 | `Ctrl + Shift + G` | 新建标签 |
 | `Ctrl + Enter` | 在提交输入框中快速提交 |
-| `F1 / Ctrl + /` | 打开或关闭快捷键速查 |
+| `F1 / Ctrl + /` | 打开或关闭快捷键速查（支持关键词搜索过滤） |
 | `Esc` | 关闭当前弹窗 / 菜单，或清空聚焦中的搜索框 |
 
 ## 配置与缓存

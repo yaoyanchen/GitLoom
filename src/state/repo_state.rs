@@ -791,6 +791,34 @@ impl RepoState {
         }
     }
 
+    /// 跳转到提交列表首条（Home）或末条（End）并自动滚动到可见区
+    pub fn jump_selected_commit_edge(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        if self.filtered_indices.is_empty() {
+            return;
+        }
+        let target_pos = if to_end {
+            self.filtered_indices.len() - 1
+        } else {
+            0
+        };
+        if let Some(oid) = self
+            .filtered_indices
+            .get(target_pos)
+            .and_then(|&idx| self.commits.get(idx))
+            .map(|c| c.oid.clone())
+        {
+            self.list_scroll_handle.scroll_to_item(
+                target_pos,
+                if to_end {
+                    ScrollStrategy::Bottom
+                } else {
+                    ScrollStrategy::Top
+                },
+            );
+            self.select_commit(oid, cx);
+        }
+    }
+
     /// 选中工作区文件并在后台加载其 Diff
     pub fn select_working_tree_file(
         &mut self,
@@ -1062,6 +1090,97 @@ impl RepoState {
             Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),
             Err(err) => self.show_feedback(StatusBannerKind::Error, format!("{err}"), cx),
         }
+    }
+
+    /// 读取指定提交中某文件的完整文本内容并复制到剪贴板（大小上限与编码解码均在后台线程完成）
+    pub fn run_copy_commit_file_content(
+        &mut self,
+        commit_oid: String,
+        file_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        const MAX_CLIPBOARD_COPY_BYTES: usize = 4 * 1024 * 1024;
+        let repo_path = self.repo_path.clone();
+        let oid_bg = commit_oid.clone();
+        let path_bg = file_path.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let reader = GitReader::open(&repo_path)?;
+            let bytes = reader.read_commit_file_bytes(
+                &oid_bg,
+                &path_bg,
+                Some(MAX_CLIPBOARD_COPY_BYTES),
+            )?;
+            crate::git::reader::decode_bytes_for_clipboard(&bytes)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |state, cx| match res {
+                Ok(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    state.show_feedback(
+                        StatusBannerKind::Success,
+                        format!("✓ 已复制文件内容：{file_path}"),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    state.show_feedback(StatusBannerKind::Error, format!("复制内容失败：{err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 将指定提交中某文件的快照另存为到本地磁盘路径（先写临时文件再原子替换，避免半截写入）
+    pub fn run_save_commit_file_as(
+        &mut self,
+        commit_oid: String,
+        file_path: String,
+        dest_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_path = self.repo_path.clone();
+        let oid_bg = commit_oid.clone();
+        let path_bg = file_path.clone();
+        let dest_bg = dest_path.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let reader = GitReader::open(&repo_path)?;
+            let bytes = reader.read_commit_file_bytes(&oid_bg, &path_bg, None)?;
+            let tmp_name = format!(
+                ".{}.tine_tmp_{}",
+                dest_bg
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("export"),
+                std::process::id()
+            );
+            let tmp_path = dest_bg.with_file_name(tmp_name);
+            if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(anyhow::anyhow!("写入临时文件失败（{}）：{e}", tmp_path.display()));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &dest_bg) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(anyhow::anyhow!("保存目标文件失败（{}）：{e}", dest_bg.display()));
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |state, cx| match res {
+                Ok(()) => {
+                    state.show_feedback(
+                        StatusBannerKind::Success,
+                        format!("✓ 已另存为：{}", dest_path.display()),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    state.show_feedback(StatusBannerKind::Error, format!("另存为失败：{err}"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 切换到提交详情的「文件树」标签并定位预览指定文件
@@ -1350,26 +1469,21 @@ impl RepoState {
         cx.notify();
     }
 
-    /// 本地更改视图下使用 ↑ / ↓ 键盘切换选中文件（自动遵循文件过滤条件）
+    /// 获取与当前渲染顺序严格一致的可见本地更改文件列表（尊重树状/列表模式、折叠目录与过滤关键字）
+    fn filtered_wt_file_list(&self) -> Vec<(String, bool)> {
+        crate::ui::changes_view::visible_wt_file_order(
+            &self.working_tree.conflicted,
+            &self.working_tree.unstaged,
+            &self.working_tree.staged,
+            &self.changes_filter,
+            self.changes_flat_mode,
+            &self.collapsed_groups,
+        )
+    }
+
+    /// 本地更改视图下使用 ↑ / ↓ / PageUp / PageDown 键盘切换选中文件（自动遵循文件过滤条件）
     pub fn step_selected_wt_file(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let q = self.changes_filter.trim().to_lowercase();
-        let matches = |p: &str| q.is_empty() || p.to_lowercase().contains(&q);
-        let mut items: Vec<(String, bool)> = Vec::new();
-        for f in &self.working_tree.conflicted {
-            if matches(&f.path) {
-                items.push((f.path.clone(), false));
-            }
-        }
-        for f in &self.working_tree.unstaged {
-            if matches(&f.path) {
-                items.push((f.path.clone(), false));
-            }
-        }
-        for f in &self.working_tree.staged {
-            if matches(&f.path) {
-                items.push((f.path.clone(), true));
-            }
-        }
+        let items = self.filtered_wt_file_list();
         if items.is_empty() {
             return;
         }
@@ -1382,6 +1496,17 @@ impl RepoState {
             None => 0,
         };
         let (path, staged) = items[next_idx].clone();
+        self.select_working_tree_file(path, staged, cx);
+    }
+
+    /// 本地更改视图下跳转到首条（Home）或末条（End）文件
+    pub fn jump_selected_wt_file_edge(&mut self, to_end: bool, cx: &mut Context<Self>) {
+        let items = self.filtered_wt_file_list();
+        if items.is_empty() {
+            return;
+        }
+        let target_idx = if to_end { items.len() - 1 } else { 0 };
+        let (path, staged) = items[target_idx].clone();
         self.select_working_tree_file(path, staged, cx);
     }
 
