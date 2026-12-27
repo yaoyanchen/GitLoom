@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -195,8 +196,33 @@ pub struct RepoState {
     pub selected_file_history_diff: Option<DiffFile>,
     pub is_loading_file_history: bool,
     pub is_loading_file_history_diff: bool,
-    pub file_blame_lines: Vec<BlameLine>,
+    pub file_blame_lines: Arc<Vec<BlameLine>>,
+    /// Blame 有效提交时间范围 `(min_ts, max_ts)`，用于年龄热力色条计算
+    pub file_blame_ts_range: (i64, i64),
     pub is_loading_file_blame: bool,
+    /// Blame 当前查看的文件路径（穿透跨重命名层级时与文件历史目标 `file_inspector_path` 隔离）
+    pub blame_view_path: Option<String>,
+    /// Blame 当前查看的基准提交（`None` 表示工作区）
+    pub blame_view_rev: Option<String>,
+    /// Blame 虚拟列表滚动句柄
+    pub blame_scroll_handle: UniformListScrollHandle,
+    /// 当前选中的 Blame 行号（1-based）与提交 OID（用于同提交高亮及底部摘要预览）
+    pub selected_blame_lineno: Option<usize>,
+    pub selected_blame_oid: Option<String>,
+    /// 穿透历史栈：`(文件路径, 提交 OID, 返回该层时的行号)`，支持返回上一层 Blame
+    pub blame_rev_stack: Vec<(String, Option<String>, Option<usize>)>,
+    /// 是否忽略空白变更（`git blame -w`）
+    pub blame_ignore_whitespace: bool,
+    /// Blame 页内搜索关键词（回车支持 `:行号` / `#行号` 跳转指定行）
+    pub blame_search_query: String,
+    /// 命中的行索引（0-based，按行号升序）
+    pub blame_search_matches: Vec<usize>,
+    /// 当前高亮的命中项下标
+    pub blame_search_active_index: usize,
+    /// 加载完成后自动滚动到的行号（1-based）
+    pending_blame_scroll_line: Option<usize>,
+    /// Blame 异步加载代次，用于拦截旧任务的迟到回调
+    blame_load_gen: u64,
     // ---- 第二阶段 2B：双提交 / 双分支差异对比 ----
     pub compare_pin: Option<CompareTarget>,
     pub compare_detail: Option<CompareDetail>,
@@ -332,8 +358,21 @@ impl RepoState {
             selected_file_history_diff: None,
             is_loading_file_history: false,
             is_loading_file_history_diff: false,
-            file_blame_lines: Vec::new(),
+            file_blame_lines: Arc::new(Vec::new()),
+            file_blame_ts_range: (0, 0),
             is_loading_file_blame: false,
+            blame_view_path: None,
+            blame_view_rev: None,
+            blame_scroll_handle: UniformListScrollHandle::new(),
+            selected_blame_lineno: None,
+            selected_blame_oid: None,
+            blame_rev_stack: Vec::new(),
+            blame_ignore_whitespace: false,
+            blame_search_query: String::new(),
+            blame_search_matches: Vec::new(),
+            blame_search_active_index: 0,
+            pending_blame_scroll_line: None,
+            blame_load_gen: 0,
             compare_pin: None,
             compare_detail: None,
             selected_compare_file_index: 0,
@@ -2944,17 +2983,38 @@ impl RepoState {
         let norm = path.replace('\\', "/");
         let same_target = self.file_inspector_path.as_deref() == Some(norm.as_str())
             && self.file_inspector_rev == rev_oid;
+        let blame_view_changed = self.blame_view_path.as_deref() != Some(norm.as_str())
+            || self.blame_view_rev != rev_oid;
         self.file_inspector_path = Some(norm.clone());
         self.file_inspector_rev = rev_oid.clone();
         self.file_inspector_mode = mode;
         self.active_view = MainViewMode::FileInspector;
 
         if !same_target {
+            // 切换检查器目标时取消并复位在途任务与加载标志，避免旧回调提前返回后标志永久卡住
+            self._file_history_task = None;
+            self.is_loading_file_history = false;
+            self._file_history_diff_task = None;
+            self.is_loading_file_history_diff = false;
             self.file_history_entries.clear();
             self.selected_file_history_oid = None;
             self.selected_file_history_diff = None;
-            self.file_blame_lines.clear();
         }
+        if !same_target || blame_view_changed {
+            self._file_blame_task = None;
+            self.is_loading_file_blame = false;
+            self.blame_load_gen = self.blame_load_gen.wrapping_add(1);
+            self.file_blame_lines = Arc::new(Vec::new());
+            self.file_blame_ts_range = (0, 0);
+            self.selected_blame_lineno = None;
+            self.selected_blame_oid = None;
+            self.blame_rev_stack.clear();
+            self.blame_search_matches.clear();
+            self.blame_search_active_index = 0;
+            self.pending_blame_scroll_line = None;
+        }
+        self.blame_view_path = Some(norm.clone());
+        self.blame_view_rev = rev_oid.clone();
         match mode {
             FileInspectorMode::History => {
                 if !same_target || self.file_history_entries.is_empty() {
@@ -2962,7 +3022,7 @@ impl RepoState {
                 }
             }
             FileInspectorMode::Blame => {
-                if !same_target || self.file_blame_lines.is_empty() {
+                if self.file_blame_lines.is_empty() && !self.is_loading_file_blame {
                     self.load_file_blame_async(norm, rev_oid, cx);
                 }
             }
@@ -2984,8 +3044,9 @@ impl RepoState {
                 }
                 FileInspectorMode::Blame => {
                     if self.file_blame_lines.is_empty() && !self.is_loading_file_blame {
-                        let rev = self.file_inspector_rev.clone();
-                        self.load_file_blame_async(path, rev, cx);
+                        let rev = self.blame_view_rev.clone();
+                        let view_path = self.blame_view_path.clone().unwrap_or(path);
+                        self.load_file_blame_async(view_path, rev, cx);
                     }
                 }
             }
@@ -3083,26 +3144,59 @@ impl RepoState {
         rev_oid: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.blame_load_gen = self.blame_load_gen.wrapping_add(1);
+        let this_gen = self.blame_load_gen;
         self.is_loading_file_blame = true;
         let repo_path = self.repo_path.clone();
         let target_path = path.clone();
+        let target_rev = rev_oid.clone();
+        let ignore_ws = self.blame_ignore_whitespace;
         let bg = cx.background_executor().clone();
         self._file_blame_task = Some(cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
-                    let reader = GitReader::open(&repo_path)?;
-                    reader.load_file_blame(&target_path, rev_oid.as_deref())
+                    cli::blame_file_porcelain(
+                        &repo_path,
+                        &target_path,
+                        target_rev.as_deref(),
+                        ignore_ws,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                if state.file_inspector_path.as_deref() != Some(path.as_str()) {
+                if state.blame_load_gen != this_gen
+                    || state.blame_view_path.as_deref() != Some(path.as_str())
+                    || state.blame_view_rev != rev_oid
+                    || state.blame_ignore_whitespace != ignore_ws
+                {
                     return;
                 }
                 state.is_loading_file_blame = false;
                 match result {
-                    Ok(lines) => state.file_blame_lines = lines,
+                    Ok(lines) => {
+                        state.file_blame_ts_range = compute_blame_ts_range(&lines);
+                        state.file_blame_lines = Arc::new(lines);
+                        state.recompute_blame_search_matches();
+                        let pending_line = state.pending_blame_scroll_line.take();
+                        if let Some(row_idx) = pending_line
+                            .and_then(|line| blame_target_row_index(&state.file_blame_lines, line))
+                        {
+                            state.apply_blame_row_scroll(row_idx);
+                        } else if pending_line.is_none()
+                            && parse_blame_line_jump(&state.blame_search_query).is_none()
+                            && let Some(&row_idx) = state
+                                .blame_search_matches
+                                .get(state.blame_search_active_index)
+                        {
+                            state.apply_blame_row_scroll(row_idx);
+                        }
+                    }
                     Err(err) => {
-                        state.file_blame_lines.clear();
+                        state.pending_blame_scroll_line = None;
+                        state.file_blame_lines = Arc::new(Vec::new());
+                        state.file_blame_ts_range = (0, 0);
+                        state.blame_search_matches.clear();
+                        state.blame_search_active_index = 0;
                         state.show_feedback(
                             StatusBannerKind::Error,
                             format!("加载 Git Blame 失败：{err}"),
@@ -3113,6 +3207,151 @@ impl RepoState {
                 cx.notify();
             });
         }));
+    }
+
+    /// 选中某一行 Blame，用于同提交联动高亮及底部提交摘要预览
+    pub fn select_blame_line(&mut self, lineno: usize, oid: String, cx: &mut Context<Self>) {
+        self.selected_blame_lineno = Some(lineno);
+        self.selected_blame_oid = Some(oid);
+        cx.notify();
+    }
+
+    fn select_blame_row_index(&mut self, row_idx: usize) {
+        if let Some(bl) = self.file_blame_lines.get(row_idx) {
+            self.selected_blame_lineno = Some(bl.lineno);
+            self.selected_blame_oid = Some(bl.oid.clone());
+        }
+    }
+
+    fn apply_blame_row_scroll(&mut self, row_idx: usize) {
+        self.select_blame_row_index(row_idx);
+        self.blame_scroll_handle
+            .scroll_to_item(row_idx, ScrollStrategy::Center);
+    }
+
+    /// 穿透到指定提交的父提交继续逐行追溯（支持跨重命名原路径并压入历史栈）
+    ///
+    /// `return_lineno` 为当前层返回时需恢复的行号；`target_lineno` 为父提交版本中的目标锚点行号。
+    pub fn blame_previous_commit(
+        &mut self,
+        prev_oid: String,
+        prev_path: Option<String>,
+        return_lineno: usize,
+        target_lineno: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cur_path) = self
+            .blame_view_path
+            .clone()
+            .or_else(|| self.file_inspector_path.clone())
+        else {
+            return;
+        };
+        let cur_rev = self
+            .blame_view_rev
+            .clone()
+            .or_else(|| self.file_inspector_rev.clone());
+        let (next_path, next_rev, pending_line) = push_blame_penetration(
+            &mut self.blame_rev_stack,
+            &cur_path,
+            cur_rev.as_deref(),
+            &prev_oid,
+            prev_path,
+            return_lineno,
+            target_lineno,
+        );
+        self.blame_view_path = Some(next_path.clone());
+        self.blame_view_rev = next_rev.clone();
+        self.file_inspector_mode = FileInspectorMode::Blame;
+        self.selected_blame_lineno = None;
+        self.selected_blame_oid = None;
+        self.blame_search_matches.clear();
+        self.blame_search_active_index = 0;
+        self.pending_blame_scroll_line = pending_line;
+        self.load_file_blame_async(next_path, next_rev, cx);
+        cx.notify();
+    }
+
+    /// 返回上一层 Blame 穿透版本
+    pub fn blame_navigate_back(&mut self, cx: &mut Context<Self>) {
+        let Some((prev_path, prev_rev, anchor_lineno)) = self.blame_rev_stack.pop() else {
+            return;
+        };
+        self.blame_view_path = Some(prev_path.clone());
+        self.blame_view_rev = prev_rev.clone();
+        self.file_inspector_mode = FileInspectorMode::Blame;
+        self.selected_blame_lineno = None;
+        self.selected_blame_oid = None;
+        self.blame_search_matches.clear();
+        self.blame_search_active_index = 0;
+        self.pending_blame_scroll_line = anchor_lineno;
+        self.load_file_blame_async(prev_path, prev_rev, cx);
+        cx.notify();
+    }
+
+    /// 切换是否忽略空白变更（`git blame -w`）并重新计算 Blame
+    pub fn toggle_blame_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.blame_ignore_whitespace = !self.blame_ignore_whitespace;
+        if let Some(path) = self.blame_view_path.clone() {
+            let rev = self.blame_view_rev.clone();
+            self.pending_blame_scroll_line = self.selected_blame_lineno;
+            self.load_file_blame_async(path, rev, cx);
+        }
+        cx.notify();
+    }
+
+    /// 更新 Blame 页内搜索关键词（普通关键词即时匹配；`:行号` / `#行号` 在回车时跳转）
+    pub fn set_blame_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.blame_search_query = query;
+        if parse_blame_line_jump(&self.blame_search_query).is_some() {
+            // 仅记录指令，回车时再跳转，避免输入 `:120` 过程中连续跳到第 1、12 行
+            self.blame_search_matches.clear();
+            self.blame_search_active_index = 0;
+        } else {
+            self.recompute_blame_search_matches();
+            self.blame_search_active_index = 0;
+            if let Some(&first_row) = self.blame_search_matches.first() {
+                self.apply_blame_row_scroll(first_row);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 在 Blame 搜索命中项间前后跳转；若当前为 `:行号` / `#行号` 指令则跳转到指定行
+    pub fn step_blame_search_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(lineno) = parse_blame_line_jump(&self.blame_search_query) {
+            if let Some(row_idx) = blame_target_row_index(&self.file_blame_lines, lineno) {
+                self.apply_blame_row_scroll(row_idx);
+                cx.notify();
+            } else {
+                // 数据尚未加载完成时挂起跳转，待加载完成后执行
+                self.pending_blame_scroll_line = Some(lineno);
+            }
+            return;
+        }
+        let total = self.blame_search_matches.len();
+        if total == 0 {
+            return;
+        }
+        if forward {
+            self.blame_search_active_index = (self.blame_search_active_index + 1) % total;
+        } else {
+            self.blame_search_active_index = (self.blame_search_active_index + total - 1) % total;
+        }
+        if let Some(&row_idx) = self.blame_search_matches.get(self.blame_search_active_index) {
+            self.apply_blame_row_scroll(row_idx);
+        }
+        cx.notify();
+    }
+
+    fn recompute_blame_search_matches(&mut self) {
+        self.blame_search_matches = compute_blame_search_matches(
+            self.file_blame_lines.as_slice(),
+            &self.blame_search_query,
+        );
+        if self.blame_search_active_index >= self.blame_search_matches.len() {
+            self.blame_search_active_index = 0;
+        }
     }
 
     // =========================================================================
@@ -3753,6 +3992,91 @@ fn compute_repo_fingerprint(repo_path: &std::path::Path) -> Option<String> {
     ))
 }
 
+/// 解析 `:123` / `#123` 形式的行号跳转指令；非正整数后缀（如 `::new`、`#include`）按普通搜索词处理
+pub(crate) fn parse_blame_line_jump(query: &str) -> Option<usize> {
+    let trimmed = query.trim();
+    let rest = trimmed
+        .strip_prefix(':')
+        .or_else(|| trimmed.strip_prefix('#'))?
+        .trim();
+    rest.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// 计算 Blame 搜索命中的行索引（0-based，按行号严格升序，供渲染侧二分查找）
+fn compute_blame_search_matches(lines: &[BlameLine], query: &str) -> Vec<usize> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || parse_blame_line_jump(trimmed).is_some() {
+        return Vec::new();
+    }
+    let needle = trimmed.to_lowercase();
+    let mut matches = Vec::new();
+    for (idx, bl) in lines.iter().enumerate() {
+        if bl.content.to_lowercase().contains(&needle)
+            || bl.author.to_lowercase().contains(&needle)
+            || bl.short_oid.to_lowercase().contains(&needle)
+            || bl.summary.to_lowercase().contains(&needle)
+        {
+            matches.push(idx);
+        }
+    }
+    matches
+}
+
+/// 计算 Blame 已提交行的有效时间范围（排除未提交行与非正时间戳）
+fn compute_blame_ts_range(lines: &[BlameLine]) -> (i64, i64) {
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    for bl in lines {
+        if !bl.is_uncommitted && bl.timestamp > 0 {
+            min_ts = min_ts.min(bl.timestamp);
+            max_ts = max_ts.max(bl.timestamp);
+        }
+    }
+    if min_ts <= max_ts {
+        (min_ts, max_ts)
+    } else {
+        (0, 0)
+    }
+}
+
+/// 将目标行号（1-based）映射为列表行下标，超出范围时收敛到首尾有效行；空列表返回 None
+fn blame_target_row_index(lines: &[BlameLine], lineno: usize) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lineno.saturating_sub(1).min(lines.len() - 1))
+}
+
+fn resolve_blame_previous_path(prev_path: Option<String>, cur_path: &str) -> String {
+    prev_path
+        .map(|p| p.replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| cur_path.to_string())
+}
+
+/// 压入当前 Blame 层级并计算穿透目标：返回 `(新路径, 新提交, 父级锚点行号)`，栈中保存本层返回行号
+fn push_blame_penetration(
+    stack: &mut Vec<(String, Option<String>, Option<usize>)>,
+    cur_path: &str,
+    cur_rev: Option<&str>,
+    prev_oid: &str,
+    prev_path: Option<String>,
+    return_lineno: usize,
+    target_lineno: usize,
+) -> (String, Option<String>, Option<usize>) {
+    stack.push((
+        cur_path.to_string(),
+        cur_rev.map(str::to_string),
+        (return_lineno > 0).then_some(return_lineno),
+    ));
+    let next_path = resolve_blame_previous_path(prev_path, cur_path);
+    (
+        next_path,
+        Some(prev_oid.to_string()),
+        (target_lineno > 0).then_some(target_lineno),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4266,5 +4590,135 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn blame_row(
+        lineno: usize,
+        oid: &str,
+        content: &str,
+        author: &str,
+        summary: &str,
+        timestamp: i64,
+        is_uncommitted: bool,
+    ) -> crate::git::types::BlameLine {
+        crate::git::types::BlameLine {
+            lineno,
+            orig_lineno: lineno,
+            oid: oid.to_string(),
+            short_oid: if is_uncommitted {
+                "未提交".to_string()
+            } else {
+                oid.chars().take(7).collect()
+            },
+            is_uncommitted,
+            author: author.to_string(),
+            timestamp,
+            date_str: String::new(),
+            summary: summary.to_string(),
+            previous_oid: None,
+            previous_path: None,
+            content: content.to_string(),
+            is_group_start: true,
+        }
+    }
+
+    #[test]
+    fn test_parse_blame_line_jump_only_positive_line_directives() {
+        assert_eq!(super::parse_blame_line_jump(":120"), Some(120));
+        assert_eq!(super::parse_blame_line_jump(" #42 "), Some(42));
+        assert_eq!(super::parse_blame_line_jump(" : 33 "), Some(33));
+
+        for q in ["::new", "#include", "#[derive", ":0", "#0", ":abc", "", "普通关键词", ":1a"] {
+            assert_eq!(super::parse_blame_line_jump(q), None, "不应误判为行号指令: {q}");
+        }
+    }
+
+    #[test]
+    fn test_compute_blame_search_matches_symbols_and_sorted_indices() {
+        let lines = vec![
+            blame_row(1, "1111111aaaa", "#include <stdio.h>", "Alice", "init", 100, false),
+            blame_row(2, "2222222bbbb", "let v = Foo::new();", "Bob", "feat: ctor", 200, false),
+            blame_row(3, "0000000000000000000000000000000000000000", "    // indented", "本地未提交", "", 300, true),
+            blame_row(4, "3333333cccc", "fn alice() {}", "Carol", "tweak Alice", 400, false),
+        ];
+
+        // 以 # / : 开头但非行号指令的关键词必须走普通子串搜索
+        assert_eq!(super::compute_blame_search_matches(&lines, "#include"), vec![0]);
+        assert_eq!(super::compute_blame_search_matches(&lines, "::new"), vec![1]);
+        assert_eq!(super::compute_blame_search_matches(&lines, ":new"), vec![1]);
+
+        // 行号跳转指令本身不作为文本匹配
+        assert!(super::compute_blame_search_matches(&lines, ":1").is_empty());
+        assert!(super::compute_blame_search_matches(&lines, "  ").is_empty());
+
+        // 多字段命中（author + content + summary）且结果下标严格递增，供渲染侧二分查找
+        let hits = super::compute_blame_search_matches(&lines, "ALICE");
+        assert_eq!(hits, vec![0, 3]);
+        assert!(hits.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(super::compute_blame_search_matches(&lines, "3333333"), vec![3]);
+    }
+
+    #[test]
+    fn test_blame_ts_range_and_target_row_ignore_uncommitted() {
+        let lines = vec![
+            blame_row(1, "1111111aaaa", "a", "A", "s", 1000, false),
+            blame_row(2, "0000000000000000000000000000000000000000", "u", "本地未提交", "", 9999, true),
+            blame_row(3, "2222222bbbb", "b", "B", "s", 2000, false),
+            // 前 7 位全零但非全零的真实提交 OID 不应被误排除
+            blame_row(4, "0000000abcdef123456789012345678901234", "c", "C", "s", 1500, false),
+        ];
+        assert_eq!(super::compute_blame_ts_range(&lines), (1000, 2000));
+        assert_eq!(super::compute_blame_ts_range(&lines[1..2]), (0, 0));
+        assert_eq!(super::compute_blame_ts_range(&[]), (0, 0));
+
+        assert_eq!(super::blame_target_row_index(&lines, 1), Some(0));
+        assert_eq!(super::blame_target_row_index(&lines, 2), Some(1));
+        assert_eq!(super::blame_target_row_index(&lines, 999), Some(3));
+        assert_eq!(super::blame_target_row_index(&lines, 0), Some(0));
+        assert_eq!(super::blame_target_row_index(&[], 1), None);
+    }
+
+    #[test]
+    fn test_push_blame_penetration_preserves_independent_return_and_target_anchors() {
+        let mut stack = Vec::new();
+        let (p1, r1, scroll1) = super::push_blame_penetration(
+            &mut stack,
+            "new.rs",
+            Some("rev-head"),
+            "parent-1",
+            Some("old\\name.rs".to_string()),
+            50,
+            12,
+        );
+        assert_eq!(p1, "old/name.rs");
+        assert_eq!(r1.as_deref(), Some("parent-1"));
+        assert_eq!(scroll1, Some(12));
+
+        let (p2, r2, scroll2) = super::push_blame_penetration(
+            &mut stack,
+            &p1,
+            r1.as_deref(),
+            "parent-2",
+            None,
+            8,
+            0,
+        );
+        assert_eq!(p2, "old/name.rs");
+        assert_eq!(r2.as_deref(), Some("parent-2"));
+        assert_eq!(scroll2, None);
+
+        // 返回栈顶：回到第二层并恢复第二层选中行 8（不是父级目标行）
+        let top = stack.pop().unwrap();
+        assert_eq!(top, (p1.clone(), r1.clone(), Some(8)));
+        // 再返回一层：回到最初层级并恢复行 50
+        let root = stack.pop().unwrap();
+        assert_eq!(root, ("new.rs".to_string(), Some("rev-head".to_string()), Some(50)));
+        assert!(stack.is_empty());
+
+        assert_eq!(
+            super::resolve_blame_previous_path(Some(String::new()), "fallback.rs"),
+            "fallback.rs"
+        );
+        assert_eq!(super::resolve_blame_previous_path(None, "fallback.rs"), "fallback.rs");
     }
 }

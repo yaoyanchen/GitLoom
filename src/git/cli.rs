@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use chrono::Local;
+use chrono::{DateTime, Local};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -1802,6 +1802,167 @@ pub fn worktree_prune(repo_path: &Path) -> Result<String> {
     run_git(repo_path, &["worktree", "prune"])
 }
 
+/// 格式化 Blame 行短日期（YYYY-MM-DD），加载时一次性预计算避免渲染热路径重复分配
+fn format_blame_date(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    DateTime::from_timestamp(ts, 0)
+        .map(|utc| {
+            let local: DateTime<Local> = utc.with_timezone(&Local);
+            local.format("%Y-%m-%d").to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 解析 `git blame --porcelain` 输出为结构化逐行追溯列表
+pub fn parse_blame_porcelain(raw: &str) -> Vec<crate::git::types::BlameLine> {
+    #[derive(Clone, Default)]
+    struct CommitMeta {
+        author: String,
+        timestamp: i64,
+        date_str: String,
+        summary: String,
+        previous_oid: Option<String>,
+        previous_path: Option<String>,
+        is_boundary: bool,
+    }
+
+    let mut meta_cache: HashMap<String, CommitMeta> = HashMap::new();
+    let mut lines: Vec<crate::git::types::BlameLine> = Vec::new();
+    let mut prev_line_oid: Option<String> = None;
+
+    let mut cur_oid = String::new();
+    let mut cur_orig_lineno: usize = 0;
+    let mut cur_lineno: usize = 0;
+
+    for raw_line in raw.lines() {
+        if let Some(code) = raw_line.strip_prefix('\t') {
+            if cur_oid.is_empty() {
+                continue;
+            }
+            let is_uncommitted = cur_oid.chars().all(|c| c == '0');
+            let short_oid = if is_uncommitted {
+                "未提交".to_string()
+            } else {
+                cur_oid.chars().take(7).collect()
+            };
+            let meta = meta_cache.get(&cur_oid).cloned().unwrap_or_default();
+            let lineno = if cur_lineno > 0 {
+                cur_lineno
+            } else {
+                lines.len() + 1
+            };
+            let orig_lineno = if cur_orig_lineno > 0 {
+                cur_orig_lineno
+            } else {
+                lineno
+            };
+            let is_group_start = prev_line_oid.as_deref() != Some(cur_oid.as_str());
+            prev_line_oid = Some(cur_oid.clone());
+            // 未提交行与 boundary 边界提交不提供「穿透上一版」，避免伪 previous 指向后继提交
+            let (previous_oid, previous_path) = if is_uncommitted || meta.is_boundary {
+                (None, None)
+            } else {
+                (meta.previous_oid, meta.previous_path)
+            };
+            lines.push(crate::git::types::BlameLine {
+                lineno,
+                orig_lineno,
+                oid: cur_oid.clone(),
+                short_oid,
+                is_uncommitted,
+                author: if is_uncommitted {
+                    "本地未提交".to_string()
+                } else {
+                    meta.author
+                },
+                timestamp: meta.timestamp,
+                date_str: meta.date_str,
+                summary: if is_uncommitted {
+                    String::new()
+                } else {
+                    meta.summary
+                },
+                previous_oid,
+                previous_path,
+                content: code.strip_suffix('\r').unwrap_or(code).to_string(),
+                is_group_start,
+            });
+            cur_oid.clear();
+            cur_orig_lineno = 0;
+            cur_lineno = 0;
+            continue;
+        }
+
+        if cur_oid.is_empty() {
+            let mut parts = raw_line.split_whitespace();
+            if let (Some(oid), Some(orig_ln), Some(final_ln)) =
+                (parts.next(), parts.next(), parts.next())
+                && (oid.len() == 40 || oid.len() == 64)
+                && oid.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(orig_lineno) = orig_ln.parse::<usize>()
+                && let Ok(final_lineno) = final_ln.parse::<usize>()
+            {
+                cur_oid = oid.to_string();
+                cur_orig_lineno = orig_lineno;
+                cur_lineno = final_lineno;
+                meta_cache.entry(cur_oid.clone()).or_default();
+            }
+            continue;
+        }
+
+        if let Some(meta) = meta_cache.get_mut(&cur_oid) {
+            if let Some(v) = raw_line.strip_prefix("author ") {
+                meta.author = v.to_string();
+            } else if let Some(v) = raw_line.strip_prefix("author-time ")
+                && let Ok(ts) = v.trim().parse::<i64>()
+            {
+                meta.timestamp = ts;
+                meta.date_str = format_blame_date(ts);
+            } else if let Some(v) = raw_line.strip_prefix("summary ") {
+                meta.summary = v.to_string();
+            } else if let Some(v) = raw_line.strip_prefix("previous ")
+                && let Some((prev_oid, prev_path)) = v.split_once(' ')
+            {
+                meta.previous_oid = Some(prev_oid.to_string());
+                meta.previous_path = Some(prev_path.to_string());
+            } else if raw_line == "boundary" {
+                meta.is_boundary = true;
+            }
+        }
+    }
+
+    lines
+}
+
+/// 使用原生 `git blame --porcelain` 计算逐行追溯（比 libgit2 更快，且包含提交摘要与父提交信息）
+pub fn blame_file_porcelain(
+    repo_path: &Path,
+    file_path: &str,
+    rev_oid: Option<&str>,
+    ignore_whitespace: bool,
+) -> Result<Vec<crate::git::types::BlameLine>> {
+    let norm = file_path.replace('\\', "/");
+    let mut args: Vec<&str> = vec!["blame", "--porcelain"];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    if let Some(rev) = rev_oid.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(rev);
+    }
+    args.push("--");
+    args.push(&norm);
+
+    let out = run_git_quiet(repo_path, &args)
+        .with_context(|| format!("无法计算文件 Blame：{norm}"))?;
+    // 原生 blame 会把二进制文件按字节当文本输出；含 NUL 时按二进制处理并返回空列表
+    if out.as_bytes().contains(&0) {
+        return Ok(Vec::new());
+    }
+    Ok(parse_blame_porcelain(&out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2248,6 +2409,150 @@ mod tests {
             "参数校验失败时不应在磁盘创建父目录：{}",
             base.display()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_blame_porcelain_and_previous_tracking() {
+        let sample = concat!(
+            "1111111111111111111111111111111111111111 1 1 2\n",
+            "author Alice\n",
+            "author-time 1700000000\n",
+            "summary feat: initial logic\n",
+            "previous 00000000000000000000000000000000000000aa old name.rs\n",
+            "filename new name.rs\n",
+            "\tfn main() {\n",
+            "1111111111111111111111111111111111111111 2 2\n",
+            "\t    println!(\"hi\");\n",
+            "0000000000000000000000000000000000000000 3 3 1\n",
+            "author Not Committed Yet\n",
+            "author-time 1700000100\n",
+            "summary Version of new name.rs from index\n",
+            "filename new name.rs\n",
+            "\t}\n"
+        );
+        let parsed = super::parse_blame_porcelain(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].lineno, 1);
+        assert_eq!(parsed[0].short_oid, "1111111");
+        assert_eq!(parsed[0].author, "Alice");
+        assert_eq!(parsed[0].summary, "feat: initial logic");
+        assert_eq!(
+            parsed[0].previous_oid.as_deref(),
+            Some("00000000000000000000000000000000000000aa")
+        );
+        assert_eq!(parsed[0].previous_path.as_deref(), Some("old name.rs"));
+        assert!(parsed[0].is_group_start);
+        assert!(!parsed[0].date_str.is_empty());
+        assert_eq!(parsed[0].content, "fn main() {");
+
+        // 第二行复用同一提交缓存元数据且 is_group_start 为 false
+        assert_eq!(parsed[1].author, "Alice");
+        assert_eq!(parsed[1].summary, "feat: initial logic");
+        assert!(!parsed[1].is_group_start);
+        assert_eq!(parsed[1].content, "    println!(\"hi\");");
+
+        // 第三行为未提交更改
+        assert_eq!(parsed[2].short_oid, "未提交");
+        assert!(parsed[2].is_group_start);
+    }
+
+    #[test]
+    fn test_parse_blame_porcelain_uncommitted_boundary_and_sha256() {
+        let sha256_oid = "a".repeat(64);
+        let sample = format!(
+            "{sha256_oid} 5 1 1\n\
+             author Bob\n\
+             author-time 1700000000\n\
+             summary sha256 commit\n\
+             filename 中文 文件.rs\n\
+             \t内容行\n\
+             bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 8 2 1\n\
+             author Boundary Author\n\
+             author-time 1700000000\n\
+             summary boundary commit\n\
+             previous cccccccccccccccccccccccccccccccccccccccc parent.rs\n\
+             boundary\n\
+             filename old parent.rs\n\
+             \t\n\
+             0000000000000000000000000000000000000000 1 3 1\n\
+             author Not Committed Yet\n\
+             author-time 1700000100\n\
+             summary Version of 中文 文件.rs from 中文 文件.rs\n\
+             previous dddddddddddddddddddddddddddddddddddddddd 中文 文件.rs\n\
+             filename 中文 文件.rs\n\
+             \t本地修改\n"
+        );
+        let parsed = super::parse_blame_porcelain(&sample);
+        assert_eq!(parsed.len(), 3);
+
+        // 64 位 SHA-256 OID 应被识别，短 SHA 仍取前 7 位
+        assert_eq!(parsed[0].oid, sha256_oid);
+        assert_eq!(parsed[0].short_oid, "aaaaaaa");
+        assert_eq!(parsed[0].orig_lineno, 5);
+        assert!(!parsed[0].is_uncommitted);
+        assert_eq!(parsed[0].author, "Bob");
+        assert_eq!(parsed[0].content, "内容行");
+
+        // 边界提交不提供「穿透上一版」，空行内容保持为空字符串
+        assert!(parsed[1].previous_oid.is_none());
+        assert!(parsed[1].previous_path.is_none());
+        assert_eq!(parsed[1].content, "");
+
+        // 未提交行使用中文归属文案，且不暴露 git 内部英文占位摘要与伪 previous
+        assert_eq!(parsed[2].short_oid, "未提交");
+        assert!(parsed[2].is_uncommitted);
+        assert_eq!(parsed[2].author, "本地未提交");
+        assert!(parsed[2].summary.is_empty());
+        assert!(parsed[2].previous_oid.is_none());
+        assert!(parsed[2].previous_path.is_none());
+        assert_eq!(parsed[2].lineno, 3);
+        assert_eq!(parsed[2].content, "本地修改");
+    }
+
+    #[test]
+    fn test_blame_file_porcelain_real_git_and_binary_guard() {
+        let base = std::env::temp_dir().join(format!("tine_blame_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        super::init_repo(&repo_dir).unwrap();
+        super::run_git(&repo_dir, &["config", "user.name", "Tester"]).unwrap();
+        super::run_git(&repo_dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        super::run_git(&repo_dir, &["config", "core.autocrlf", "false"]).unwrap();
+
+        let rel = "dir 子/中文 文件.rs";
+        let abs = repo_dir.join("dir 子").join("中文 文件.rs");
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(repo_dir.join("bin.dat"), b"\x00\x01\xffbin\nline\n").unwrap();
+        super::stage_all(&repo_dir).unwrap();
+        super::run_git(&repo_dir, &["commit", "-m", "init"]).unwrap();
+        let head_oid = super::run_git(&repo_dir, &["rev-parse", "HEAD"]).unwrap();
+        let head_oid = head_oid.trim().to_string();
+
+        // 工作区未提交修改：rev 为 None 时包含未提交行
+        std::fs::write(&abs, "one\ntwo\nthree local\n").unwrap();
+        let wt_blame = super::blame_file_porcelain(&repo_dir, rel, None, false).unwrap();
+        assert_eq!(wt_blame.len(), 3);
+        assert_eq!(wt_blame[0].content, "one");
+        assert_eq!(wt_blame[2].author, "本地未提交");
+        assert_eq!(wt_blame[2].content, "three local");
+
+        // 指定提交时读取该提交版本内容，不受工作区修改影响
+        let rev_blame =
+            super::blame_file_porcelain(&repo_dir, rel, Some(head_oid.as_str()), true).unwrap();
+        assert_eq!(rev_blame.len(), 3);
+        assert_eq!(rev_blame[2].content, "three");
+        assert_eq!(rev_blame[2].author, "Tester");
+
+        // 二进制文件直接返回空列表，不把 NUL/控制字节送进文本视图
+        let bin_wt = super::blame_file_porcelain(&repo_dir, "bin.dat", None, false).unwrap();
+        assert!(bin_wt.is_empty(), "工作区二进制文件不应产生文本 Blame 行");
+        let bin_rev =
+            super::blame_file_porcelain(&repo_dir, "bin.dat", Some(head_oid.as_str()), false)
+                .unwrap();
+        assert!(bin_rev.is_empty(), "提交中的二进制文件不应产生文本 Blame 行");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

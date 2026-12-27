@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::config::TabPosition;
 use crate::git::cli::git_activity_log_counts;
-use crate::git::types::{MainViewMode, RepoOperationState};
+use crate::git::types::{FileInspectorMode, MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{
     EscapeMultiSelectionTarget, RepoState, StatusBannerKind, escape_multi_selection_target,
@@ -62,6 +62,7 @@ pub struct WorkspaceView {
     branch_filter_input: Entity<InputState>,
     changes_filter_input: Entity<InputState>,
     diff_search_input: Entity<InputState>,
+    blame_search_input: Entity<InputState>,
     modal_input: Entity<InputState>,
     commit_subject_input: Entity<InputState>,
     commit_body_input: Entity<EditorState>,
@@ -91,6 +92,7 @@ pub struct WorkspaceView {
     _branch_filter_subscription: Subscription,
     _changes_filter_subscription: Subscription,
     _diff_search_subscription: Subscription,
+    _blame_search_subscription: Subscription,
     _commit_subject_subscription: Subscription,
     _commit_body_subscription: Subscription,
     _modal_input_subscription: Subscription,
@@ -128,6 +130,8 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("过滤文件..."));
         let diff_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Diff 查找..."));
+        let blame_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索代码/作者/SHA 或 :行号..."));
         let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("请输入名称..."));
         let commit_subject_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("提交标题（必填）..."));
@@ -257,6 +261,24 @@ impl WorkspaceView {
                 InputEvent::PressEnter { shift, .. } => {
                     if let Some(repo) = this.app_state.read(cx).active_repo() {
                         repo.update(cx, |r, cx| r.step_diff_search_match(!shift, cx));
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let blame_search_sub = cx.subscribe(
+            &blame_search_input,
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.set_blame_search_query(query, cx));
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.step_blame_search_match(!shift, cx));
                     }
                 }
                 _ => {}
@@ -557,6 +579,7 @@ impl WorkspaceView {
             branch_filter_input,
             changes_filter_input,
             diff_search_input,
+            blame_search_input,
             modal_input,
             commit_subject_input,
             commit_body_input,
@@ -586,6 +609,7 @@ impl WorkspaceView {
             _branch_filter_subscription: branch_sub,
             _changes_filter_subscription: changes_filter_sub,
             _diff_search_subscription: diff_search_sub,
+            _blame_search_subscription: blame_search_sub,
             _commit_subject_subscription: commit_subject_sub,
             _commit_body_subscription: commit_body_sub,
             _modal_input_subscription: modal_sub,
@@ -659,6 +683,13 @@ impl Render for WorkspaceView {
             });
             self.diff_search_input.update(cx, |inp, cx| {
                 inp.set_value(ds, window, cx);
+            });
+            let bs_q = active_repo
+                .as_ref()
+                .map(|r| r.read(cx).blame_search_query.clone())
+                .unwrap_or_default();
+            self.blame_search_input.update(cx, |inp, cx| {
+                inp.set_value(bs_q, window, cx);
             });
             self.search_author_input.update(cx, |inp, cx| {
                 inp.set_value(sa, window, cx);
@@ -895,6 +926,7 @@ impl Render for WorkspaceView {
         let branch_input_kb = self.branch_filter_input.clone();
         let changes_filter_kb = self.changes_filter_input.clone();
         let diff_search_kb = self.diff_search_input.clone();
+        let blame_search_kb = self.blame_search_input.clone();
         let subj_input_kb = self.commit_subject_input.clone();
         let body_input_kb = self.commit_body_input.clone();
         let rebase_msg_input_kb = self.rebase_msg_input.clone();
@@ -1091,6 +1123,21 @@ impl Render for WorkspaceView {
                         }
                         return;
                     }
+                    if blame_search_kb.read(cx).focus_handle(cx).is_focused(window)
+                        && (!blame_search_kb.read(cx).value().is_empty()
+                            || repo_kb
+                                .as_ref()
+                                .is_some_and(|r| !r.read(cx).blame_search_query.is_empty()))
+                    {
+                        // 第一次 Esc 清空非空查询；查询已空时放行到下方关闭文件检查器
+                        blame_search_kb.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.set_blame_search_query(String::new(), cx));
+                        }
+                        return;
+                    }
                     if changes_filter_kb.read(cx).focus_handle(cx).is_focused(window) {
                         changes_filter_kb.update(cx, |inp, cx| {
                             inp.set_value(String::new(), window, cx);
@@ -1244,7 +1291,13 @@ impl Render for WorkspaceView {
                     }
                 }
                 if ctrl && !mods.shift && key.eq_ignore_ascii_case("f") {
-                    let fh = search_input_kb.read(cx).focus_handle(cx);
+                    let in_blame = repo.read(cx).active_view == MainViewMode::FileInspector
+                        && repo.read(cx).file_inspector_mode == FileInspectorMode::Blame;
+                    let fh = if in_blame {
+                        blame_search_kb.read(cx).focus_handle(cx)
+                    } else {
+                        search_input_kb.read(cx).focus_handle(cx)
+                    };
                     fh.focus(window, cx);
                     return;
                 }
@@ -1365,6 +1418,7 @@ impl Render for WorkspaceView {
                         .focus_handle(cx)
                         .is_focused(window)
                     || diff_search_kb.read(cx).focus_handle(cx).is_focused(window)
+                    || blame_search_kb.read(cx).focus_handle(cx).is_focused(window)
                     || subj_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || body_input_kb.read(cx).focus_handle(cx).is_focused(window)
                     || modal_input_kb.read(cx).focus_handle(cx).is_focused(window)
@@ -1756,6 +1810,7 @@ impl Render for WorkspaceView {
                                     &repo,
                                     &self.overlay,
                                     &self.diff_search_input,
+                                    &self.blame_search_input,
                                     cx,
                                 )
                                 .into_any_element(),

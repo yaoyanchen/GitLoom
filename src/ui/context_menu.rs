@@ -106,7 +106,10 @@ pub enum ContextMenuKind {
         author: String,
         date: String,
         lineno: usize,
+        orig_lineno: usize,
         content: String,
+        previous_oid: Option<String>,
+        previous_path: Option<String>,
     },
     RepoTab {
         position: Point<Pixels>,
@@ -3283,10 +3286,13 @@ pub fn render_context_menu_overlay(
             author,
             date,
             lineno,
+            orig_lineno,
             content,
+            previous_oid,
+            previous_path,
         } => {
             let mut list: Vec<AnyElement> = Vec::new();
-            let can_jump = !oid.is_empty() && !oid.starts_with("0000000");
+            let can_jump = !oid.is_empty() && !oid.bytes().all(|b| b == b'0');
             if can_jump {
                 let (r_jmp, o_jmp, oid_jmp) = (repo.clone(), overlay.clone(), oid.clone());
                 list.push(
@@ -3304,6 +3310,33 @@ pub fn render_context_menu_overlay(
                     )
                     .into_any_element(),
                 );
+                if let Some(prev_oid) = previous_oid {
+                    let prev_short: String = prev_oid.chars().take(7).collect();
+                    let (r_prev, o_prev) = (repo.clone(), overlay.clone());
+                    list.push(
+                        menu_item(
+                            "ctx-blame-prev",
+                            format!("穿透到此提交之前（Blame {prev_short}）"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                o_prev.update(cx, |s, cx| s.close_menu(cx));
+                                r_prev.update(cx, |r, cx| {
+                                    r.blame_previous_commit(
+                                        prev_oid.clone(),
+                                        previous_path.clone(),
+                                        lineno,
+                                        orig_lineno,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
                 list.push(menu_divider(theme).into_any_element());
             }
 

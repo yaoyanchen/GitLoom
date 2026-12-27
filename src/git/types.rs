@@ -353,10 +353,28 @@ pub struct FileHistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlameLine {
     pub lineno: usize,
+    /// 归属提交版本中的原始行号（1-based，用于穿透父提交时定位锚点）
+    #[serde(default)]
+    pub orig_lineno: usize,
     pub oid: String,
     pub short_oid: String,
+    /// 是否为工作区未提交行（全零 OID），避免靠前缀嗅探把前 7 位为 0 的真实提交误判为未提交
+    #[serde(default)]
+    pub is_uncommitted: bool,
     pub author: String,
     pub timestamp: i64,
+    /// 预计算短日期（YYYY-MM-DD），避免渲染时每帧重复格式化
+    #[serde(default)]
+    pub date_str: String,
+    /// 提交首行摘要（来自 `git blame --porcelain`）
+    #[serde(default)]
+    pub summary: String,
+    /// 该提交的父提交 OID（用于「穿透到上一版 Blame」）
+    #[serde(default)]
+    pub previous_oid: Option<String>,
+    /// 该提交在父提交中的原文件路径（支持文件重命名穿透）
+    #[serde(default)]
+    pub previous_path: Option<String>,
     pub content: String,
     /// 是否为连续同一提交块的起始行（用于分组视觉降噪）
     pub is_group_start: bool,

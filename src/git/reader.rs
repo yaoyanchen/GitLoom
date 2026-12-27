@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{
-    BlameOptions, BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository,
-    Sort, Status, StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
+    BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, Sort, Status,
+    StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
 };
 
 use crate::git::merge::{
@@ -12,7 +12,7 @@ use crate::git::merge::{
     parse_conflict_segments,
 };
 use crate::git::types::{
-    BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget, DiffFile,
+    BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget, DiffFile,
     DiffHunk, DiffLine, DiffLoadOptions, FileChangeKind, FileHistoryEntry, FilePreviewContent,
     ImageDiffData, ImageSide, RefBadge, ReflogEntryInfo, RepoOperationState, StashEntry,
     SubmoduleInfo, SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem, WorkingTreeFile,
@@ -1423,84 +1423,6 @@ impl GitReader {
         let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
         Ok(files.into_iter().next())
     }
-
-    /// 读取指定文件的 Git Blame 逐行追溯信息（支持指定基准提交或默认 HEAD）
-    pub fn load_file_blame(&self, path: &str, rev_oid: Option<&str>) -> Result<Vec<BlameLine>> {
-        let norm = path.replace('\\', "/");
-        let target_path = Path::new(&norm);
-        let mut blame_opts = BlameOptions::new();
-        let target_commit_oid = if let Some(spec) = rev_oid.filter(|s| !s.is_empty()) {
-            let oid = Oid::from_str(spec)
-                .with_context(|| format!("无效的 Commit Hash: {spec}"))?;
-            blame_opts.newest_commit(oid);
-            Some(oid)
-        } else {
-            self.repo.head().ok().and_then(|h| h.target())
-        };
-
-        let blame = self
-            .repo
-            .blame_file(target_path, Some(&mut blame_opts))
-            .with_context(|| format!("无法计算文件 Blame: {norm}"))?;
-
-        // 读取目标版本的文件内容（优先从对应提交树读取，否则回退工作区文件）
-        let content = if let Some(oid) = target_commit_oid {
-            let commit = self.repo.find_commit(oid)?;
-            let tree = commit.tree()?;
-            if let Ok(entry) = tree.get_path(target_path) {
-                let obj = entry.to_object(&self.repo)?;
-                if let Some(blob) = obj.as_blob() {
-                    let bytes = blob.content();
-                    if bytes[..bytes.len().min(8192)].contains(&0) {
-                        return Ok(Vec::new());
-                    }
-                    String::from_utf8_lossy(bytes).into_owned()
-                } else {
-                    String::new()
-                }
-            } else {
-                let full = self.repo_path.join(&norm);
-                std::fs::read_to_string(full).unwrap_or_default()
-            }
-        } else {
-            let full = self.repo_path.join(&norm);
-            std::fs::read_to_string(full).unwrap_or_default()
-        };
-
-        let mut lines = Vec::new();
-        let mut prev_oid: Option<String> = None;
-        for (idx, line_text) in content.lines().take(5000).enumerate() {
-            let lineno = idx + 1;
-            let (oid_str, short_oid, author, timestamp) = if let Some(hunk) = blame.get_line(lineno) {
-                let id = hunk.final_commit_id();
-                let s = id.to_string();
-                let short = if id.is_zero() {
-                    "未提交".to_string()
-                } else {
-                    s.chars().take(7).collect()
-                };
-                let sig = hunk.final_signature();
-                let author = sig.name().unwrap_or("Unknown").to_string();
-                let ts = sig.when().seconds();
-                (s, short, author, ts)
-            } else {
-                (String::new(), "-------".to_string(), String::new(), 0)
-            };
-            let is_group_start = prev_oid.as_deref() != Some(oid_str.as_str());
-            prev_oid = Some(oid_str.clone());
-            lines.push(BlameLine {
-                lineno,
-                oid: oid_str,
-                short_oid,
-                author,
-                timestamp,
-                content: line_text.to_string(),
-                is_group_start,
-            });
-        }
-        Ok(lines)
-    }
-
     /// 对比任意两个提交或分支的树差异
     pub fn load_compare_diff(
         &self,
