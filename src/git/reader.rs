@@ -19,6 +19,24 @@ use crate::git::types::{
     WorkingTreeStatus, is_image_path,
 };
 
+/// 提交/对比文件数超过该阈值时启用按需加载 Hunk（仅用于支持按需加载调度的入口）
+const LAZY_DIFF_FILE_THRESHOLD: usize = 120;
+
+/// 按 DiffFile 展示路径规则（优先新路径，回退旧路径）精确匹配 delta 下标，避免 pathspec 通配符或目录前缀误命中
+fn find_delta_index_by_path(diff: &git2::Diff<'_>, norm_path: &str) -> Option<usize> {
+    (0..diff.deltas().len()).find(|&idx| {
+        let Some(delta) = diff.get_delta(idx) else {
+            return false;
+        };
+        let path = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy());
+        path.as_deref() == Some(norm_path)
+    })
+}
+
 /// 基于 git2 (libgit2) 的只读仓库访问器
 ///
 /// 每次查询均可在后台线程独立打开或使用，避免阻塞 GPUI 主渲染线程。
@@ -359,6 +377,25 @@ impl GitReader {
         oid_hex: &str,
         load_opts: DiffLoadOptions,
     ) -> Result<CommitDetail> {
+        self.load_commit_detail_inner(oid_hex, load_opts, false)
+    }
+
+    /// 读取提交详情的懒加载版本：文件数超过阈值时先返回文件元数据，Hunk 由 `load_commit_single_file_diff` 按需补齐。
+    /// 仅供实现了按需加载调度的视图调用；需要完整 Diff 的调用方应使用 `load_commit_detail_with_options`。
+    pub fn load_commit_detail_lazy(
+        &self,
+        oid_hex: &str,
+        load_opts: DiffLoadOptions,
+    ) -> Result<CommitDetail> {
+        self.load_commit_detail_inner(oid_hex, load_opts, true)
+    }
+
+    fn load_commit_detail_inner(
+        &self,
+        oid_hex: &str,
+        load_opts: DiffLoadOptions,
+        lazy_large: bool,
+    ) -> Result<CommitDetail> {
         let oid = Oid::from_str(oid_hex)
             .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
         let commit = self.repo.find_commit(oid)?;
@@ -385,8 +422,12 @@ impl GitReader {
         let mut find_opts = DiffFindOptions::new();
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
-
-        let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
+        let delta_count = diff.deltas().len();
+        let files = if lazy_large && delta_count > LAZY_DIFF_FILE_THRESHOLD {
+            self.collect_diff_files_metadata_only(&diff)
+        } else {
+            self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?
+        };
 
         let author_sig = commit.author();
         Ok(CommitDetail {
@@ -400,14 +441,44 @@ impl GitReader {
         })
     }
 
-    fn collect_diff_files(
+    /// 按需加载超大提交中单个文件的完整 Diff Hunk（通过 pathspec 仅解析目标文件）
+    pub fn load_commit_single_file_diff(
         &self,
-        diff: &git2::Diff<'_>,
-        new_from_workdir: bool,
-        auto_split_hunks: bool,
-    ) -> Result<Vec<DiffFile>> {
-        let mut files: Vec<DiffFile> = Vec::with_capacity(diff.deltas().len());
+        oid_hex: &str,
+        file_path: &str,
+        load_opts: DiffLoadOptions,
+    ) -> Result<Option<DiffFile>> {
+        let oid = Oid::from_str(oid_hex)
+            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let commit_tree = commit.tree()?;
+        let parent_tree = if commit.parent_count() > 0 {
+            Some(commit.parent(0)?.tree()?)
+        } else {
+            None
+        };
+        let mut diff_opts = DiffOptions::new();
+        diff_opts.context_lines(load_opts.context_lines);
+        if load_opts.ignore_whitespace {
+            diff_opts.ignore_whitespace(true);
+        }
+        let mut diff = self.repo.diff_tree_to_tree(
+            parent_tree.as_ref(),
+            Some(&commit_tree),
+            Some(&mut diff_opts),
+        )?;
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        let _ = diff.find_similar(Some(&mut find_opts));
+        let norm_path = file_path.replace('\\', "/");
+        Ok(find_delta_index_by_path(&diff, &norm_path)
+            .and_then(|idx| self.collect_diff_file_at(&diff, idx, false, load_opts.auto_split_hunks)))
+    }
 
+    /// 仅收集文件清单、变更类型与行增删统计，不构建 Hunk 字符串与图片缓存（用于超大提交/大对比快速打开）
+    fn collect_diff_files_metadata_only(&self, diff: &git2::Diff<'_>) -> Vec<DiffFile> {
+        let stats = Self::collect_diff_file_line_stats(diff);
+        let mut files = Vec::with_capacity(diff.deltas().len());
         for delta_idx in 0..diff.deltas().len() {
             let Some(delta) = diff.get_delta(delta_idx) else {
                 continue;
@@ -425,90 +496,137 @@ impl GitReader {
                 Delta::Untracked => FileChangeKind::Untracked,
                 _ => FileChangeKind::Modified,
             };
-
-            let mut additions = 0usize;
-            let mut deletions = 0usize;
-            let mut hunks = Vec::new();
-
-            if let Ok(Some(patch)) = git2::Patch::from_diff(diff, delta_idx) {
-                for hunk_idx in 0..patch.num_hunks() {
-                    let Ok((hunk, num_lines)) = patch.hunk(hunk_idx) else {
-                        continue;
-                    };
-                    let header = String::from_utf8_lossy(hunk.header())
-                        .trim_end_matches(&['\r', '\n'][..])
-                        .to_string();
-                    let mut lines = Vec::with_capacity(num_lines);
-                    for line_idx in 0..num_lines {
-                        if let Ok(line) = patch.line_in_hunk(hunk_idx, line_idx) {
-                            let origin = line.origin();
-                            if origin == '+' {
-                                additions += 1;
-                            } else if origin == '-' {
-                                deletions += 1;
-                            }
-                            let content = String::from_utf8_lossy(line.content())
-                                .trim_end_matches(&['\r', '\n'][..])
-                                .to_string();
-                            lines.push(DiffLine {
-                                old_lineno: line.old_lineno(),
-                                new_lineno: line.new_lineno(),
-                                origin,
-                                content,
-                            });
-                        }
-                    }
-                    hunks.push(DiffHunk {
-                        header,
-                        old_start: hunk.old_start(),
-                        old_lines: hunk.old_lines(),
-                        new_start: hunk.new_start(),
-                        new_lines: hunk.new_lines(),
-                        lines,
-                    });
-                }
-            }
-
-            if auto_split_hunks {
-                hunks = crate::git::patch::split_hunks_by_context(hunks);
-            }
-
-            let image_diff = if is_image_path(&path) {
-                let old_side = (!delta.old_file().id().is_zero())
-                    .then(|| self.materialize_blob_image(delta.old_file().id(), &path))
-                    .flatten();
-                let new_side = if new_from_workdir {
-                    self.repo
-                        .workdir()
-                        .and_then(|wd| materialize_workdir_image(&wd.join(&path), &path))
-                } else {
-                    (!delta.new_file().id().is_zero())
-                        .then(|| self.materialize_blob_image(delta.new_file().id(), &path))
-                        .flatten()
-                };
-                if old_side.is_some() || new_side.is_some() {
-                    Some(ImageDiffData {
-                        old: old_side,
-                        new: new_side,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
+            let (additions, deletions) = stats.get(&path).copied().unwrap_or((0, 0));
             files.push(DiffFile {
                 path,
                 kind,
                 additions,
                 deletions,
-                hunks,
-                image_diff,
+                hunks: Vec::new(),
+                image_diff: None,
+                hunks_loaded: false,
             });
         }
+        files
+    }
 
-        Ok(files)
+    fn collect_diff_files(
+        &self,
+        diff: &git2::Diff<'_>,
+        new_from_workdir: bool,
+        auto_split_hunks: bool,
+    ) -> Result<Vec<DiffFile>> {
+        Ok((0..diff.deltas().len())
+            .filter_map(|delta_idx| {
+                self.collect_diff_file_at(diff, delta_idx, new_from_workdir, auto_split_hunks)
+            })
+            .collect())
+    }
+
+    /// 提取单个 delta 的结构化 Hunk / 行增删统计与图片对比数据（供全量列表与单文件按需加载复用）
+    fn collect_diff_file_at(
+        &self,
+        diff: &git2::Diff<'_>,
+        delta_idx: usize,
+        new_from_workdir: bool,
+        auto_split_hunks: bool,
+    ) -> Option<DiffFile> {
+        let delta = diff.get_delta(delta_idx)?;
+        let path = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let kind = match delta.status() {
+            Delta::Added => FileChangeKind::Added,
+            Delta::Deleted => FileChangeKind::Deleted,
+            Delta::Renamed => FileChangeKind::Renamed,
+            Delta::Untracked => FileChangeKind::Untracked,
+            _ => FileChangeKind::Modified,
+        };
+
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        let mut hunks = Vec::new();
+
+        if let Ok(Some(patch)) = git2::Patch::from_diff(diff, delta_idx) {
+            for hunk_idx in 0..patch.num_hunks() {
+                let Ok((hunk, num_lines)) = patch.hunk(hunk_idx) else {
+                    continue;
+                };
+                let header = String::from_utf8_lossy(hunk.header())
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                let mut lines = Vec::with_capacity(num_lines);
+                for line_idx in 0..num_lines {
+                    if let Ok(line) = patch.line_in_hunk(hunk_idx, line_idx) {
+                        let origin = line.origin();
+                        if origin == '+' {
+                            additions += 1;
+                        } else if origin == '-' {
+                            deletions += 1;
+                        }
+                        let content = String::from_utf8_lossy(line.content())
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .to_string();
+                        lines.push(DiffLine {
+                            old_lineno: line.old_lineno(),
+                            new_lineno: line.new_lineno(),
+                            origin,
+                            content,
+                        });
+                    }
+                }
+                hunks.push(DiffHunk {
+                    header,
+                    old_start: hunk.old_start(),
+                    old_lines: hunk.old_lines(),
+                    new_start: hunk.new_start(),
+                    new_lines: hunk.new_lines(),
+                    lines,
+                });
+            }
+        }
+
+        if auto_split_hunks {
+            hunks = crate::git::patch::split_hunks_by_context(hunks);
+        }
+
+        let image_diff = if is_image_path(&path) {
+            let old_side = (!delta.old_file().id().is_zero())
+                .then(|| self.materialize_blob_image(delta.old_file().id(), &path))
+                .flatten();
+            let new_side = if new_from_workdir {
+                self.repo
+                    .workdir()
+                    .and_then(|wd| materialize_workdir_image(&wd.join(&path), &path))
+            } else {
+                (!delta.new_file().id().is_zero())
+                    .then(|| self.materialize_blob_image(delta.new_file().id(), &path))
+                    .flatten()
+            };
+            if old_side.is_some() || new_side.is_some() {
+                Some(ImageDiffData {
+                    old: old_side,
+                    new: new_side,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(DiffFile {
+            path,
+            kind,
+            additions,
+            deletions,
+            hunks,
+            image_diff,
+            hunks_loaded: true,
+        })
     }
 
     fn materialize_blob_image(&self, oid: Oid, rel_path: &str) -> Option<ImageSide> {
@@ -914,6 +1032,7 @@ impl GitReader {
                                     old: None,
                                     new: Some(side),
                                 }),
+                                hunks_loaded: true,
                             }));
                         }
                     }
@@ -946,6 +1065,7 @@ impl GitReader {
                                     lines,
                                 }],
                                 image_diff: None,
+                                hunks_loaded: true,
                             }));
                         }
                     }
@@ -1460,8 +1580,11 @@ impl GitReader {
         let mut find_opts = DiffFindOptions::new();
         find_opts.renames(true);
         let _ = diff.find_similar(Some(&mut find_opts));
-
-        let files = self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?;
+        let files = if diff.deltas().len() > LAZY_DIFF_FILE_THRESHOLD {
+            self.collect_diff_files_metadata_only(&diff)
+        } else {
+            self.collect_diff_files(&diff, false, load_opts.auto_split_hunks)?
+        };
         let total_additions = files.iter().map(|f| f.additions).sum();
         let total_deletions = files.iter().map(|f| f.deletions).sum();
 
@@ -1478,6 +1601,36 @@ impl GitReader {
             total_additions,
             total_deletions,
         })
+    }
+
+    /// 按需加载大对比中单个文件的完整 Diff Hunk
+    pub fn load_compare_single_file_diff(
+        &self,
+        base_oid: &str,
+        head_oid: &str,
+        file_path: &str,
+        load_opts: DiffLoadOptions,
+    ) -> Result<Option<DiffFile>> {
+        let base_commit = self.repo.find_commit(Oid::from_str(base_oid)?)?;
+        let head_commit = self.repo.find_commit(Oid::from_str(head_oid)?)?;
+        let base_tree = base_commit.tree()?;
+        let head_tree = head_commit.tree()?;
+        let mut diff_opts = DiffOptions::new();
+        diff_opts.context_lines(load_opts.context_lines);
+        if load_opts.ignore_whitespace {
+            diff_opts.ignore_whitespace(true);
+        }
+        let mut diff = self.repo.diff_tree_to_tree(
+            Some(&base_tree),
+            Some(&head_tree),
+            Some(&mut diff_opts),
+        )?;
+        let mut find_opts = DiffFindOptions::new();
+        find_opts.renames(true);
+        let _ = diff.find_similar(Some(&mut find_opts));
+        let norm_path = file_path.replace('\\', "/");
+        Ok(find_delta_index_by_path(&diff, &norm_path)
+            .and_then(|idx| self.collect_diff_file_at(&diff, idx, false, load_opts.auto_split_hunks)))
     }
 
     /// 读取 HEAD 的 Reflog 移动历史记录
@@ -2177,6 +2330,305 @@ mod tests {
         let recovered = reader.read_commit_file_bytes(&del_oid, "sub/hello.txt", None).unwrap();
         assert_eq!(recovered, b"hello snapshot");
         assert!(reader.read_commit_file_bytes(&del_oid, "missing.txt", None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_large_commit_lazy_diff_and_single_file_load() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("large_commit_lazy_diff");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        // 创建超过 LAZY_DIFF_FILE_THRESHOLD (120) 个文件的提交
+        for i in 0..125 {
+            fs::write(
+                dir.join(format!("file_{i:03}.txt")),
+                format!("line 1 of {i}\nline 2 of {i}\n"),
+            )
+            .unwrap();
+        }
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "initial large commit"]).unwrap();
+        let oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let detail = reader
+            .load_commit_detail_lazy(&oid, DiffLoadOptions::default())
+            .unwrap();
+        assert_eq!(detail.files.len(), 125);
+        assert!(detail.files.iter().all(|f| !f.hunks_loaded && f.hunks.is_empty()));
+
+        // 按需加载单个文件 Diff
+        let single = reader
+            .load_commit_single_file_diff(&oid, "file_042.txt", DiffLoadOptions::default())
+            .unwrap()
+            .expect("应能按需加载单文件 Diff");
+        assert_eq!(single.path, "file_042.txt");
+        assert!(single.hunks_loaded);
+        assert_eq!(single.additions, 2);
+        assert!(!single.hunks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_large_commit_and_stash_default_apis_keep_full_diff_contract() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("large_commit_stash_full_diff");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        for i in 0..125 {
+            fs::write(
+                dir.join(format!("file_{i:03}.txt")),
+                format!("line 1 of {i}\nline 2 of {i}\n"),
+            )
+            .unwrap();
+        }
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "initial large commit"]).unwrap();
+        let oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let detail = reader.load_commit_detail(&oid).unwrap();
+        assert_eq!(detail.files.len(), 125);
+        assert!(
+            detail
+                .files
+                .iter()
+                .all(|f| f.hunks_loaded && !f.hunks.is_empty()),
+            "load_commit_detail 按文档契约应返回完整 Diff，而非懒加载占位项"
+        );
+
+        let by_opts = reader
+            .load_commit_detail_with_options(&oid, DiffLoadOptions::default())
+            .unwrap();
+        assert!(
+            by_opts
+                .files
+                .iter()
+                .all(|f| f.hunks_loaded && !f.hunks.is_empty())
+        );
+
+        for i in 0..125 {
+            fs::write(
+                dir.join(format!("file_{i:03}.txt")),
+                format!("changed line 1 of {i}\nline 2 of {i}\n"),
+            )
+            .unwrap();
+        }
+        cli::run_git(&dir, &["stash", "push", "-m", "large stash"]).unwrap();
+        let stash_oid = cli::run_git(&dir, &["rev-parse", "refs/stash"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let stash_detail = reader.load_stash_detail(&stash_oid).unwrap();
+        assert_eq!(stash_detail.files.len(), 125);
+        assert!(
+            stash_detail
+                .files
+                .iter()
+                .all(|f| f.hunks_loaded && !f.hunks.is_empty()),
+            "Stash 视图没有按需加载逻辑，详情必须包含完整 Hunk"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lazy_single_file_diff_matches_exact_literal_path() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("lazy_single_exact_path");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        fs::write(dir.join("a1.txt"), "alpha one\n").unwrap();
+        fs::write(dir.join("a[1].txt"), "bracket one\nbracket two\nbracket three\n").unwrap();
+        fs::write(dir.join("dir"), "top level dir file\n").unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "initial"]).unwrap();
+        let root_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        cli::run_git(&dir, &["rm", "dir"]).unwrap();
+        fs::create_dir_all(dir.join("dir")).unwrap();
+        fs::write(dir.join("dir/nested.txt"), "nested one\nnested two\n").unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "file to dir transition"]).unwrap();
+        let head_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let bracket = reader
+            .load_commit_single_file_diff(&root_oid, "a[1].txt", DiffLoadOptions::default())
+            .unwrap()
+            .expect("应找到含方括号文件名的文件");
+        assert_eq!(bracket.path, "a[1].txt", "通配符路径不可误匹配到 a1.txt");
+        assert_eq!(bracket.additions, 3);
+
+        let top_dir = reader
+            .load_commit_single_file_diff(&head_oid, "dir", DiffLoadOptions::default())
+            .unwrap()
+            .expect("应找到已删除的 dir 文件");
+        assert_eq!(top_dir.path, "dir");
+        assert_eq!(top_dir.kind, FileChangeKind::Deleted);
+
+        let nested = reader
+            .load_commit_single_file_diff(&head_oid, "dir/nested.txt", DiffLoadOptions::default())
+            .unwrap()
+            .expect("应找到新增的 dir/nested.txt");
+        assert_eq!(nested.path, "dir/nested.txt");
+        assert_eq!(nested.kind, FileChangeKind::Added);
+        assert_eq!(nested.additions, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_large_lazy_diff_and_compare_preserve_renames() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("lazy_large_rename");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        for i in 0..130 {
+            let body: String = (1..=6).map(|n| format!("file {i} line {n}\n")).collect();
+            fs::write(dir.join(format!("file_{i:03}.txt")), body).unwrap();
+        }
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "base"]).unwrap();
+        let base_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        cli::run_git(&dir, &["mv", "file_000.txt", "renamed_000.txt"]).unwrap();
+        fs::write(
+            dir.join("renamed_000.txt"),
+            "file 0 line 1 changed\nfile 0 line 2\nfile 0 line 3\nfile 0 line 4\nfile 0 line 5\nfile 0 line 6\n",
+        )
+        .unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "rename one file"]).unwrap();
+        let head_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let lazy = reader
+            .load_commit_detail_lazy(&head_oid, DiffLoadOptions::default())
+            .unwrap();
+        let meta = lazy
+            .files
+            .iter()
+            .find(|f| f.path == "renamed_000.txt")
+            .expect("懒加载列表应包含重命名后的路径");
+        assert_eq!(meta.kind, FileChangeKind::Renamed, "元数据列表应保留重命名类型");
+        assert!(!lazy.files.iter().any(|f| f.path == "file_000.txt"));
+
+        let single = reader
+            .load_commit_single_file_diff(&head_oid, "renamed_000.txt", DiffLoadOptions::default())
+            .unwrap()
+            .expect("应按需加载重命名文件");
+        assert_eq!(single.path, "renamed_000.txt");
+        assert_eq!(single.kind, FileChangeKind::Renamed);
+        assert_eq!(single.additions, 1);
+        assert_eq!(single.deletions, 1);
+
+        let cmp = reader
+            .load_compare_diff(
+                &base_oid,
+                &head_oid,
+                "base".to_string(),
+                "head".to_string(),
+                DiffLoadOptions::default(),
+            )
+            .unwrap();
+        assert!(cmp.files.iter().any(|f| f.kind == FileChangeKind::Renamed && f.path == "renamed_000.txt"));
+
+        let cmp_single = reader
+            .load_compare_single_file_diff(
+                &base_oid,
+                &head_oid,
+                "renamed_000.txt",
+                DiffLoadOptions::default(),
+            )
+            .unwrap()
+            .expect("对比视图应按需加载重命名文件");
+        assert_eq!(cmp_single.kind, FileChangeKind::Renamed);
+        assert_eq!(cmp_single.additions, 1);
+        assert_eq!(cmp_single.deletions, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_large_lazy_metadata_and_compare_line_stats() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("lazy_large_line_stats");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        for i in 0..128 {
+            fs::write(dir.join(format!("file_{i:03}.txt")), "l1\nl2\nl3\n").unwrap();
+        }
+        fs::write(dir.join("a[1].txt"), "old\n").unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "base"]).unwrap();
+        let base_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        for i in 0..128 {
+            fs::write(
+                dir.join(format!("file_{i:03}.txt")),
+                "l1\nchanged l2\nadded l2b\nl3\n",
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("a[1].txt"), "new1\nnew2\nnew3\n").unwrap();
+        cli::run_git(&dir, &["add", "."]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "modify 129 files"]).unwrap();
+        let head_oid = cli::run_git(&dir, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let lazy = reader
+            .load_commit_detail_lazy(&head_oid, DiffLoadOptions::default())
+            .unwrap();
+        assert_eq!(lazy.files.len(), 129);
+        for f in &lazy.files {
+            assert!(!f.hunks_loaded && f.hunks.is_empty());
+            let expected = if f.path == "a[1].txt" { (3, 1) } else { (2, 1) };
+            assert_eq!((f.additions, f.deletions), expected, "{}", f.path);
+        }
+
+        let cmp = reader
+            .load_compare_diff(
+                &base_oid,
+                &head_oid,
+                "base".to_string(),
+                "head".to_string(),
+                DiffLoadOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(cmp.files.len(), 129);
+        assert_eq!(cmp.total_additions, 128 * 2 + 3);
+        assert_eq!(cmp.total_deletions, 128 + 1);
+
+        let bracket_cmp = reader
+            .load_compare_single_file_diff(
+                &base_oid,
+                &head_oid,
+                "a[1].txt",
+                DiffLoadOptions::default(),
+            )
+            .unwrap()
+            .expect("对比按需加载含方括号文件名");
+        assert_eq!(bracket_cmp.path, "a[1].txt");
+        assert_eq!((bracket_cmp.additions, bracket_cmp.deletions), (3, 1));
 
         let _ = fs::remove_dir_all(&dir);
     }

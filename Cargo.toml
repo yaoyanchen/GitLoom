@@ -22,9 +22,25 @@ anyhow = "1"
 chrono = "0.4"
 
 [profile.dev]
-# 加速依赖编译后的增量检查
+# 开发与测试：本 crate 关闭优化并精简调试信息，大幅加快增量编译与链接
 opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# 第三方依赖（gpui / git2）保持优化，开发态也能流畅运行
+opt-level = 2
 
 [profile.release]
+# 面向日常自用构建：关闭全量 ThinLTO 并开启增量编译，保持输出路径为 target\release\tine.exe
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
 strip = "symbols"
+
+[profile.dist]
+# 正式对外分发版：开启 ThinLTO 与最高优化（体积更小，编译耗时较长）
+inherits = "release"
+opt-level = 3
 lto = "thin"
+incremental = false

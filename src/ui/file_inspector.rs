@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -131,11 +133,12 @@ pub fn render_file_inspector_view(
     let diff_wrap = state.diff_wrap_lines;
     let diff_search_q = state.diff_search_query.clone();
     let image_mode = state.image_diff_mode;
-    let entries = state.file_history_entries.clone();
+    let entries = Arc::new(state.file_history_entries.clone());
     let selected_oid = state.selected_file_history_oid.clone();
     let selected_diff = state.selected_file_history_diff.clone();
     let is_loading_hist = state.is_loading_file_history;
     let is_loading_diff = state.is_loading_file_history_diff;
+    let file_history_scroll_handle = state.file_history_scroll_handle.clone();
     let blame_lines = state.file_blame_lines.clone();
     let blame_ts_range = state.file_blame_ts_range;
     let blame_scroll_handle = state.blame_scroll_handle.clone();
@@ -245,7 +248,7 @@ pub fn render_file_inspector_view(
                         "inspector",
                         repo,
                         diff_search_input,
-                        selected_diff.as_ref(),
+                        selected_diff.as_deref(),
                         cx,
                     ))
                 })
@@ -370,127 +373,181 @@ pub fn render_file_inspector_view(
         )
         .child(div().flex_1().min_h_0().w_full().child(match mode {
             FileInspectorMode::History => {
-                // 左侧提交历史列表 + 右侧该提交下的文件 Diff
+                // 左侧提交历史列表（虚拟化滚动） + 右侧该提交下的文件 Diff
+                let entries_v = entries.clone();
+                let entry_count = entries.len();
+                let selected_oid_v = selected_oid.clone();
+                let repo_v = repo.clone();
                 h_flex()
                     .size_full()
                     .child(
-                        v_flex()
-                            .id("file-history-list-scroll")
+                        div()
+                            .relative()
                             .w(px(340.0))
                             .h_full()
                             .flex_none()
-                            .overflow_y_scrollbar()
                             .border_r_1()
                             .border_color(theme.border)
                             .bg(theme.sidebar)
                             .p(px(6.0))
-                            .gap(px(2.0))
-                            .when(is_loading_hist, |el| {
-                                el.child(
-                                    div()
-                                        .p(px(16.0))
-                                        .text_size(px(12.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("正在加载文件提交历史..."),
-                                )
-                            })
-                            .when(!is_loading_hist && entries.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .p(px(16.0))
-                                        .text_size(px(12.5))
-                                        .text_color(theme.muted_foreground)
-                                        .child("未找到该文件的提交历史"),
-                                )
-                            })
-                            .children(entries.iter().enumerate().map(|(idx, item)| {
-                                let is_sel =
-                                    selected_oid.as_deref() == Some(item.oid.as_str());
-                                let (badge_txt, badge_bg, badge_fg) =
-                                    status_badge_style(item.change_kind, is_dark);
-                                let repo_sel = repo.clone();
-                                let oid_sel = item.oid.clone();
-                                v_flex()
-                                    .id(("file-hist-row", idx))
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .rounded(px(5.0))
-                                    .gap(px(3.0))
-                                    .cursor_pointer()
-                                    .when(is_sel, |r| {
-                                        r.bg(if is_dark {
-                                            rgba(0x1E3A8A66)
-                                        } else {
-                                            rgba(0xDBEAFEFF)
-                                        })
-                                    })
-                                    .when(!is_sel, |r| {
-                                        r.hover(|h| h.bg(theme.secondary.opacity(0.65)))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        repo_sel.update(cx, |r, cx| {
-                                            r.select_file_history_commit(oid_sel.clone(), cx);
-                                        });
-                                    })
+                            .child(if is_loading_hist {
+                                div()
+                                    .p(px(16.0))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("正在加载文件提交历史...")
+                                    .into_any_element()
+                            } else if entries.is_empty() {
+                                div()
+                                    .p(px(16.0))
+                                    .text_size(px(12.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("未找到该文件的提交历史")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .relative()
+                                    .size_full()
                                     .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .w(px(15.0))
-                                                    .h(px(15.0))
-                                                    .rounded(px(3.0))
-                                                    .flex_none()
-                                                    .bg(badge_bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(10.0))
-                                                    .line_height(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(badge_fg)
-                                                    .child(badge_txt),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(if is_sel {
-                                                        FontWeight::SEMIBOLD
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(theme.foreground)
-                                                    .child(item.summary.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .justify_between()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(
-                                                h_flex()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(
-                                                                theme.mono_font_family.clone(),
+                                        uniform_list(
+                                            "file-history-uniform-list",
+                                            entry_count,
+                                            move |range, _window, cx| {
+                                                let theme = cx.theme();
+                                                let is_dark = theme.is_dark();
+                                                range
+                                                    .map(|idx| {
+                                                        let item = &entries_v[idx];
+                                                        let is_sel = selected_oid_v.as_deref()
+                                                            == Some(item.oid.as_str());
+                                                        let (badge_txt, badge_bg, badge_fg) =
+                                                            status_badge_style(
+                                                                item.change_kind,
+                                                                is_dark,
+                                                            );
+                                                        let repo_sel = repo_v.clone();
+                                                        let oid_sel = item.oid.clone();
+                                                        v_flex()
+                                                            .id(("file-hist-row", idx))
+                                                            .w_full()
+                                                            .h(px(46.0))
+                                                            .px(px(8.0))
+                                                            .py(px(5.0))
+                                                            .justify_center()
+                                                            .rounded(px(5.0))
+                                                            .gap(px(3.0))
+                                                            .cursor_pointer()
+                                                            .when(is_sel, |r| {
+                                                                r.bg(if is_dark {
+                                                                    rgba(0x1E3A8A66)
+                                                                } else {
+                                                                    rgba(0xDBEAFEFF)
+                                                                })
+                                                            })
+                                                            .when(!is_sel, |r| {
+                                                                r.hover(|h| {
+                                                                    h.bg(theme
+                                                                        .secondary
+                                                                        .opacity(0.65))
+                                                                })
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                repo_sel.update(cx, |r, cx| {
+                                                                    r.select_file_history_commit(
+                                                                        oid_sel.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(15.0))
+                                                                            .h(px(15.0))
+                                                                            .rounded(px(3.0))
+                                                                            .flex_none()
+                                                                            .bg(badge_bg)
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .text_size(px(10.0))
+                                                                            .line_height(px(10.0))
+                                                                            .font_weight(
+                                                                                FontWeight::BOLD,
+                                                                            )
+                                                                            .text_color(badge_fg)
+                                                                            .child(badge_txt),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(if is_sel {
+                                                                                FontWeight::SEMIBOLD
+                                                                            } else {
+                                                                                FontWeight::NORMAL
+                                                                            })
+                                                                            .text_color(
+                                                                                theme.foreground,
+                                                                            )
+                                                                            .child(
+                                                                                item.summary
+                                                                                    .clone(),
+                                                                            ),
+                                                                    ),
                                                             )
-                                                            .child(item.short_oid.clone()),
-                                                    )
-                                                    .child(item.author_name.clone()),
-                                            )
-                                            .child(format_short_time(item.timestamp)),
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .justify_between()
+                                                                    .items_center()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .gap(px(6.0))
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(
+                                                                                        theme
+                                                                                            .mono_font_family
+                                                                                            .clone(),
+                                                                                    )
+                                                                                    .child(
+                                                                                        item.short_oid
+                                                                                            .clone(),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                item.author_name
+                                                                                    .clone(),
+                                                                            ),
+                                                                    )
+                                                                    .child(format_short_time(
+                                                                        item.timestamp,
+                                                                    )),
+                                                            )
+                                                    })
+                                                    .collect()
+                                            },
+                                        )
+                                        .size_full()
+                                        .track_scroll(&file_history_scroll_handle),
                                     )
-                            })),
+                                    .child(
+                                        Scrollbar::vertical(&file_history_scroll_handle)
+                                            .mode(ScrollbarMode::Always),
+                                    )
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         v_flex()
@@ -540,7 +597,7 @@ pub fn render_file_inspector_view(
                                         .text_color(theme.muted_foreground)
                                         .child("正在加载文件差异...")
                                         .into_any_element()
-                                } else if let Some(file) = selected_diff.as_ref() {
+                                } else if let Some(file) = selected_diff.as_deref() {
                                     let (diff_search_active_idx, diff_scroll_handle) = {
                                         let s = repo.read(cx);
                                         (s.diff_search_active_index, s.diff_scroll_handle.clone())

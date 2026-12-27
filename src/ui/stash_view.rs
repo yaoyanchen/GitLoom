@@ -2,7 +2,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -10,7 +10,10 @@ use gpui_kit::*;
 use crate::git::types::DiffViewMode;
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::{ConfirmModalKind, UiOverlayState};
-use crate::ui::diff_view::{file_kind_badge, render_split_diff, render_unified_diff};
+use crate::ui::diff_view::{
+    DiffRenderOptions, file_kind_badge, render_split_diff_with_options,
+    render_unified_diff_with_options,
+};
 
 /// Fork 风格「保存储藏」弹窗状态
 #[derive(Clone, Debug)]
@@ -291,6 +294,7 @@ pub fn render_stash_view(
     let detail = state.selected_stash_detail.clone();
     let is_loading = state.is_loading_stash;
     let selected_file_idx = state.selected_stash_file_index;
+    let stash_files_scroll_handle = state.stash_files_scroll_handle.clone();
     let diff_mode = state.diff_mode;
     let theme = cx.theme();
     let is_dark = theme.is_dark();
@@ -478,106 +482,149 @@ pub fn render_stash_view(
                     "暂无可预览的储藏差异"
                 })
                 .into_any_element(),
-            Some(d) => h_flex()
-                .size_full()
-                .child(
-                    v_flex()
-                        .id("stash-file-list")
-                        .w(px(270.0))
-                        .h_full()
-                        .flex_none()
-                        .overflow_y_scrollbar()
-                        .border_r_1()
-                        .border_color(theme.border)
-                        .p(px(8.0))
-                        .gap(px(3.0))
-                        .children(d.files.iter().enumerate().map(|(idx, f)| {
-                            let (badge_txt, badge_bg, badge_fg) =
-                                file_kind_badge(f.kind, is_dark);
-                            let is_active = idx == selected_file_idx;
-                            let repo_file = repo.clone();
-                            h_flex()
-                                .id(("stash-file-item", idx))
-                                .w_full()
-                                .px(px(6.0))
-                                .py(px(5.0))
-                                .gap(px(6.0))
-                                .rounded(px(5.0))
-                                .items_center()
-                                .cursor_pointer()
-                                .when(is_active, |row| {
-                                    row.bg(theme.secondary).text_color(theme.foreground)
-                                })
-                                .when(!is_active, |row| {
-                                    row.text_color(theme.foreground)
-                                        .hover(|h| h.bg(theme.secondary.opacity(0.6)))
-                                })
-                                .on_click(move |_, _, cx| {
-                                    repo_file.update(cx, |r, cx| r.select_stash_file(idx, cx));
-                                })
-                                .child(
-                                    div()
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .flex_none()
-                                        .bg(badge_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(badge_fg)
-                                        .child(badge_txt),
+            Some(d) => {
+                let detail_list = d.clone();
+                let file_count = d.files.len();
+                let repo_list = repo.clone();
+                let diff_opts = DiffRenderOptions {
+                    repo: Some(repo),
+                    ..Default::default()
+                };
+                h_flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(270.0))
+                            .h_full()
+                            .flex_none()
+                            .border_r_1()
+                            .border_color(theme.border)
+                            .p(px(6.0))
+                            .child(
+                                uniform_list(
+                                    "stash-files-uniform-list",
+                                    file_count,
+                                    move |range, _window, cx| {
+                                        let theme = cx.theme();
+                                        let is_dark = theme.is_dark();
+                                        range
+                                            .map(|idx| {
+                                                let f = &detail_list.files[idx];
+                                                let (badge_txt, badge_bg, badge_fg) =
+                                                    file_kind_badge(f.kind, is_dark);
+                                                let is_active = idx == selected_file_idx;
+                                                let repo_file = repo_list.clone();
+                                                h_flex()
+                                                    .id(("stash-file-item", idx))
+                                                    .w_full()
+                                                    .h(px(26.0))
+                                                    .px(px(6.0))
+                                                    .gap(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .when(is_active, |row| {
+                                                        row.bg(theme.secondary)
+                                                            .text_color(theme.foreground)
+                                                    })
+                                                    .when(!is_active, |row| {
+                                                        row.text_color(theme.foreground)
+                                                            .hover(|h| {
+                                                                h.bg(theme.secondary.opacity(0.6))
+                                                            })
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        repo_file.update(cx, |r, cx| {
+                                                            r.select_stash_file(idx, cx)
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(4.0))
+                                                            .flex_none()
+                                                            .bg(badge_bg)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(badge_fg)
+                                                            .child(badge_txt),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.5))
+                                                            .child(f.path.clone()),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_none()
+                                                            .gap(px(4.0))
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(11.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(0x16A34A))
+                                                                    .child(format!(
+                                                                        "+{}",
+                                                                        f.additions
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(0xEF4444))
+                                                                    .child(format!(
+                                                                        "-{}",
+                                                                        f.deletions
+                                                                    )),
+                                                            ),
+                                                    )
+                                            })
+                                            .collect()
+                                    },
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .child(f.path.clone()),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_none()
-                                        .gap(px(4.0))
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_size(px(11.0))
-                                        .child(
-                                            div()
-                                                .text_color(rgb(0x16A34A))
-                                                .child(format!("+{}", f.additions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(rgb(0xEF4444))
-                                                .child(format!("-{}", f.deletions)),
-                                        ),
-                                )
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .min_w_0()
-                        .child(match d.files.get(selected_file_idx) {
-                            Some(file) => match diff_mode {
-                                DiffViewMode::Unified => render_unified_diff(file, cx),
-                                DiffViewMode::SideBySide => render_split_diff(file, cx),
-                            },
-                            None => v_flex()
                                 .size_full()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("此储藏不包含文件变更")
-                                .into_any_element(),
-                        }),
-                )
-                .into_any_element(),
+                                .track_scroll(&stash_files_scroll_handle),
+                            )
+                            .child(
+                                Scrollbar::vertical(&stash_files_scroll_handle)
+                                    .mode(ScrollbarMode::Always),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .child(match d.files.get(selected_file_idx) {
+                                Some(file) => match diff_mode {
+                                    DiffViewMode::Unified => {
+                                        render_unified_diff_with_options(file, diff_opts, cx)
+                                    }
+                                    DiffViewMode::SideBySide => {
+                                        render_split_diff_with_options(file, diff_opts, cx)
+                                    }
+                                },
+                                None => v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("此储藏不包含文件变更")
+                                    .into_any_element(),
+                            }),
+                    )
+                    .into_any_element()
+            }
         }))
         .into_any_element()
 }

@@ -1,6 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -48,7 +48,9 @@ pub fn render_compare_view(
     let state = repo.read(cx);
     let detail = state.compare_detail.clone();
     let is_loading = state.is_loading_compare;
+    let is_loading_file = state.is_loading_compare_file_diff;
     let selected_idx = state.selected_compare_file_index;
+    let files_scroll_handle = state.compare_files_scroll_handle.clone();
     let diff_mode = state.diff_mode;
     let diff_wrap = state.diff_wrap_lines;
     let diff_search_q = state.diff_search_query.clone();
@@ -186,83 +188,112 @@ pub fn render_compare_view(
                     .child("两个目标之间没有文件差异")
                     .into_any_element()
             } else {
+                let detail_list = d.clone();
+                let file_count = d.files.len();
+                let repo_list = repo.clone();
                 h_flex()
                     .size_full()
                     .child(
-                        // 左侧变更文件列表
-                        v_flex()
-                            .id("compare-file-list")
+                        // 左侧变更文件列表（虚拟化滚动，支持数千变更文件流畅滚动）
+                        div()
+                            .relative()
                             .w(px(280.0))
                             .h_full()
                             .flex_none()
-                            .overflow_y_scrollbar()
                             .border_r_1()
                             .border_color(theme.border)
                             .bg(theme.sidebar)
                             .p(px(6.0))
-                            .gap(px(2.0))
-                            .children(d.files.iter().enumerate().map(|(idx, f)| {
-                                let is_active = idx == selected_idx;
-                                let (badge_txt, badge_bg, badge_fg) =
-                                    status_badge_style(f.kind, is_dark);
-                                let repo_sel = repo.clone();
-                                h_flex()
-                                    .id(("compare-file-row", idx))
-                                    .w_full()
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .when(is_active, |r| {
-                                        r.bg(if is_dark {
-                                            rgba(0x1E3A8A66)
-                                        } else {
-                                            rgba(0xDBEAFEFF)
-                                        })
-                                        .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .when(!is_active, |r| {
-                                        r.hover(|h| h.bg(theme.secondary.opacity(0.6)))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        repo_sel.update(cx, |r, cx| r.select_compare_file(idx, cx));
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .rounded(px(3.0))
-                                            .flex_none()
-                                            .bg(badge_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .line_height(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(badge_fg)
-                                            .child(badge_txt),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .text_color(theme.foreground)
-                                            .child(f.path.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("+{} -{}", f.additions, f.deletions)),
-                                    )
-                            })),
+                            .child(
+                                uniform_list(
+                                    "compare-files-uniform-list",
+                                    file_count,
+                                    move |range, _window, cx| {
+                                        let theme = cx.theme();
+                                        let is_dark = theme.is_dark();
+                                        range
+                                            .map(|idx| {
+                                                let f = &detail_list.files[idx];
+                                                let is_active = idx == selected_idx;
+                                                let (badge_txt, badge_bg, badge_fg) =
+                                                    status_badge_style(f.kind, is_dark);
+                                                let repo_sel = repo_list.clone();
+                                                h_flex()
+                                                    .id(("compare-file-row", idx))
+                                                    .w_full()
+                                                    .h(px(26.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(4.0))
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .cursor_pointer()
+                                                    .when(is_active, |r| {
+                                                        r.bg(if is_dark {
+                                                            rgba(0x1E3A8A66)
+                                                        } else {
+                                                            rgba(0xDBEAFEFF)
+                                                        })
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                    })
+                                                    .when(!is_active, |r| {
+                                                        r.hover(|h| {
+                                                            h.bg(theme.secondary.opacity(0.6))
+                                                        })
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        repo_sel.update(cx, |r, cx| {
+                                                            r.select_compare_file(idx, cx)
+                                                        });
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(15.0))
+                                                            .h(px(15.0))
+                                                            .rounded(px(3.0))
+                                                            .flex_none()
+                                                            .bg(badge_bg)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(10.0))
+                                                            .line_height(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(badge_fg)
+                                                            .child(badge_txt),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.5))
+                                                            .text_color(theme.foreground)
+                                                            .child(f.path.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "+{} -{}",
+                                                                f.additions, f.deletions
+                                                            )),
+                                                    )
+                                            })
+                                            .collect()
+                                    },
+                                )
+                                .size_full()
+                                .track_scroll(&files_scroll_handle),
+                            )
+                            .child(
+                                Scrollbar::vertical(&files_scroll_handle)
+                                    .mode(ScrollbarMode::Always),
+                            ),
                     )
                     .child(div().flex_1().h_full().min_w_0().child(
                         match d.files.get(selected_idx) {
@@ -372,7 +403,34 @@ pub fn render_compare_view(
                                             ),
                                     )
                                     .child(div().flex_1().min_h_0().w_full().child(
-                                        if let Some(img_diff) = &file.image_diff {
+                                        if !file.hunks_loaded {
+                                            let repo_retry = repo.clone();
+                                            let mut pane = v_flex()
+                                                .size_full()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(8.0))
+                                                .text_size(px(12.5))
+                                                .text_color(theme.muted_foreground);
+                                            if is_loading_file {
+                                                pane = pane.child("正在按需加载该文件的 Diff…");
+                                            } else {
+                                                pane = pane
+                                                    .child("文件 Diff 尚未加载")
+                                                    .child(
+                                                        Button::new("compare-file-diff-retry")
+                                                            .outline()
+                                                            .label("加载 Diff")
+                                                            .on_click(move |_, _, cx| {
+                                                                repo_retry.update(cx, |r, cx| {
+                                                                    r.ensure_selected_compare_file_loaded(cx);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    );
+                                            }
+                                            pane.into_any_element()
+                                        } else if let Some(img_diff) = &file.image_diff {
                                             render_image_diff(img_diff, image_mode, Some(repo), cx)
                                         } else {
                                             match diff_mode {

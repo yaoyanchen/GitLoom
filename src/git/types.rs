@@ -170,6 +170,10 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+fn default_hunks_loaded() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
@@ -179,6 +183,9 @@ pub struct DiffFile {
     pub hunks: Vec<DiffHunk>,
     #[serde(default)]
     pub image_diff: Option<ImageDiffData>,
+    /// 懒加载标记：超大提交（>120 个文件）首次仅加载文件元数据，选中具体文件时再按需加载 Hunk
+    #[serde(default = "default_hunks_loaded")]
+    pub hunks_loaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

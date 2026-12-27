@@ -357,6 +357,7 @@ mod tests {
             additions: 2,
             deletions: 1,
             image_diff: None,
+            hunks_loaded: true,
             hunks: vec![DiffHunk {
                 header: "@@ -1,3 +1,4 @@".to_string(),
                 old_start: 1,

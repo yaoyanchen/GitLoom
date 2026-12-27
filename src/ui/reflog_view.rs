@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -65,11 +67,11 @@ pub fn render_reflog_view(
     cx: &App,
 ) -> impl IntoElement {
     let state = repo.read(cx);
-    let entries = state.reflog_entries.clone();
+    let entries = Arc::new(state.reflog_entries.clone());
     let selected_idx = state.selected_reflog_index;
     let is_loading = state.is_loading_reflog;
+    let reflog_scroll_handle = state.reflog_scroll_handle.clone();
     let theme = cx.theme();
-    let is_dark = theme.is_dark();
 
     let repo_refresh = repo.clone();
     let selected_entry = selected_idx.and_then(|i| entries.get(i)).cloned();
@@ -222,132 +224,153 @@ pub fn render_reflog_view(
                 .child(div().w(px(110.0)).flex_none().child("操作人"))
                 .child(div().w(px(125.0)).flex_none().text_right().child("时间")),
         )
-        .child(
-            v_flex()
-                .id("reflog-list-scroll")
+        .child(if is_loading {
+            div()
+                .flex_1()
+                .p(px(20.0))
+                .text_size(px(12.5))
+                .text_color(theme.muted_foreground)
+                .child("正在加载 Reflog...")
+                .into_any_element()
+        } else if entries.is_empty() {
+            div()
+                .flex_1()
+                .p(px(20.0))
+                .text_size(px(12.5))
+                .text_color(theme.muted_foreground)
+                .child("当前仓库暂无 HEAD Reflog 记录")
+                .into_any_element()
+        } else {
+            let entries_v = entries.clone();
+            let entry_count = entries.len();
+            let repo_v = repo.clone();
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .when(is_loading, |el| {
-                    el.child(
-                        div()
-                            .p(px(20.0))
-                            .text_size(px(12.5))
-                            .text_color(theme.muted_foreground)
-                            .child("正在加载 Reflog..."),
-                    )
-                })
-                .when(!is_loading && entries.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .p(px(20.0))
-                            .text_size(px(12.5))
-                            .text_color(theme.muted_foreground)
-                            .child("当前仓库暂无 HEAD Reflog 记录"),
-                    )
-                })
-                .children(entries.iter().enumerate().map(|(idx, entry)| {
-                    let is_sel = selected_idx == Some(idx);
-                    let (act_bg, act_fg) = action_badge_colors(&entry.action, is_dark);
-                    let repo_sel = repo.clone();
-                    let repo_dbl = repo.clone();
-                    let oid_dbl = entry.oid.clone();
+                .w_full()
+                .child(
+                    uniform_list(
+                        "reflog-uniform-list",
+                        entry_count,
+                        move |range, _window, cx| {
+                            let theme = cx.theme();
+                            let is_dark = theme.is_dark();
+                            range
+                                .map(|idx| {
+                                    let entry = &entries_v[idx];
+                                    let is_sel = selected_idx == Some(idx);
+                                    let (act_bg, act_fg) =
+                                        action_badge_colors(&entry.action, is_dark);
+                                    let repo_sel = repo_v.clone();
+                                    let repo_dbl = repo_v.clone();
+                                    let oid_dbl = entry.oid.clone();
 
-                    h_flex()
-                        .id(("reflog-row", idx))
-                        .w_full()
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .items_center()
-                        .gap(px(10.0))
-                        .border_b_1()
-                        .border_color(theme.border.opacity(0.4))
-                        .cursor_pointer()
-                        .when(is_sel, |r| {
-                            r.bg(if is_dark {
-                                rgba(0x1E3A8A66)
-                            } else {
-                                rgba(0xDBEAFEFF)
-                            })
-                        })
-                        .when(!is_sel, |r| {
-                            r.hover(|h| h.bg(theme.secondary.opacity(0.55)))
-                        })
-                        .on_click(move |ev, _, cx| {
-                            repo_sel.update(cx, |r, cx| r.select_reflog_index(idx, cx));
-                            if ev.click_count() >= 2 {
-                                repo_dbl.update(cx, |r, cx| {
-                                    r.jump_to_oid(oid_dbl.clone(), cx);
-                                });
-                            }
-                        })
-                        .child(
-                            div()
-                                .w(px(76.0))
-                                .flex_none()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.5))
-                                .text_color(theme.muted_foreground)
-                                .child(entry.selector.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(66.0))
-                                .flex_none()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.5))
-                                .text_color(if is_dark {
-                                    rgb(0x60A5FA)
-                                } else {
-                                    rgb(0x2563EB)
+                                    h_flex()
+                                        .id(("reflog-row", idx))
+                                        .w_full()
+                                        .h(px(28.0))
+                                        .px(px(12.0))
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .border_b_1()
+                                        .border_color(theme.border.opacity(0.4))
+                                        .cursor_pointer()
+                                        .when(is_sel, |r| {
+                                            r.bg(if is_dark {
+                                                rgba(0x1E3A8A66)
+                                            } else {
+                                                rgba(0xDBEAFEFF)
+                                            })
+                                        })
+                                        .when(!is_sel, |r| {
+                                            r.hover(|h| h.bg(theme.secondary.opacity(0.55)))
+                                        })
+                                        .on_click(move |ev, _, cx| {
+                                            repo_sel.update(cx, |r, cx| {
+                                                r.select_reflog_index(idx, cx)
+                                            });
+                                            if ev.click_count() >= 2 {
+                                                repo_dbl.update(cx, |r, cx| {
+                                                    r.jump_to_oid(oid_dbl.clone(), cx);
+                                                });
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(76.0))
+                                                .flex_none()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(theme.muted_foreground)
+                                                .child(entry.selector.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(66.0))
+                                                .flex_none()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(11.5))
+                                                .text_color(if is_dark {
+                                                    rgb(0x60A5FA)
+                                                } else {
+                                                    rgb(0x2563EB)
+                                                })
+                                                .child(entry.short_oid.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(96.0))
+                                                .flex_none()
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(act_bg)
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(act_fg)
+                                                        .truncate()
+                                                        .child(entry.action.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.foreground)
+                                                .child(entry.message.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(110.0))
+                                                .flex_none()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.muted_foreground)
+                                                .child(entry.committer.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(125.0))
+                                                .flex_none()
+                                                .text_right()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child(format_time(entry.timestamp)),
+                                        )
                                 })
-                                .child(entry.short_oid.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(96.0))
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(act_bg)
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(act_fg)
-                                        .truncate()
-                                        .child(entry.action.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .text_color(theme.foreground)
-                                .child(entry.message.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(110.0))
-                                .flex_none()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(theme.muted_foreground)
-                                .child(entry.committer.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(125.0))
-                                .flex_none()
-                                .text_right()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(format_time(entry.timestamp)),
-                        )
-                })),
-        )
+                                .collect()
+                        },
+                    )
+                    .size_full()
+                    .track_scroll(&reflog_scroll_handle),
+                )
+                .child(Scrollbar::vertical(&reflog_scroll_handle).mode(ScrollbarMode::Always))
+                .into_any_element()
+        })
 }

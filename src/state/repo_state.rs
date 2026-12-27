@@ -13,8 +13,8 @@ use crate::git::types::{
     BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget,
     DateRangeFilter, DiffFile, DiffLoadOptions, DiffViewMode, FileChangeKind, FileHistoryEntry,
     FileInspectorMode, FilePreviewContent, ImageDiffMode, MainViewMode, ReflogEntryInfo,
-    RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeStatus,
-    WorktreeInfo,
+    RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeFile,
+    WorkingTreeStatus, WorktreeInfo,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -140,8 +140,9 @@ pub struct RepoState {
     pub selected_commits: HashSet<String>,
     /// 提交历史 Shift 区间选择的锚点 OID
     pub commit_selection_anchor: Option<String>,
-    pub selected_diff: Option<CommitDetail>,
+    pub selected_diff: Option<Arc<CommitDetail>>,
     pub selected_file_index: usize,
+    pub is_loading_selected_file_diff: bool,
     /// 提交文件树按目录缓存：key 为目录相对路径（`""` 表示根目录）
     pub commit_tree_children: BTreeMap<String, Vec<TreeDirEntry>>,
     /// 提交文件树当前已展开的目录路径集合
@@ -150,11 +151,13 @@ pub struct RepoState {
     pub loading_tree_dirs: HashSet<String>,
     pub commit_tree_oid: Option<String>,
     pub selected_tree_file: Option<String>,
-    pub selected_tree_preview: Option<FilePreviewContent>,
+    pub selected_tree_preview: Option<Arc<FilePreviewContent>>,
+    /// 文件树文本预览预拆行缓存，避免每帧重新 split
+    pub selected_tree_preview_lines: Arc<Vec<String>>,
     pub is_loading_tree: bool,
     pub is_loading_tree_preview: bool,
     pub selected_stash_index: Option<usize>,
-    pub selected_stash_detail: Option<CommitDetail>,
+    pub selected_stash_detail: Option<Arc<CommitDetail>>,
     pub selected_stash_file_index: usize,
     pub is_loading_stash: bool,
     pub working_tree: WorkingTreeStatus,
@@ -163,7 +166,13 @@ pub struct RepoState {
     pub selected_wt_files: HashSet<(String, bool)>,
     /// 本地更改列表 Shift 区间选择锚点
     pub wt_selection_anchor: Option<(String, bool)>,
-    pub selected_wt_diff: Option<DiffFile>,
+    pub selected_wt_diff: Option<Arc<DiffFile>>,
+    pub cached_wt_conflicted: Arc<Vec<WorkingTreeFile>>,
+    pub cached_wt_unstaged_rows: Arc<Vec<crate::ui::changes_view::FlatTreeRow>>,
+    pub cached_wt_staged_rows: Arc<Vec<crate::ui::changes_view::FlatTreeRow>>,
+    pub cached_wt_visible_order: Arc<Vec<(String, bool)>>,
+    pub cached_wt_unstaged_stats: (usize, usize, usize),
+    pub cached_wt_staged_stats: (usize, usize, usize),
     /// 本地更改 Diff 中按行选中的集合，元素为 `(hunk_idx, line_idx)`
     pub selected_diff_lines: HashSet<(usize, usize)>,
     /// 本地更改 Diff 鼠标拖拽选行锚点 `(hunk_idx, line_idx)`
@@ -193,7 +202,7 @@ pub struct RepoState {
     pub file_inspector_return_view: MainViewMode,
     pub file_history_entries: Vec<FileHistoryEntry>,
     pub selected_file_history_oid: Option<String>,
-    pub selected_file_history_diff: Option<DiffFile>,
+    pub selected_file_history_diff: Option<Arc<DiffFile>>,
     pub is_loading_file_history: bool,
     pub is_loading_file_history_diff: bool,
     pub file_blame_lines: Arc<Vec<BlameLine>>,
@@ -225,9 +234,10 @@ pub struct RepoState {
     blame_load_gen: u64,
     // ---- 第二阶段 2B：双提交 / 双分支差异对比 ----
     pub compare_pin: Option<CompareTarget>,
-    pub compare_detail: Option<CompareDetail>,
+    pub compare_detail: Option<Arc<CompareDetail>>,
     pub selected_compare_file_index: usize,
     pub is_loading_compare: bool,
+    pub is_loading_compare_file_diff: bool,
     pub compare_return_view: MainViewMode,
     // ---- 第二阶段 2C：高级提交搜索 ----
     pub search_date_range: DateRangeFilter,
@@ -263,9 +273,23 @@ pub struct RepoState {
     /// 上次 reload 时的轻量仓库指纹（分支 tip + 工作区状态/文件修改时间 + 暂停操作态）
     last_repo_fingerprint: Option<String>,
     pub list_scroll_handle: UniformListScrollHandle,
+    pub diff_virtual_scroll_handle: UniformListScrollHandle,
+    pub diff_horizontal_scroll_handle: ScrollHandle,
+    pub details_files_scroll_handle: UniformListScrollHandle,
+    pub changes_files_scroll_handle: UniformListScrollHandle,
+    pub commit_tree_scroll_handle: UniformListScrollHandle,
+    pub tree_preview_scroll_handle: UniformListScrollHandle,
+    pub stash_files_scroll_handle: UniformListScrollHandle,
+    pub compare_files_scroll_handle: UniformListScrollHandle,
+    pub file_history_scroll_handle: UniformListScrollHandle,
+    pub reflog_scroll_handle: UniformListScrollHandle,
+    pub wt_unstaged_scroll_handle: UniformListScrollHandle,
+    pub wt_staged_scroll_handle: UniformListScrollHandle,
     _load_task: Option<Task<()>>,
     _stale_check_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
+    _selected_file_diff_task: Option<Task<()>>,
+    pending_selected_file_diff: Option<(String, usize, String)>,
     _tree_task: Option<Task<()>>,
     _tree_dir_tasks: HashMap<String, Task<()>>,
     _tree_preview_task: Option<Task<()>>,
@@ -275,6 +299,8 @@ pub struct RepoState {
     _file_history_diff_task: Option<Task<()>>,
     _file_blame_task: Option<Task<()>>,
     _compare_task: Option<Task<()>>,
+    _compare_file_diff_task: Option<Task<()>>,
+    pending_compare_file_diff: Option<(String, String, usize, String)>,
     _reflog_task: Option<Task<()>>,
     _advanced_search_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
@@ -321,12 +347,14 @@ impl RepoState {
             commit_selection_anchor: None,
             selected_diff: None,
             selected_file_index: 0,
+            is_loading_selected_file_diff: false,
             commit_tree_children: BTreeMap::new(),
             expanded_tree_dirs: HashSet::new(),
             loading_tree_dirs: HashSet::new(),
             commit_tree_oid: None,
             selected_tree_file: None,
             selected_tree_preview: None,
+            selected_tree_preview_lines: Arc::new(Vec::new()),
             is_loading_tree: false,
             is_loading_tree_preview: false,
             selected_stash_index: None,
@@ -338,6 +366,12 @@ impl RepoState {
             selected_wt_files: HashSet::new(),
             wt_selection_anchor: None,
             selected_wt_diff: None,
+            cached_wt_conflicted: Arc::new(Vec::new()),
+            cached_wt_unstaged_rows: Arc::new(Vec::new()),
+            cached_wt_staged_rows: Arc::new(Vec::new()),
+            cached_wt_visible_order: Arc::new(Vec::new()),
+            cached_wt_unstaged_stats: (0, 0, 0),
+            cached_wt_staged_stats: (0, 0, 0),
             selected_diff_lines: HashSet::new(),
             diff_drag_anchor: None,
             diff_drag_active: false,
@@ -377,6 +411,7 @@ impl RepoState {
             compare_detail: None,
             selected_compare_file_index: 0,
             is_loading_compare: false,
+            is_loading_compare_file_diff: false,
             compare_return_view: MainViewMode::History,
             search_date_range: DateRangeFilter::All,
             search_regex_mode: false,
@@ -404,9 +439,23 @@ impl RepoState {
             reload_gen: 0,
             last_repo_fingerprint: None,
             list_scroll_handle: UniformListScrollHandle::new(),
+            diff_virtual_scroll_handle: UniformListScrollHandle::new(),
+            diff_horizontal_scroll_handle: ScrollHandle::new(),
+            details_files_scroll_handle: UniformListScrollHandle::new(),
+            changes_files_scroll_handle: UniformListScrollHandle::new(),
+            commit_tree_scroll_handle: UniformListScrollHandle::new(),
+            tree_preview_scroll_handle: UniformListScrollHandle::new(),
+            stash_files_scroll_handle: UniformListScrollHandle::new(),
+            compare_files_scroll_handle: UniformListScrollHandle::new(),
+            file_history_scroll_handle: UniformListScrollHandle::new(),
+            reflog_scroll_handle: UniformListScrollHandle::new(),
+            wt_unstaged_scroll_handle: UniformListScrollHandle::new(),
+            wt_staged_scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
             _stale_check_task: None,
             _diff_task: None,
+            _selected_file_diff_task: None,
+            pending_selected_file_diff: None,
             _tree_task: None,
             _tree_dir_tasks: HashMap::new(),
             _tree_preview_task: None,
@@ -416,6 +465,8 @@ impl RepoState {
             _file_history_diff_task: None,
             _file_blame_task: None,
             _compare_task: None,
+            _compare_file_diff_task: None,
+            pending_compare_file_diff: None,
             _reflog_task: None,
             _advanced_search_task: None,
             _action_task: None,
@@ -636,6 +687,7 @@ impl RepoState {
                         state.repo_operation = snapshot.repo_operation;
                         state.is_rebasing = snapshot.repo_operation == RepoOperationState::Rebasing;
                         state.working_tree = snapshot.working_tree;
+                        state.rebuild_changes_tree_cache();
                         state.last_repo_fingerprint = fingerprint;
                         state.last_error = None;
                         state.recompute_filtered_indices();
@@ -910,7 +962,11 @@ impl RepoState {
             self.commit_tree_oid = None;
             self.selected_tree_file = None;
             self.selected_tree_preview = None;
+            self.selected_tree_preview_lines = Arc::new(Vec::new());
         }
+        self.is_loading_selected_file_diff = false;
+        self._selected_file_diff_task = None;
+        self.pending_selected_file_diff = None;
         cx.notify();
 
         let path = self.repo_path.clone();
@@ -922,7 +978,7 @@ impl RepoState {
             let result = bg
                 .spawn(async move {
                     let reader = GitReader::open(&path)?;
-                    reader.load_commit_detail_with_options(&target_oid, diff_opts)
+                    reader.load_commit_detail_lazy(&target_oid, diff_opts)
                 })
                 .await;
 
@@ -933,8 +989,11 @@ impl RepoState {
                 state.is_loading_diff = false;
                 match result {
                     Ok(detail) => {
-                        state.selected_diff = Some(detail);
+                        state.selected_diff = Some(Arc::new(detail));
                         state.selected_file_index = 0;
+                        if state.detail_tab == DetailTab::Changes {
+                            state.ensure_selected_commit_file_loaded(cx);
+                        }
                     }
                     Err(err) => {
                         state.last_error = Some(format!("加载提交详情失败: {err:#}"));
@@ -1174,6 +1233,9 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let same_target = self.selected_wt_file.as_ref() == Some(&(file_path.clone(), staged));
+        if !same_target {
+            self.reset_diff_virtual_scroll();
+        }
         self.selected_wt_file = Some((file_path.clone(), staged));
         if !(preserve_selection_if_unchanged && same_target) {
             self.selected_diff_lines.clear();
@@ -1200,7 +1262,7 @@ impl RepoState {
                 match result {
                     Ok(diff) => {
                         let unchanged = preserve_selection_if_unchanged
-                            && match (state.selected_wt_diff.as_ref(), diff.as_ref()) {
+                            && match (state.selected_wt_diff.as_deref(), diff.as_ref()) {
                                 (Some(old), Some(new)) => old.hunks == new.hunks,
                                 (None, None) => true,
                                 _ => false,
@@ -1208,7 +1270,7 @@ impl RepoState {
                         if !unchanged {
                             state.selected_diff_lines.clear();
                         }
-                        state.selected_wt_diff = diff;
+                        state.selected_wt_diff = diff.map(Arc::new);
                     }
                     Err(err) => {
                         state.selected_diff_lines.clear();
@@ -1780,10 +1842,10 @@ impl RepoState {
         if self.active_view == MainViewMode::Compare {
             if let Some(detail) = self.compare_detail.clone() {
                 self.open_compare(
-                    detail.base.oid,
-                    detail.head.oid,
-                    detail.base.label,
-                    detail.head.label,
+                    detail.base.oid.clone(),
+                    detail.head.oid.clone(),
+                    detail.base.label.clone(),
+                    detail.head.label.clone(),
                     cx,
                 );
             }
@@ -1817,7 +1879,7 @@ impl RepoState {
                 .selected_diff
                 .as_ref()
                 .and_then(|d| d.files.get(self.selected_file_index)),
-            MainViewMode::Changes => self.selected_wt_diff.as_ref(),
+            MainViewMode::Changes => self.selected_wt_diff.as_deref(),
             MainViewMode::Stash => self
                 .selected_stash_detail
                 .as_ref()
@@ -1826,7 +1888,7 @@ impl RepoState {
                 .compare_detail
                 .as_ref()
                 .and_then(|d| d.files.get(self.selected_compare_file_index)),
-            MainViewMode::FileInspector => self.selected_file_history_diff.as_ref(),
+            MainViewMode::FileInspector => self.selected_file_history_diff.as_deref(),
             MainViewMode::Reflog => None,
         }
     }
@@ -1852,11 +1914,24 @@ impl RepoState {
         cx.notify();
     }
 
-    /// 将当前 Diff 滚动容器定位到 `diff_search_active_index` 对应的命中行（仅当不在可视区内时最小滚动露出）
+    /// 将当前 Diff 滚动容器定位到 `diff_search_active_index` 对应的命中行（支持普通与大文件虚拟化双路径）
     pub fn scroll_to_active_diff_search_match(&self) {
         let Some(file) = self.active_diff_file() else {
             return;
         };
+        if !self.diff_wrap_lines
+            && crate::ui::diff_view::should_virtualize_diff(file)
+            && let Some(row_idx) = crate::ui::diff_view::virtual_diff_search_hit_row(
+                file,
+                &self.diff_search_query,
+                self.diff_search_active_index,
+                self.diff_mode,
+            )
+        {
+            self.diff_virtual_scroll_handle
+                .scroll_to_item(row_idx, ScrollStrategy::Center);
+            return;
+        }
         let Some(estimated_y) = crate::ui::diff_view::estimate_diff_search_hit_y(
             file,
             &self.diff_search_query,
@@ -1918,26 +1993,39 @@ impl RepoState {
         out
     }
 
-    pub fn toggle_changes_flat_mode(&mut self, cx: &mut Context<Self>) {
-        self.changes_flat_mode = !self.changes_flat_mode;
-        cx.notify();
-    }
-
-    pub fn set_changes_filter(&mut self, query: String, cx: &mut Context<Self>) {
-        self.changes_filter = query;
-        cx.notify();
-    }
-
-    /// 获取与当前渲染顺序严格一致的可见本地更改文件列表（尊重树状/列表模式、折叠目录与过滤关键字）
-    fn filtered_wt_file_list(&self) -> Vec<(String, bool)> {
-        crate::ui::changes_view::visible_wt_file_order(
+    /// 当工作区状态、过滤词、树状/列表模式或目录折叠状态变化时重建本地更改目录树缓存，避免每帧重复建树
+    pub fn rebuild_changes_tree_cache(&mut self) {
+        let cache = crate::ui::changes_view::build_changes_tree_cache(
             &self.working_tree.conflicted,
             &self.working_tree.unstaged,
             &self.working_tree.staged,
             &self.changes_filter,
             self.changes_flat_mode,
             &self.collapsed_groups,
-        )
+        );
+        self.cached_wt_conflicted = Arc::new(cache.conflicted);
+        self.cached_wt_unstaged_rows = Arc::new(cache.unstaged_rows);
+        self.cached_wt_staged_rows = Arc::new(cache.staged_rows);
+        self.cached_wt_visible_order = Arc::new(cache.visible_order);
+        self.cached_wt_unstaged_stats = cache.unstaged_stats;
+        self.cached_wt_staged_stats = cache.staged_stats;
+    }
+
+    pub fn toggle_changes_flat_mode(&mut self, cx: &mut Context<Self>) {
+        self.changes_flat_mode = !self.changes_flat_mode;
+        self.rebuild_changes_tree_cache();
+        cx.notify();
+    }
+
+    pub fn set_changes_filter(&mut self, query: String, cx: &mut Context<Self>) {
+        self.changes_filter = query;
+        self.rebuild_changes_tree_cache();
+        cx.notify();
+    }
+
+    /// 获取与当前渲染顺序严格一致的可见本地更改文件列表（直接复用目录树缓存）
+    fn filtered_wt_file_list(&self) -> Vec<(String, bool)> {
+        (*self.cached_wt_visible_order).clone()
     }
 
     /// 本地更改视图下使用 ↑ / ↓ / PageUp / PageDown 键盘切换选中文件（自动遵循文件过滤条件）
@@ -2425,6 +2513,8 @@ impl RepoState {
             self.detail_tab = tab;
             if tab == DetailTab::FileTree {
                 self.ensure_commit_tree_loaded(cx);
+            } else if tab == DetailTab::Changes {
+                self.ensure_selected_commit_file_loaded(cx);
             }
             cx.notify();
         }
@@ -2446,6 +2536,7 @@ impl RepoState {
         self._tree_dir_tasks.clear();
         self.selected_tree_file = None;
         self.selected_tree_preview = None;
+        self.selected_tree_preview_lines = Arc::new(Vec::new());
         cx.notify();
 
         let repo_path = self.repo_path.clone();
@@ -2543,6 +2634,10 @@ impl RepoState {
         let Some(commit_oid) = self.selected_commit.clone() else {
             return;
         };
+        if self.selected_tree_file.as_deref() != Some(file_path.as_str()) {
+            self.tree_preview_scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top);
+        }
         self.selected_tree_file = Some(file_path.clone());
         self.is_loading_tree_preview = true;
         cx.notify();
@@ -2566,9 +2661,21 @@ impl RepoState {
                 }
                 state.is_loading_tree_preview = false;
                 match result {
-                    Ok(preview) => state.selected_tree_preview = Some(preview),
+                    Ok(preview) => {
+                        let lines: Vec<String> = preview
+                            .content
+                            .as_deref()
+                            .unwrap_or("")
+                            .lines()
+                            .take(20_000)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        state.selected_tree_preview_lines = Arc::new(lines);
+                        state.selected_tree_preview = Some(Arc::new(preview));
+                    }
                     Err(err) => {
                         state.selected_tree_preview = None;
+                        state.selected_tree_preview_lines = Arc::new(Vec::new());
                         state.show_feedback(
                             StatusBannerKind::Error,
                             format!("读取文件内容失败：{err}"),
@@ -2734,7 +2841,7 @@ impl RepoState {
                 state.is_loading_stash = false;
                 match result {
                     Ok(detail) => {
-                        state.selected_stash_detail = Some(detail);
+                        state.selected_stash_detail = Some(Arc::new(detail));
                         state.selected_stash_file_index = 0;
                     }
                     Err(err) => {
@@ -2754,6 +2861,7 @@ impl RepoState {
     pub fn select_stash_file(&mut self, file_index: usize, cx: &mut Context<Self>) {
         if self.selected_stash_file_index != file_index {
             self.selected_stash_file_index = file_index;
+            self.reset_diff_virtual_scroll();
             cx.notify();
         }
     }
@@ -2843,6 +2951,8 @@ impl RepoState {
     pub fn open_file_diff(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected_file_index = index;
         self.detail_tab = DetailTab::Changes;
+        self.reset_diff_virtual_scroll();
+        self.ensure_selected_commit_file_loaded(cx);
         cx.notify();
     }
 
@@ -2864,8 +2974,99 @@ impl RepoState {
     pub fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.selected_file_index != index {
             self.selected_file_index = index;
-            cx.notify();
+            self.reset_diff_virtual_scroll();
         }
+        self.ensure_selected_commit_file_loaded(cx);
+        cx.notify();
+    }
+
+    /// 切换被查看的 Diff 文件时，将虚拟列表的纵向位置与横向偏移一并归零
+    fn reset_diff_virtual_scroll(&self) {
+        self.diff_virtual_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.diff_horizontal_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// 若当前选中的提交文件属于超大提交的懒加载占位项，则按需异步加载该单文件的 Diff Hunk
+    pub fn ensure_selected_commit_file_loaded(&mut self, cx: &mut Context<Self>) {
+        let idx = self.selected_file_index;
+        let Some(detail) = self.selected_diff.as_ref() else {
+            self.is_loading_selected_file_diff = false;
+            self.pending_selected_file_diff = None;
+            return;
+        };
+        let Some(file) = detail.files.get(idx) else {
+            self.is_loading_selected_file_diff = false;
+            self.pending_selected_file_diff = None;
+            return;
+        };
+        if file.hunks_loaded {
+            self._selected_file_diff_task = None;
+            self.is_loading_selected_file_diff = false;
+            self.pending_selected_file_diff = None;
+            return;
+        }
+        let key = (detail.oid.clone(), idx, file.path.clone());
+        if self.is_loading_selected_file_diff
+            && self.pending_selected_file_diff.as_ref() == Some(&key)
+        {
+            return;
+        }
+        let oid = key.0.clone();
+        let file_path = key.2.clone();
+        let repo_path = self.repo_path.clone();
+        let diff_opts = self.diff_options;
+        self.is_loading_selected_file_diff = true;
+        self.pending_selected_file_diff = Some(key.clone());
+        let bg = cx.background_executor().clone();
+        self._selected_file_diff_task = Some(cx.spawn(async move |this, cx| {
+            let target_oid = oid.clone();
+            let target_path = file_path.clone();
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_commit_single_file_diff(&target_oid, &target_path, diff_opts)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                let still_pending = state.pending_selected_file_diff.as_ref() == Some(&key);
+                if still_pending {
+                    state.is_loading_selected_file_diff = false;
+                    state.pending_selected_file_diff = None;
+                }
+                match result {
+                    Ok(Some(loaded_file)) => {
+                        if let Some(detail_arc) = state.selected_diff.as_mut()
+                            && detail_arc.oid == oid
+                            && let Some(slot) = Arc::make_mut(detail_arc).files.get_mut(idx)
+                            && slot.path == file_path
+                        {
+                            *slot = loaded_file;
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(detail_arc) = state.selected_diff.as_mut()
+                            && detail_arc.oid == oid
+                            && let Some(slot) = Arc::make_mut(detail_arc).files.get_mut(idx)
+                            && slot.path == file_path
+                        {
+                            slot.hunks_loaded = true;
+                        }
+                    }
+                    Err(err) => {
+                        if still_pending {
+                            state.show_feedback(
+                                StatusBannerKind::Error,
+                                format!("加载文件 Diff 失败：{err:#}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn set_branch_filter(&mut self, query: String, cx: &mut Context<Self>) {
@@ -2879,6 +3080,7 @@ impl RepoState {
         if !self.collapsed_groups.remove(&key) {
             self.collapsed_groups.insert(key);
         }
+        self.rebuild_changes_tree_cache();
         cx.notify();
     }
 
@@ -3101,6 +3303,9 @@ impl RepoState {
         let Some(path) = self.file_inspector_path.clone() else {
             return;
         };
+        if self.selected_file_history_oid.as_deref() != Some(oid.as_str()) {
+            self.reset_diff_virtual_scroll();
+        }
         self.selected_file_history_oid = Some(oid.clone());
         self.is_loading_file_history_diff = true;
         cx.notify();
@@ -3123,7 +3328,7 @@ impl RepoState {
                 }
                 state.is_loading_file_history_diff = false;
                 match result {
-                    Ok(diff) => state.selected_file_history_diff = diff,
+                    Ok(diff) => state.selected_file_history_diff = diff.map(Arc::new),
                     Err(err) => {
                         state.selected_file_history_diff = None;
                         state.show_feedback(
@@ -3381,7 +3586,11 @@ impl RepoState {
         }
         self.active_view = MainViewMode::Compare;
         self.is_loading_compare = true;
+        self.is_loading_compare_file_diff = false;
+        self._compare_file_diff_task = None;
+        self.pending_compare_file_diff = None;
         self.selected_compare_file_index = 0;
+        self.reset_diff_virtual_scroll();
         cx.notify();
 
         let repo_path = self.repo_path.clone();
@@ -3398,8 +3607,14 @@ impl RepoState {
                 state.is_loading_compare = false;
                 match result {
                     Ok(detail) => {
+                        state._compare_file_diff_task = None;
+                        state.pending_compare_file_diff = None;
+                        state.is_loading_compare_file_diff = false;
                         state.selected_compare_file_index = 0;
-                        state.compare_detail = Some(detail);
+                        state.compare_detail = Some(Arc::new(detail));
+                        if state.active_view == MainViewMode::Compare {
+                            state.ensure_selected_compare_file_loaded(cx);
+                        }
                     }
                     Err(err) => {
                         state.show_feedback(
@@ -3417,18 +3632,112 @@ impl RepoState {
     pub fn swap_compare_direction(&mut self, cx: &mut Context<Self>) {
         if let Some(detail) = self.compare_detail.clone() {
             self.open_compare(
-                detail.head.oid,
-                detail.base.oid,
-                detail.head.label,
-                detail.base.label,
+                detail.head.oid.clone(),
+                detail.base.oid.clone(),
+                detail.head.label.clone(),
+                detail.base.label.clone(),
                 cx,
             );
         }
     }
 
     pub fn select_compare_file(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.selected_compare_file_index != idx {
+            self.reset_diff_virtual_scroll();
+        }
         self.selected_compare_file_index = idx;
+        self.ensure_selected_compare_file_loaded(cx);
         cx.notify();
+    }
+
+    /// 若双提交对比中当前选中的文件为懒加载占位项，则按需异步加载单文件 Hunk
+    pub fn ensure_selected_compare_file_loaded(&mut self, cx: &mut Context<Self>) {
+        let idx = self.selected_compare_file_index;
+        let Some(detail) = self.compare_detail.as_ref() else {
+            self.is_loading_compare_file_diff = false;
+            self.pending_compare_file_diff = None;
+            return;
+        };
+        let Some(file) = detail.files.get(idx) else {
+            self.is_loading_compare_file_diff = false;
+            self.pending_compare_file_diff = None;
+            return;
+        };
+        if file.hunks_loaded {
+            self._compare_file_diff_task = None;
+            self.is_loading_compare_file_diff = false;
+            self.pending_compare_file_diff = None;
+            return;
+        }
+        let key = (
+            detail.base.oid.clone(),
+            detail.head.oid.clone(),
+            idx,
+            file.path.clone(),
+        );
+        if self.is_loading_compare_file_diff
+            && self.pending_compare_file_diff.as_ref() == Some(&key)
+        {
+            return;
+        }
+        let base_oid = key.0.clone();
+        let head_oid = key.1.clone();
+        let file_path = key.3.clone();
+        let repo_path = self.repo_path.clone();
+        let diff_opts = self.diff_options;
+        self.is_loading_compare_file_diff = true;
+        self.pending_compare_file_diff = Some(key.clone());
+        let bg = cx.background_executor().clone();
+        self._compare_file_diff_task = Some(cx.spawn(async move |this, cx| {
+            let b_oid = base_oid.clone();
+            let h_oid = head_oid.clone();
+            let t_path = file_path.clone();
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_compare_single_file_diff(&b_oid, &h_oid, &t_path, diff_opts)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                let still_pending = state.pending_compare_file_diff.as_ref() == Some(&key);
+                if still_pending {
+                    state.is_loading_compare_file_diff = false;
+                    state.pending_compare_file_diff = None;
+                }
+                match result {
+                    Ok(Some(loaded_file)) => {
+                        if let Some(detail_arc) = state.compare_detail.as_mut()
+                            && detail_arc.base.oid == base_oid
+                            && detail_arc.head.oid == head_oid
+                            && let Some(slot) = Arc::make_mut(detail_arc).files.get_mut(idx)
+                            && slot.path == file_path
+                        {
+                            *slot = loaded_file;
+                        }
+                    }
+                    Ok(None) => {
+                        if let Some(detail_arc) = state.compare_detail.as_mut()
+                            && detail_arc.base.oid == base_oid
+                            && detail_arc.head.oid == head_oid
+                            && let Some(slot) = Arc::make_mut(detail_arc).files.get_mut(idx)
+                            && slot.path == file_path
+                        {
+                            slot.hunks_loaded = true;
+                        }
+                    }
+                    Err(err) => {
+                        if still_pending {
+                            state.show_feedback(
+                                StatusBannerKind::Error,
+                                format!("加载对比文件 Diff 失败：{err:#}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn close_compare(&mut self, cx: &mut Context<Self>) {

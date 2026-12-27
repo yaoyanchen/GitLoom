@@ -1250,14 +1250,18 @@ pub fn detect_remote_protocol(url: &str) -> Option<&'static str> {
     }
 }
 
-/// 将常见 Git 远程 URL（HTTPS / SSH）转换为可在浏览器打开的网页地址
+/// 将常见 Git 远程 URL（HTTP / HTTPS / SSH）转换为可在浏览器打开的网页地址（保留原有 http:// 或 https:// 协议）
 pub fn remote_url_to_web_url(url: &str) -> Option<String> {
     let u = url.trim().trim_end_matches('/');
-    if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+    if let Some((scheme, rest)) = u
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| u.strip_prefix("http://").map(|r| ("http", r)))
+    {
         let cleaned = rest.strip_suffix(".git").unwrap_or(rest);
         let without_auth = cleaned.split('@').next_back().unwrap_or(cleaned);
         if without_auth.contains('/') {
-            return Some(format!("https://{without_auth}"));
+            return Some(format!("{scheme}://{without_auth}"));
         }
         return None;
     }
@@ -2124,6 +2128,24 @@ mod tests {
         assert_eq!(
             super::remote_commit_web_url(ssh_with_port, "abc1234").as_deref(),
             Some(expected_commit.as_str())
+        );
+        // 自建 HTTP 纯 IP / 带端口 Gitea 仓库应保留 http 协议，不可强转 https
+        let http_ip_url = concat!("http://", "192.0.2.10", "/gitea/demo.git");
+        let http_ip_web = concat!("http://", "192.0.2.10", "/gitea/demo");
+        let http_ip_commit = concat!("http://", "192.0.2.10", "/gitea/demo/commit/8248e7f");
+        assert_eq!(
+            super::remote_url_to_web_url(http_ip_url).as_deref(),
+            Some(http_ip_web)
+        );
+        assert_eq!(
+            super::remote_commit_web_url(http_ip_url, "8248e7f").as_deref(),
+            Some(http_ip_commit)
+        );
+        let http_ip_port_url = concat!("http://", "user:pass@192.0.2.10:3000", "/team/app.git");
+        let http_ip_port_commit = concat!("http://", "192.0.2.10:3000", "/team/app/commit/deadbeef");
+        assert_eq!(
+            super::remote_commit_web_url(http_ip_port_url, "deadbeef").as_deref(),
+            Some(http_ip_port_commit)
         );
         assert_eq!(
             super::remote_commit_web_url("git@ssh.dev.azure.com:v3/org/proj/repo", "abc1234"),
