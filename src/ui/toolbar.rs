@@ -5,11 +5,13 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use std::path::PathBuf;
+
 use crate::config::{AppThemeMode, TabPosition};
 use crate::git::cli::init_repo;
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
-use crate::ui::context_menu::{InputModalKind, UiOverlayState};
+use crate::ui::context_menu::{ContextMenuKind, InputModalKind, UiOverlayState};
 use crate::ui::fetch_dialog::FetchDialogState;
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
@@ -192,7 +194,7 @@ pub fn render_left_repo_tabs(
     let default_clone_parent = state
         .active_repo()
         .and_then(|r| r.read(cx).repo_path.parent().map(|p| p.to_path_buf()));
-    let items: Vec<(String, String, usize, usize, usize)> = state
+    let items: Vec<(String, PathBuf, String, usize, usize, usize)> = state
         .open_repos
         .iter()
         .map(|repo| {
@@ -202,9 +204,17 @@ pub fn render_left_repo_tabs(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| "HEAD".to_string());
             let (ahead, behind) = r.head_ahead_behind();
-            (r.display_name(), branch, r.working_tree.total_count(), ahead, behind)
+            (
+                r.display_name(),
+                r.repo_path.clone(),
+                branch,
+                r.working_tree.total_count(),
+                ahead,
+                behind,
+            )
         })
         .collect();
+    let total_tabs = items.len();
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let app_for_open = app_state.clone();
@@ -320,12 +330,16 @@ pub fn render_left_repo_tabs(
                 .gap(px(2.0))
                 .overflow_y_scroll()
                 .children(items.into_iter().enumerate().map(
-                    |(idx, (name, branch, changes, ahead, behind))| {
+                    |(idx, (name, repo_path, branch, changes, ahead, behind))| {
                         let is_active = idx == active_idx;
                         let app_for_tab = app_state.clone();
                         let app_for_close = app_state.clone();
+                        let app_for_mid = app_state.clone();
                         let app_for_drop = app_state.clone();
+                        let overlay_for_ctx = overlay.clone();
                         let drag_name = name.clone();
+                        let ctx_name = name.clone();
+                        let ctx_path = repo_path.clone();
                         let drop_ring = theme.ring;
                         let drop_bg = theme.secondary.opacity(0.85);
 
@@ -368,6 +382,25 @@ pub fn render_left_repo_tabs(
                             .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
                                 app_for_drop
                                     .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
+                            })
+                            .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                cx.stop_propagation();
+                                app_for_mid.update(cx, |s, cx| s.close_repo(idx, cx));
+                            })
+                            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                cx.stop_propagation();
+                                overlay_for_ctx.update(cx, |o, cx| {
+                                    o.open_menu(
+                                        ContextMenuKind::RepoTab {
+                                            position: ev.position,
+                                            index: idx,
+                                            repo_name: ctx_name.clone(),
+                                            repo_path: ctx_path.clone(),
+                                            total_count: total_tabs,
+                                        },
+                                        cx,
+                                    );
+                                });
                             })
                             .on_click(move |_, _, cx| {
                                 app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
@@ -465,18 +498,25 @@ pub fn render_toolbar(
     let default_clone_parent = active_repo
         .as_ref()
         .and_then(|r| r.read(cx).repo_path.parent().map(|p| p.to_path_buf()));
-    let tab_items: Vec<(String, usize, usize, usize)> = state
+    let tab_items: Vec<(String, PathBuf, usize, usize, usize)> = state
         .open_repos
         .iter()
         .map(|repo| {
             let r = repo.read(cx);
             let (ahead, behind) = r.head_ahead_behind();
-            (r.display_name(), r.working_tree.total_count(), ahead, behind)
+            (
+                r.display_name(),
+                r.repo_path.clone(),
+                r.working_tree.total_count(),
+                ahead,
+                behind,
+            )
         })
         .collect();
+    let total_top_tabs = tab_items.len();
     let active_repo_name = tab_items
         .get(active_idx)
-        .map(|(n, _, _, _)| n.clone())
+        .map(|(n, _, _, _, _)| n.clone())
         .unwrap_or_else(|| "Tine".to_string());
     let active_branch = active_repo
         .as_ref()
@@ -826,12 +866,16 @@ pub fn render_toolbar(
                     .border_color(theme.border)
                     .bg(theme.sidebar)
                     .children(tab_items.into_iter().enumerate().map(
-                        |(idx, (name, changes, ahead, behind))| {
+                        |(idx, (name, repo_path, changes, ahead, behind))| {
                             let is_active = idx == active_idx;
                             let app_for_tab = app_state.clone();
                             let app_for_close = app_state.clone();
+                            let app_for_mid = app_state.clone();
                             let app_for_drop = app_state.clone();
+                            let overlay_for_ctx = overlay.clone();
                             let drag_name = name.clone();
+                            let ctx_name = name.clone();
+                            let ctx_path = repo_path.clone();
                             let drop_ring = theme.ring;
                             let drop_bg = theme.secondary.opacity(0.85);
                             h_flex()
@@ -876,6 +920,25 @@ pub fn render_toolbar(
                                 .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
                                     app_for_drop
                                         .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
+                                })
+                                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    app_for_mid.update(cx, |s, cx| s.close_repo(idx, cx));
+                                })
+                                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                    cx.stop_propagation();
+                                    overlay_for_ctx.update(cx, |o, cx| {
+                                        o.open_menu(
+                                            ContextMenuKind::RepoTab {
+                                                position: ev.position,
+                                                index: idx,
+                                                repo_name: ctx_name.clone(),
+                                                repo_path: ctx_path.clone(),
+                                                total_count: total_top_tabs,
+                                            },
+                                            cx,
+                                        );
+                                    });
                                 })
                                 .on_click(move |_, _, cx| {
                                     app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));

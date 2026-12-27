@@ -689,6 +689,26 @@ pub fn open_url_in_browser(url: &str) -> Result<String> {
     Ok(format!("已在浏览器中打开 {url}"))
 }
 
+/// 在文件资源管理器中打开指定本地目录（可选自动创建不存在的配置目录）
+pub fn open_dir_in_explorer(dir: &Path, create_if_missing: bool) -> Result<String> {
+    if create_if_missing && !dir.exists() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("创建目录失败：{}", dir.display()))?;
+    }
+    let normalized = normalize_explorer_path(&dir.to_string_lossy());
+    if !dir.exists() {
+        bail!("目录不存在：{normalized}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&normalized)
+            .spawn()
+            .with_context(|| format!("打开文件资源管理器失败：{normalized}"))?;
+    }
+    Ok(format!("已在资源管理器中打开 {normalized}"))
+}
+
 pub fn commit_with_amend(
     repo_path: &Path,
     subject: &str,
@@ -1292,6 +1312,20 @@ pub fn remote_commit_web_url(url: &str, oid: &str) -> Option<String> {
     } else {
         Some(format!("{base}/commit/{oid}"))
     }
+}
+
+/// 从仓库远端地址映射中优先选择 `origin`（其次 `upstream` 或首个有效远端）转换为仓库主页网页链接
+pub fn preferred_remote_web_url(
+    remote_urls: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    for preferred in ["origin", "upstream"] {
+        if let Some(url) = remote_urls.get(preferred)
+            && let Some(link) = remote_url_to_web_url(url)
+        {
+            return Some(link);
+        }
+    }
+    remote_urls.values().find_map(|url| remote_url_to_web_url(url))
 }
 
 /// 从仓库远端地址映射中优先选择 `origin`（其次 `upstream` 或首个有效远端）拼接提交网页链接

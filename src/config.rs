@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub window_width: f32,
     #[serde(default = "default_window_height")]
     pub window_height: f32,
+    /// 命令面板最近执行过的命令 ID（按最近使用倒序排列，最多保留 12 条）
+    #[serde(default)]
+    pub recent_palette_commands: Vec<String>,
     /// 可选：Gravatar / Cravatar 头像 URL 模板（含 `{md5}` 占位符）
     #[serde(default = "default_avatar_gravatar_template")]
     pub avatar_gravatar_template: Option<String>,
@@ -102,6 +105,7 @@ impl Default for AppConfig {
             default_ignore_whitespace: false,
             window_width: default_window_width(),
             window_height: default_window_height(),
+            recent_palette_commands: Vec::new(),
             avatar_gravatar_template: default_avatar_gravatar_template(),
             avatar_github_id_template: default_avatar_github_id_template(),
             avatar_github_user_template: None,
@@ -110,8 +114,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn config_dir() -> Option<PathBuf> {
+        ProjectDirs::from("io", "tine", "Tine").map(|dirs| dirs.config_dir().to_path_buf())
+    }
+
     pub fn config_path() -> Option<PathBuf> {
-        ProjectDirs::from("io", "tine", "Tine").map(|dirs| dirs.config_dir().join("config.toml"))
+        Self::config_dir().map(|dir| dir.join("config.toml"))
     }
 
     pub fn load() -> Self {

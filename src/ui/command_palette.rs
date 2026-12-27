@@ -3,7 +3,9 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::config::AppThemeMode;
+use crate::config::{AppConfig, AppThemeMode};
+use crate::git::cli::{open_dir_in_explorer, open_url_in_browser, preferred_remote_web_url};
+use crate::git::merge_lab::create_merge_conflict_lab;
 use crate::git::types::{DiffViewMode, MainViewMode};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
@@ -28,6 +30,7 @@ pub enum PaletteAction {
     Pull,
     Push,
     Stash,
+    PopLatestStash,
     SwitchBranch,
     NewBranch,
     NewTag,
@@ -37,12 +40,19 @@ pub enum PaletteAction {
     ViewStash,
     ViewReflog,
     ToggleDiffMode,
+    ToggleDiffWrap,
+    ToggleIgnoreWhitespace,
+    CycleContextLines,
     ToggleAutoSplitHunks,
     OpenTerminal,
     OpenExplorer,
+    OpenRemoteInBrowser(String),
+    OpenConfigDir,
     OpenRepo,
     CloneRepo,
     InitRepo,
+    CreateMergeLab,
+    ReopenClosedRepo,
     SwitchRepo(usize),
     ToggleTheme,
     ToggleTabPosition,
@@ -50,6 +60,48 @@ pub enum PaletteAction {
     ToggleActivityLog,
     OpenSettings,
     ShowShortcuts,
+}
+
+impl PaletteAction {
+    /// 生成稳定的命令标识符，用于持久化「最近使用」置顶排序
+    pub fn command_id(&self) -> String {
+        match self {
+            Self::Fetch => "fetch".to_string(),
+            Self::Pull => "pull".to_string(),
+            Self::Push => "push".to_string(),
+            Self::Stash => "stash".to_string(),
+            Self::PopLatestStash => "pop_latest_stash".to_string(),
+            Self::SwitchBranch => "switch_branch".to_string(),
+            Self::NewBranch => "new_branch".to_string(),
+            Self::NewTag => "new_tag".to_string(),
+            Self::RefreshRepo => "refresh_repo".to_string(),
+            Self::ViewHistory => "view_history".to_string(),
+            Self::ViewChanges => "view_changes".to_string(),
+            Self::ViewStash => "view_stash".to_string(),
+            Self::ViewReflog => "view_reflog".to_string(),
+            Self::ToggleDiffMode => "toggle_diff_mode".to_string(),
+            Self::ToggleDiffWrap => "toggle_diff_wrap".to_string(),
+            Self::ToggleIgnoreWhitespace => "toggle_ignore_whitespace".to_string(),
+            Self::CycleContextLines => "cycle_context_lines".to_string(),
+            Self::ToggleAutoSplitHunks => "toggle_auto_split_hunks".to_string(),
+            Self::OpenTerminal => "open_terminal".to_string(),
+            Self::OpenExplorer => "open_explorer".to_string(),
+            Self::OpenRemoteInBrowser(_) => "open_remote_in_browser".to_string(),
+            Self::OpenConfigDir => "open_config_dir".to_string(),
+            Self::OpenRepo => "open_repo".to_string(),
+            Self::CloneRepo => "clone_repo".to_string(),
+            Self::InitRepo => "init_repo".to_string(),
+            Self::CreateMergeLab => "create_merge_lab".to_string(),
+            Self::ReopenClosedRepo => "reopen_closed_repo".to_string(),
+            Self::SwitchRepo(idx) => format!("switch_repo:{idx}"),
+            Self::ToggleTheme => "toggle_theme".to_string(),
+            Self::ToggleTabPosition => "toggle_tab_position".to_string(),
+            Self::CycleAutoFetch => "cycle_auto_fetch".to_string(),
+            Self::ToggleActivityLog => "toggle_activity_log".to_string(),
+            Self::OpenSettings => "open_settings".to_string(),
+            Self::ShowShortcuts => "show_shortcuts".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,10 +143,30 @@ pub fn fuzzy_match_score(haystack: &str, needle: &str) -> Option<usize> {
     }
 }
 
+/// 上下文行数展示标签（与 Diff 工具条的 3 行 / 10 行 / 全部档位保持一致）
+fn context_lines_label(ctx_lines: u32) -> String {
+    match ctx_lines {
+        0..=5 => "3 行".to_string(),
+        6..=50 => "10 行".to_string(),
+        _ => "全部".to_string(),
+    }
+}
+
+fn merge_lab_palette_item() -> PaletteItem {
+    PaletteItem {
+        title: "生成三方合并冲突测试仓库".to_string(),
+        category: "测试",
+        keywords: "merge lab conflict 三方合并 冲突 编辑器 测试 演示".to_string(),
+        shortcut: None,
+        action: PaletteAction::CreateMergeLab,
+    }
+}
+
 /// 根据当前应用与仓库状态动态构建可执行命令列表
 pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<PaletteItem> {
     let app = app_state.read(cx);
-    let has_repo = app.active_repo().is_some();
+    let active_repo = app.active_repo();
+    let has_recently_closed = !app.recently_closed_repos.is_empty();
     let theme_label = match app.theme {
         AppThemeMode::Dark => "切换到浅色外观",
         AppThemeMode::Light => "切换到深色外观",
@@ -105,7 +177,18 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
     };
 
     let mut items = Vec::new();
-    if has_repo {
+    if let Some(repo) = active_repo {
+        let (diff_wrap, ignore_ws, ctx_lines, stash_count, remote_web_url) = {
+            let r = repo.read(cx);
+            (
+                r.diff_wrap_lines,
+                r.diff_options.ignore_whitespace,
+                r.diff_options.context_lines,
+                r.stashes.len(),
+                preferred_remote_web_url(&r.remote_urls),
+            )
+        };
+        let ctx_label = context_lines_label(ctx_lines);
         items.extend([
             PaletteItem {
                 title: "抓取远端更新 (Fetch)".to_string(),
@@ -206,6 +289,37 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 action: PaletteAction::ToggleAutoSplitHunks,
             },
             PaletteItem {
+                title: if diff_wrap {
+                    "关闭 Diff 自动换行"
+                } else {
+                    "开启 Diff 自动换行"
+                }
+                .to_string(),
+                category: "视图",
+                keywords: "diff wrap 换行 自动换行 折行".to_string(),
+                shortcut: None,
+                action: PaletteAction::ToggleDiffWrap,
+            },
+            PaletteItem {
+                title: if ignore_ws {
+                    "Diff 显示空白差异（当前：忽略空白）"
+                } else {
+                    "Diff 忽略空白差异"
+                }
+                .to_string(),
+                category: "视图",
+                keywords: "diff whitespace 空白 缩进 忽略空白".to_string(),
+                shortcut: None,
+                action: PaletteAction::ToggleIgnoreWhitespace,
+            },
+            PaletteItem {
+                title: format!("切换 Diff 上下文行数（当前：{ctx_label}）"),
+                category: "视图",
+                keywords: "diff context 上下文 行数 展开".to_string(),
+                shortcut: None,
+                action: PaletteAction::CycleContextLines,
+            },
+            PaletteItem {
                 title: "在终端中打开当前仓库".to_string(),
                 category: "工具",
                 keywords: "terminal console powershell 终端".to_string(),
@@ -220,6 +334,24 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 action: PaletteAction::OpenExplorer,
             },
         ]);
+        if stash_count > 0 {
+            items.push(PaletteItem {
+                title: format!("弹出最新一条储藏 (Pop stash@{{0}}，共 {stash_count} 条)"),
+                category: "Git",
+                keywords: "stash pop 弹出 恢复 最新储藏".to_string(),
+                shortcut: None,
+                action: PaletteAction::PopLatestStash,
+            });
+        }
+        if let Some(url) = remote_web_url {
+            items.push(PaletteItem {
+                title: "在浏览器中打开远程仓库".to_string(),
+                category: "工具",
+                keywords: "remote browser web open 远端 浏览器 打开 仓库主页".to_string(),
+                shortcut: None,
+                action: PaletteAction::OpenRemoteInBrowser(url),
+            });
+        }
     }
 
     items.extend([
@@ -245,6 +377,16 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
             action: PaletteAction::InitRepo,
         },
     ]);
+    items.push(merge_lab_palette_item());
+    if has_recently_closed {
+        items.push(PaletteItem {
+            title: "重新打开最近关闭的仓库".to_string(),
+            category: "仓库",
+            keywords: "reopen closed tab repo 重新打开 最近关闭 标签页".to_string(),
+            shortcut: Some("Ctrl+Shift+T"),
+            action: PaletteAction::ReopenClosedRepo,
+        });
+    }
 
     // 为已打开的仓库生成快速切换条目
     for (idx, repo_ent) in app.open_repos.iter().enumerate() {
@@ -302,6 +444,13 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
             action: PaletteAction::OpenSettings,
         },
         PaletteItem {
+            title: "打开 Tine 配置目录".to_string(),
+            category: "设置",
+            keywords: "config dir folder toml 配置 目录 设置".to_string(),
+            shortcut: None,
+            action: PaletteAction::OpenConfigDir,
+        },
+        PaletteItem {
             title: "查看键盘快捷键速查表".to_string(),
             category: "帮助",
             keywords: "shortcuts keybindings help 快捷键 帮助".to_string(),
@@ -313,18 +462,48 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
     items
 }
 
-/// 按当前输入过滤并排序命令条目
-pub fn filter_palette_items(items: Vec<PaletteItem>, query: &str) -> Vec<PaletteItem> {
-    let mut scored: Vec<(usize, usize, PaletteItem)> = items
+/// 按当前输入过滤并排序命令条目（支持将最近使用过的命令置顶）
+pub fn filter_palette_items(
+    items: Vec<PaletteItem>,
+    query: &str,
+    recent_ids: &[String],
+) -> Vec<PaletteItem> {
+    let is_empty_query = query.trim().is_empty();
+    let mut scored: Vec<(usize, Option<usize>, usize, PaletteItem)> = items
         .into_iter()
         .enumerate()
         .filter_map(|(orig_idx, item)| {
             let text = format!("{} {} {}", item.title, item.category, item.keywords);
-            fuzzy_match_score(&text, query).map(|score| (score, orig_idx, item))
+            // 仓库切换条目的 ID 是位置索引（switch_repo:N），不纳入位置无关的最近使用置顶
+            let recent_rank = if matches!(&item.action, PaletteAction::SwitchRepo(_)) {
+                None
+            } else {
+                recent_ids
+                    .iter()
+                    .position(|id| id == &item.action.command_id())
+            };
+            fuzzy_match_score(&text, query).map(|score| (score, recent_rank, orig_idx, item))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, item)| item).collect()
+    if is_empty_query {
+        // 空查询时将最近使用过的命令按 MRU 顺序置顶，其余保持默认分组顺序
+        scored.sort_by(|a, b| {
+            let a_key = a.1.map(|r| (0usize, r)).unwrap_or((1usize, a.2));
+            let b_key = b.1.map(|r| (0usize, r)).unwrap_or((1usize, b.2));
+            a_key.cmp(&b_key)
+        });
+    } else {
+        // 有关键词时按匹配分降序，同分优先最近使用的命令
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| {
+                    a.1.unwrap_or(usize::MAX)
+                        .cmp(&b.1.unwrap_or(usize::MAX))
+                })
+                .then_with(|| a.2.cmp(&b.2))
+        });
+    }
+    scored.into_iter().map(|(_, _, _, item)| item).collect()
 }
 
 /// 执行选中的命令面板动作
@@ -342,6 +521,9 @@ pub fn execute_palette_action(
     cx: &mut App,
 ) {
     overlay.update(cx, |o, cx| o.close_command_palette(cx));
+    if !matches!(&action, PaletteAction::SwitchRepo(_)) {
+        app_state.update(cx, |s, _| s.record_palette_command(&action.command_id()));
+    }
     let active_repo = app_state.read(cx).active_repo();
 
     match action {
@@ -502,6 +684,47 @@ pub fn execute_palette_action(
         PaletteAction::InitRepo => {
             trigger_init_repo_dialog(app_state.clone(), cx);
         }
+        PaletteAction::CreateMergeLab => {
+            if let Some(repo) = &active_repo {
+                repo.update(cx, |r, cx| {
+                    r.show_feedback(
+                        StatusBannerKind::Info,
+                        "正在生成三方合并冲突测试仓库（不会影响当前仓库）...",
+                        cx,
+                    );
+                });
+            }
+            let app_state_lab = app_state.clone();
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let result = bg.spawn(async move { create_merge_conflict_lab() }).await;
+                app_state_lab.update(cx, |state, cx| match result {
+                    Ok(path) => {
+                        if let Err(err) = state.open_repo(path, cx) {
+                            state.last_error = Some(format!("打开冲突测试仓库失败：{err:#}"));
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(repo) = state.active_repo() {
+                            repo.update(cx, |r, cx| {
+                                r.set_active_view(MainViewMode::Changes, cx);
+                                r.reload(cx);
+                                r.show_feedback(
+                                    StatusBannerKind::Info,
+                                    "测试仓库已就绪：点击上方红色横幅「打开冲突编辑器」，或双击任意冲突文件开始测试",
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        state.last_error = Some(format!("生成冲突测试仓库失败：{err:#}"));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         PaletteAction::SwitchRepo(idx) => {
             app_state.update(cx, |s, cx| s.set_active_repo(idx, cx));
         }
@@ -526,6 +749,79 @@ pub fn execute_palette_action(
                     r.show_feedback(StatusBannerKind::Info, msg, cx);
                 });
             }
+        }
+        PaletteAction::ToggleDiffWrap => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| r.toggle_diff_wrap(cx));
+            }
+        }
+        PaletteAction::ToggleIgnoreWhitespace => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| r.toggle_ignore_whitespace(cx));
+            }
+        }
+        PaletteAction::CycleContextLines => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| r.cycle_context_lines(cx));
+            }
+        }
+        PaletteAction::PopLatestStash => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| {
+                    if r.stashes.is_empty() {
+                        r.show_feedback(StatusBannerKind::Info, "当前仓库没有可弹出的储藏", cx);
+                    } else {
+                        r.run_stash_pop(0, cx);
+                    }
+                });
+            }
+        }
+        PaletteAction::OpenRemoteInBrowser(url) => {
+            let res = open_url_in_browser(&url);
+            if let Some(repo) = active_repo {
+                match res {
+                    Ok(msg) => {
+                        repo.update(cx, |r, cx| {
+                            r.show_feedback(StatusBannerKind::Info, msg, cx);
+                        });
+                    }
+                    Err(err) => {
+                        repo.update(cx, |r, cx| {
+                            r.show_feedback(StatusBannerKind::Error, err.to_string(), cx);
+                        });
+                    }
+                }
+            }
+        }
+        PaletteAction::OpenConfigDir => {
+            let res = match AppConfig::config_dir() {
+                Some(dir) => open_dir_in_explorer(&dir, true),
+                None => Err(anyhow::anyhow!("无法定位 Tine 配置目录")),
+            };
+            if let Some(repo) = active_repo {
+                match res {
+                    Ok(msg) => {
+                        repo.update(cx, |r, cx| {
+                            r.show_feedback(StatusBannerKind::Info, msg, cx);
+                        });
+                    }
+                    Err(err) => {
+                        repo.update(cx, |r, cx| {
+                            r.show_feedback(StatusBannerKind::Error, err.to_string(), cx);
+                        });
+                    }
+                }
+            } else if let Err(err) = res {
+                app_state.update(cx, |s, cx| {
+                    s.last_error = Some(format!("打开配置目录失败：{err:#}"));
+                    cx.notify();
+                });
+            }
+        }
+        PaletteAction::ReopenClosedRepo => {
+            app_state.update(cx, |s, cx| {
+                s.reopen_last_closed_repo(cx);
+            });
         }
         PaletteAction::ToggleActivityLog => {
             overlay.update(cx, |o, cx| o.toggle_activity_log(cx));
@@ -557,7 +853,8 @@ pub fn render_command_palette_overlay(
     let is_dark = theme.is_dark();
 
     let all_items = build_palette_items(app_state, cx);
-    let filtered = filter_palette_items(all_items, &state.query);
+    let recent_ids = app_state.read(cx).recent_palette_commands.clone();
+    let filtered = filter_palette_items(all_items, &state.query, &recent_ids);
     let selected_idx = if filtered.is_empty() {
         0
     } else {
@@ -569,6 +866,16 @@ pub fn render_command_palette_overlay(
         rgba(0x1E3A8A66).into()
     } else {
         rgba(0xDBEAFEFF).into()
+    };
+    let recent_badge_bg: Hsla = if is_dark {
+        rgba(0x78350F66).into()
+    } else {
+        rgba(0xFEF3C7FF).into()
+    };
+    let recent_badge_fg: Hsla = if is_dark {
+        rgb(0xFBBF24).into()
+    } else {
+        rgb(0xB45309).into()
     };
 
     Some(
@@ -636,6 +943,12 @@ pub fn render_command_palette_overlay(
                             .gap(px(2.0))
                             .children(filtered.into_iter().enumerate().map(|(idx, item)| {
                                 let is_sel = idx == selected_idx;
+                                let is_recent = !matches!(
+                                    &item.action,
+                                    PaletteAction::SwitchRepo(_)
+                                ) && recent_ids
+                                    .iter()
+                                    .any(|id| id == &item.action.command_id());
                                 let action = item.action.clone();
                                 let app_c = app_state.clone();
                                 let overlay_c = overlay.clone();
@@ -686,6 +999,19 @@ pub fn render_command_palette_overlay(
                                                     .text_color(theme.muted_foreground)
                                                     .child(item.category),
                                             )
+                                            .when(is_recent, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(recent_badge_bg)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(recent_badge_fg)
+                                                        .child("最近"),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -721,7 +1047,37 @@ pub fn render_command_palette_overlay(
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_match_score;
+    use super::{
+        PaletteAction, PaletteItem, context_lines_label, filter_palette_items, fuzzy_match_score,
+        merge_lab_palette_item,
+    };
+
+    #[core::prelude::v1::test]
+    fn test_merge_lab_palette_item_is_searchable() {
+        let item = merge_lab_palette_item();
+        assert_eq!(item.category, "测试");
+        assert_eq!(item.action.command_id(), "create_merge_lab");
+
+        let ordered = filter_palette_items(
+            vec![
+                PaletteItem {
+                    title: "初始化新的 Git 仓库 (git init)…".to_string(),
+                    category: "仓库",
+                    keywords: "init 初始化".to_string(),
+                    shortcut: None,
+                    action: PaletteAction::InitRepo,
+                },
+                item,
+            ],
+            "三方合并",
+            &[],
+        );
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].action.command_id(), "create_merge_lab");
+
+        let by_keyword = filter_palette_items(vec![merge_lab_palette_item()], "merge lab", &[]);
+        assert_eq!(by_keyword.len(), 1);
+    }
 
     #[core::prelude::v1::test]
     fn test_fuzzy_match_score_substring_and_subsequence() {
@@ -729,5 +1085,70 @@ mod tests {
         assert!(fuzzy_match_score("克隆远程仓库 (git clone)", "clone").is_some());
         assert!(fuzzy_match_score("切换到「Reflog 救援记录」", "rfg").is_some());
         assert!(fuzzy_match_score("打开本地仓库", "xyz").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn test_context_lines_label_matches_cycle_values() {
+        assert_eq!(context_lines_label(3), "3 行");
+        assert_eq!(context_lines_label(10), "10 行");
+        assert_eq!(context_lines_label(100_000), "全部");
+    }
+
+    #[core::prelude::v1::test]
+    fn test_filter_palette_items_does_not_pin_positional_switch_repo() {
+        let items = vec![
+            PaletteItem {
+                title: "切换到仓库 A".to_string(),
+                category: "仓库",
+                keywords: "switch repo".to_string(),
+                shortcut: None,
+                action: PaletteAction::SwitchRepo(0),
+            },
+            PaletteItem {
+                title: "抓取远端更新".to_string(),
+                category: "Git",
+                keywords: "fetch".to_string(),
+                shortcut: None,
+                action: PaletteAction::Fetch,
+            },
+        ];
+        // 历史中同时残留了位置类 switch_repo:0 与真实最近命令 fetch：
+        // 应忽略 switch_repo:0 的置顶权重，将 fetch 排在首位（而非让原位置在 0 的 SwitchRepo 领先）
+        let recent = vec!["switch_repo:0".to_string(), "fetch".to_string()];
+        let ordered = filter_palette_items(items, "", &recent);
+        assert_eq!(ordered[0].action.command_id(), "fetch");
+        assert_eq!(ordered[1].action.command_id(), "switch_repo:0");
+    }
+
+    #[core::prelude::v1::test]
+    fn test_filter_palette_items_pins_recent_commands() {
+        let items = vec![
+            PaletteItem {
+                title: "抓取远端更新".to_string(),
+                category: "Git",
+                keywords: "fetch".to_string(),
+                shortcut: None,
+                action: PaletteAction::Fetch,
+            },
+            PaletteItem {
+                title: "开启 Diff 自动换行".to_string(),
+                category: "视图",
+                keywords: "diff wrap".to_string(),
+                shortcut: None,
+                action: PaletteAction::ToggleDiffWrap,
+            },
+            PaletteItem {
+                title: "打开 Tine 配置目录".to_string(),
+                category: "设置",
+                keywords: "config dir".to_string(),
+                shortcut: None,
+                action: PaletteAction::OpenConfigDir,
+            },
+        ];
+
+        let recent = vec!["open_config_dir".to_string(), "toggle_diff_wrap".to_string()];
+        let ordered = filter_palette_items(items, "", &recent);
+        let ids: Vec<String> = ordered.iter().map(|i| i.action.command_id()).collect();
+        assert_eq!(ids, vec!["open_config_dir", "toggle_diff_wrap", "fetch"]);
     }
 }

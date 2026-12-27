@@ -106,6 +106,8 @@ pub struct RepoState {
     pub diff_options: DiffLoadOptions,
     pub diff_wrap_lines: bool,
     pub diff_search_query: String,
+    pub diff_search_active_index: usize,
+    pub diff_scroll_handle: ScrollHandle,
     pub image_diff_mode: ImageDiffMode,
     pub branch_scope: BranchScope,
     pub branch_sort: SortOrder,
@@ -251,6 +253,8 @@ impl RepoState {
             diff_options: DiffLoadOptions::default(),
             diff_wrap_lines: false,
             diff_search_query: String::new(),
+            diff_search_active_index: 0,
+            diff_scroll_handle: ScrollHandle::new(),
             image_diff_mode: ImageDiffMode::SideBySide,
             branch_scope: BranchScope::AllBranches,
             branch_sort: SortOrder::AlphaAsc,
@@ -1418,7 +1422,81 @@ impl RepoState {
 
     pub fn set_diff_search_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.diff_search_query = query;
+        self.diff_search_active_index = 0;
+        if !self.diff_search_query.trim().is_empty() {
+            self.scroll_to_active_diff_search_match();
+        }
         cx.notify();
+    }
+
+    /// 返回当前视图正在展示的 DiffFile，用于 Diff 内查找跳转与滚动定位
+    pub fn active_diff_file(&self) -> Option<&DiffFile> {
+        match self.active_view {
+            MainViewMode::History => self
+                .selected_diff
+                .as_ref()
+                .and_then(|d| d.files.get(self.selected_file_index)),
+            MainViewMode::Changes => self.selected_wt_diff.as_ref(),
+            MainViewMode::Stash => self
+                .selected_stash_detail
+                .as_ref()
+                .and_then(|d| d.files.get(self.selected_stash_file_index)),
+            MainViewMode::Compare => self
+                .compare_detail
+                .as_ref()
+                .and_then(|d| d.files.get(self.selected_compare_file_index)),
+            MainViewMode::FileInspector => self.selected_file_history_diff.as_ref(),
+            MainViewMode::Reflog => None,
+        }
+    }
+
+    /// 在 Diff 查找结果间跳转到下一处（`forward = true`）或上一处（`forward = false`），并滚动到可视区
+    pub fn step_diff_search_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.active_diff_file() else {
+            return;
+        };
+        let total = crate::ui::diff_view::count_diff_search_hits(file, &self.diff_search_query);
+        if total == 0 {
+            self.diff_search_active_index = 0;
+            cx.notify();
+            return;
+        }
+        let current = self.diff_search_active_index.min(total - 1);
+        self.diff_search_active_index = if forward {
+            (current + 1) % total
+        } else {
+            (current + total - 1) % total
+        };
+        self.scroll_to_active_diff_search_match();
+        cx.notify();
+    }
+
+    /// 将当前 Diff 滚动容器定位到 `diff_search_active_index` 对应的命中行（仅当不在可视区内时最小滚动露出）
+    pub fn scroll_to_active_diff_search_match(&self) {
+        let Some(file) = self.active_diff_file() else {
+            return;
+        };
+        let Some(estimated_y) = crate::ui::diff_view::estimate_diff_search_hit_y(
+            file,
+            &self.diff_search_query,
+            self.diff_search_active_index,
+            self.diff_mode,
+        ) else {
+            return;
+        };
+        let raw_h = f32::from(self.diff_scroll_handle.bounds().size.height);
+        let viewport_h = if raw_h > 0.0 { raw_h } else { 200.0 };
+        let max_y = f32::from(self.diff_scroll_handle.max_offset().y).abs();
+        let cur = self.diff_scroll_handle.offset();
+        let desired_y = crate::ui::diff_view::minimal_scroll_offset_y(
+            estimated_y,
+            19.0,
+            viewport_h,
+            (-f32::from(cur.y)).max(0.0),
+            max_y,
+        );
+        self.diff_scroll_handle
+            .set_offset(point(cur.x, -px(desired_y)));
     }
 
     pub fn set_image_diff_mode(&mut self, mode: ImageDiffMode, cx: &mut Context<Self>) {

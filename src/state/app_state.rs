@@ -15,6 +15,10 @@ pub struct AppState {
     pub active_repo_index: usize,
     pub active_repo_path: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
+    /// 本次会话最近关闭的仓库路径栈（供 Ctrl+Shift+T 恢复）
+    pub recently_closed_repos: Vec<PathBuf>,
+    /// 命令面板最近执行过的命令 ID（按最近使用倒序排列）
+    pub recent_palette_commands: Vec<String>,
     pub auto_fetch_interval_minutes: u64,
     pub default_diff_mode: DiffViewMode,
     pub default_auto_split_hunks: bool,
@@ -116,6 +120,8 @@ impl AppState {
             active_repo_index,
             active_repo_path,
             recent_paths: config.recent_paths,
+            recently_closed_repos: Vec::new(),
+            recent_palette_commands: config.recent_palette_commands,
             auto_fetch_interval_minutes: config.auto_fetch_interval_minutes,
             default_diff_mode: config.default_diff_mode,
             default_auto_split_hunks: config.default_auto_split_hunks,
@@ -184,32 +190,106 @@ impl AppState {
         Ok(())
     }
 
+    fn sync_active_repo_path(&mut self, cx: &App) {
+        if self.open_repos.is_empty() {
+            self.active_repo_index = 0;
+            self.active_repo_path = None;
+        } else {
+            if self.active_repo_index >= self.open_repos.len() {
+                self.active_repo_index = self.open_repos.len() - 1;
+            }
+            self.active_repo_path = Some(
+                self.open_repos[self.active_repo_index]
+                    .read(cx)
+                    .repo_path
+                    .clone(),
+            );
+        }
+    }
+
     pub fn close_repo(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.open_repos.len() {
             return;
         }
-        self.open_repos.remove(index);
-        if self.open_repos.is_empty() {
-            self.active_repo_index = 0;
-            self.active_repo_path = None;
-        } else if self.active_repo_index >= self.open_repos.len() {
-            self.active_repo_index = self.open_repos.len() - 1;
-            self.active_repo_path = Some(
-                self.open_repos[self.active_repo_index]
-                    .read(cx)
-                    .repo_path
-                    .clone(),
-            );
-        } else {
-            self.active_repo_path = Some(
-                self.open_repos[self.active_repo_index]
-                    .read(cx)
-                    .repo_path
-                    .clone(),
-            );
+        let removed = self.open_repos.remove(index);
+        let closed_path = removed.read(cx).repo_path.clone();
+        push_recently_closed_path(&mut self.recently_closed_repos, closed_path, 12);
+        if index < self.active_repo_index {
+            self.active_repo_index -= 1;
         }
+        self.sync_active_repo_path(cx);
         self.persist_config();
         cx.notify();
+    }
+
+    /// 关闭除指定索引外的所有仓库标签页
+    pub fn close_other_repos(&mut self, keep_index: usize, cx: &mut Context<Self>) {
+        if keep_index >= self.open_repos.len() || self.open_repos.len() <= 1 {
+            return;
+        }
+        let kept = self.open_repos[keep_index].clone();
+        for (i, repo) in self.open_repos.drain(..).enumerate() {
+            if i != keep_index {
+                let p = repo.read(cx).repo_path.clone();
+                push_recently_closed_path(&mut self.recently_closed_repos, p, 12);
+            }
+        }
+        self.open_repos.push(kept);
+        self.active_repo_index = 0;
+        self.sync_active_repo_path(cx);
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// 关闭指定索引右侧（或左侧栏下方）的所有仓库标签页
+    pub fn close_repos_to_right(&mut self, from_index: usize, cx: &mut Context<Self>) {
+        if from_index + 1 >= self.open_repos.len() {
+            return;
+        }
+        for repo in self.open_repos.drain((from_index + 1)..) {
+            let p = repo.read(cx).repo_path.clone();
+            push_recently_closed_path(&mut self.recently_closed_repos, p, 12);
+        }
+        self.sync_active_repo_path(cx);
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// 关闭全部已打开的仓库标签页
+    pub fn close_all_repos(&mut self, cx: &mut Context<Self>) {
+        if self.open_repos.is_empty() {
+            return;
+        }
+        for repo in self.open_repos.drain(..) {
+            let p = repo.read(cx).repo_path.clone();
+            push_recently_closed_path(&mut self.recently_closed_repos, p, 12);
+        }
+        self.sync_active_repo_path(cx);
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// 重新打开最近关闭的仓库标签页（跳过已打开或已失效路径），成功返回 true
+    pub fn reopen_last_closed_repo(&mut self, cx: &mut Context<Self>) -> bool {
+        while let Some(path) = self.recently_closed_repos.pop() {
+            let already_open = self
+                .open_repos
+                .iter()
+                .any(|r| r.read(cx).repo_path == path);
+            if already_open {
+                continue;
+            }
+            if path.exists() && self.open_repo(path, cx).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 记录命令面板最近执行的命令 ID（MRU 置顶并持久化）
+    pub fn record_palette_command(&mut self, cmd_id: &str) {
+        record_mru_id(&mut self.recent_palette_commands, cmd_id, 12);
+        self.persist_config();
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) -> AppThemeMode {
@@ -379,6 +459,7 @@ impl AppState {
         cfg.default_ignore_whitespace = self.default_ignore_whitespace;
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
+        cfg.recent_palette_commands = self.recent_palette_commands.clone();
         let _ = cfg.save();
     }
 }
@@ -403,11 +484,32 @@ fn merge_open_order_into_recent(
     merged
 }
 
+/// 向最近关闭仓库栈压入路径（去重并将最新关闭项置于栈顶，超出上限移除最旧项）
+fn push_recently_closed_path(stack: &mut Vec<PathBuf>, path: PathBuf, limit: usize) {
+    stack.retain(|p| p != &path);
+    stack.push(path);
+    if stack.len() > limit {
+        let overflow = stack.len() - limit;
+        stack.drain(0..overflow);
+    }
+}
+
+/// 按 MRU 顺序记录命令 ID（最新执行置于下标 0，去重并限制长度）
+fn record_mru_id(list: &mut Vec<String>, id: &str, limit: usize) {
+    let id = id.trim();
+    if id.is_empty() {
+        return;
+    }
+    list.retain(|x| x != id);
+    list.insert(0, id.to_string());
+    list.truncate(limit);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::merge_open_order_into_recent;
+    use super::{merge_open_order_into_recent, push_recently_closed_path, record_mru_id};
 
     #[test]
     fn test_merge_open_order_into_recent_preserves_drag_order() {
@@ -431,5 +533,22 @@ mod tests {
                 PathBuf::from("example/repo-archived"),
             ]
         );
+    }
+
+    #[test]
+    fn test_recently_closed_stack_and_mru_id() {
+        let mut stack = Vec::new();
+        push_recently_closed_path(&mut stack, PathBuf::from("r1"), 2);
+        push_recently_closed_path(&mut stack, PathBuf::from("r2"), 2);
+        push_recently_closed_path(&mut stack, PathBuf::from("r1"), 2);
+        assert_eq!(stack, vec![PathBuf::from("r2"), PathBuf::from("r1")]);
+        push_recently_closed_path(&mut stack, PathBuf::from("r3"), 2);
+        assert_eq!(stack, vec![PathBuf::from("r1"), PathBuf::from("r3")]);
+
+        let mut mru = Vec::new();
+        record_mru_id(&mut mru, "git.fetch", 3);
+        record_mru_id(&mut mru, "git.push", 3);
+        record_mru_id(&mut mru, "git.fetch", 3);
+        assert_eq!(mru, vec!["git.fetch", "git.push"]);
     }
 }

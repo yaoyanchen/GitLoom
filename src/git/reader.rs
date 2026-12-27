@@ -520,7 +520,71 @@ impl GitReader {
         cache_image_bytes(bytes, rel_path)
     }
 
-    /// 读取当前工作区状态（拆分为 Conflicted、Staged 与 Unstaged 文件列表）
+    fn add_line_stat(
+        stats: &mut HashMap<String, (usize, usize)>,
+        path: &Path,
+        origin: char,
+    ) {
+        let key = path.to_string_lossy().replace('\\', "/");
+        let entry = stats.entry(key).or_insert((0, 0));
+        if origin == '+' {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+
+    /// 统计 `git2::Diff` 中每个文件的新增/删除行数（二进制文件自然跳过为 0/0）
+    fn collect_diff_file_line_stats(diff: &git2::Diff<'_>) -> HashMap<String, (usize, usize)> {
+        let mut stats: HashMap<String, (usize, usize)> = HashMap::new();
+        let _ = diff.foreach(
+            &mut |_, _| true,
+            None,
+            None,
+            Some(&mut |delta, _hunk, line| {
+                let origin = line.origin();
+                if origin != '+' && origin != '-' {
+                    return true;
+                }
+                let new_path = delta.new_file().path();
+                let old_path = delta.old_file().path();
+                if let Some(new_p) = new_path {
+                    Self::add_line_stat(&mut stats, new_p, origin);
+                    // StatusEntry::path() 对重命名返回旧路径，重命名 delta 需同时记录旧路径键
+                    if old_path != Some(new_p)
+                        && let Some(old_p) = old_path
+                    {
+                        Self::add_line_stat(&mut stats, old_p, origin);
+                    }
+                } else if let Some(old_p) = old_path {
+                    Self::add_line_stat(&mut stats, old_p, origin);
+                }
+                true
+            }),
+        );
+        stats
+    }
+
+    /// 计算未跟踪文本文件的行数（二进制或超过 2 MB 上限返回 0，避免大文件拖慢刷新）
+    fn count_untracked_file_lines(&self, rel_path: &str) -> usize {
+        const MAX_UNTRACKED_STAT_BYTES: u64 = 2 * 1024 * 1024;
+        let full_path = self.repo_path.join(rel_path);
+        let Ok(meta) = std::fs::metadata(&full_path) else {
+            return 0;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_UNTRACKED_STAT_BYTES {
+            return 0;
+        }
+        let Ok(bytes) = std::fs::read(&full_path) else {
+            return 0;
+        };
+        if Self::is_binary_bytes(&bytes) {
+            return 0;
+        }
+        count_text_lines(&bytes)
+    }
+
+    /// 读取当前工作区状态（拆分为 Conflicted、Staged 与 Unstaged 文件列表，并附带各文件 +N/-M 行数统计）
     pub fn load_working_tree_status(&self) -> Result<WorkingTreeStatus> {
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
@@ -542,6 +606,8 @@ impl GitReader {
                 conflicted.push(WorkingTreeFile {
                     path,
                     kind: Some(FileChangeKind::Conflicted),
+                    additions: 0,
+                    deletions: 0,
                 });
                 continue;
             }
@@ -565,6 +631,8 @@ impl GitReader {
                 staged.push(WorkingTreeFile {
                     path: path.clone(),
                     kind: Some(kind),
+                    additions: 0,
+                    deletions: 0,
                 });
             }
 
@@ -587,7 +655,60 @@ impl GitReader {
                 unstaged.push(WorkingTreeFile {
                     path,
                     kind: Some(kind),
+                    additions: 0,
+                    deletions: 0,
                 });
+            }
+        }
+
+        // 计算已暂存文件（HEAD -> Index）的逐文件 +N/-M 统计
+        if !staged.is_empty() {
+            let head_tree = self.repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+            let mut diff_opts = DiffOptions::new();
+            diff_opts.context_lines(0);
+            if let Ok(mut diff) =
+                self.repo
+                    .diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))
+            {
+                // 与提交详情一致识别重命名，避免把纯重命名误算为整文件新增或删除
+                let mut find_opts = DiffFindOptions::new();
+                find_opts.renames(true);
+                let _ = diff.find_similar(Some(&mut find_opts));
+                let staged_stats = Self::collect_diff_file_line_stats(&diff);
+                for f in &mut staged {
+                    if let Some(&(add, del)) = staged_stats.get(&f.path) {
+                        f.additions = add;
+                        f.deletions = del;
+                    }
+                }
+            }
+        }
+
+        // 计算未暂存文件（Index -> Workdir）的逐文件 +N/-M 统计；未跟踪文件直接按文本行数计入新增
+        if !unstaged.is_empty() {
+            let has_tracked_unstaged = unstaged
+                .iter()
+                .any(|f| f.kind != Some(FileChangeKind::Untracked));
+            let tracked_stats = if has_tracked_unstaged {
+                let mut diff_opts = DiffOptions::new();
+                diff_opts.context_lines(0);
+                self.repo
+                    .diff_index_to_workdir(None, Some(&mut diff_opts))
+                    .ok()
+                    .map(|diff| Self::collect_diff_file_line_stats(&diff))
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+
+            for f in &mut unstaged {
+                if f.kind == Some(FileChangeKind::Untracked) {
+                    f.additions = self.count_untracked_file_lines(&f.path);
+                    f.deletions = 0;
+                } else if let Some(&(add, del)) = tracked_stats.get(&f.path) {
+                    f.additions = add;
+                    f.deletions = del;
+                }
             }
         }
 
@@ -1606,12 +1727,34 @@ pub(crate) fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// 统计字节切片中的文本行数（末尾是否带换行符均按自然行数计算）
+fn count_text_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use git2::Signature;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_count_text_lines() {
+        assert_eq!(count_text_lines(b""), 0);
+        assert_eq!(count_text_lines(b"hello"), 1);
+        assert_eq!(count_text_lines(b"hello\n"), 1);
+        assert_eq!(count_text_lines(b"a\nb\nc"), 3);
+        assert_eq!(count_text_lines(b"a\r\nb\r\n"), 2);
+    }
 
     fn make_temp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1647,6 +1790,134 @@ mod tests {
             .unwrap();
         repo.commit(Some("HEAD"), &sig, &sig, message, &tree, parents)
             .unwrap()
+    }
+
+    #[test]
+    fn test_working_tree_line_stats_and_staged_rename() {
+        let dir = make_temp_dir("wt_stats_rename");
+        let repo = Repository::init(&dir).unwrap();
+
+        let ten_lines: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        let c1_oid = commit_file(
+            &repo,
+            "rename_src.rs",
+            &ten_lines,
+            "init: rename_src",
+            &[],
+            1_700_000_000,
+        );
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        let c2_oid = commit_file(
+            &repo,
+            "staged_mod.rs",
+            "s1\ns2\ns3\n",
+            "init: staged_mod",
+            &[&c1],
+            1_700_000_010,
+        );
+        drop(c1);
+        let c2 = repo.find_commit(c2_oid).unwrap();
+        commit_file(
+            &repo,
+            "unstaged_mod.rs",
+            "u1\nu2\nu3\n",
+            "init: unstaged_mod",
+            &[&c2],
+            1_700_000_020,
+        );
+        drop(c2);
+
+        // 纯重命名（内容不变）并暂存
+        fs::rename(dir.join("rename_src.rs"), dir.join("rename_dst.rs")).unwrap();
+        // 已暂存修改：1 行替换 + 1 行新增 -> +2/-1
+        fs::write(dir.join("staged_mod.rs"), "s1\nchanged\ns3\ns4\n").unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.remove_path(Path::new("rename_src.rs")).unwrap();
+            index.add_path(Path::new("rename_dst.rs")).unwrap();
+            index.add_path(Path::new("staged_mod.rs")).unwrap();
+            index.write().unwrap();
+        }
+
+        // 未暂存修改：1 行替换 + 1 行新增 -> +2/-1
+        fs::write(dir.join("unstaged_mod.rs"), "u1\nchanged\nu3\nu4\n").unwrap();
+        // 未跟踪文本（末行无换行 -> 3 行）与二进制文件
+        fs::write(dir.join("untracked.txt"), "a\nb\nc").unwrap();
+        fs::write(dir.join("binary.bin"), [0u8, 1, 2, 0]).unwrap();
+
+        {
+            let reader = GitReader::open(&dir).unwrap();
+            let status = reader.load_working_tree_status().unwrap();
+
+            let renamed = status
+                .staged
+                .iter()
+                .find(|f| f.kind == Some(FileChangeKind::Renamed))
+                .expect("应识别出一个已暂存重命名文件");
+            assert_eq!(renamed.path, "rename_src.rs");
+            assert_eq!(
+                (renamed.additions, renamed.deletions),
+                (0, 0),
+                "纯重命名不应产生增删行统计"
+            );
+
+            let staged_mod = status
+                .staged
+                .iter()
+                .find(|f| f.path == "staged_mod.rs")
+                .expect("应包含已暂存的 staged_mod.rs");
+            assert_eq!((staged_mod.additions, staged_mod.deletions), (2, 1));
+
+            let unstaged_mod = status
+                .unstaged
+                .iter()
+                .find(|f| f.path == "unstaged_mod.rs")
+                .expect("应包含未暂存的 unstaged_mod.rs");
+            assert_eq!((unstaged_mod.additions, unstaged_mod.deletions), (2, 1));
+
+            let untracked = status
+                .unstaged
+                .iter()
+                .find(|f| f.path == "untracked.txt")
+                .expect("应包含未跟踪的 untracked.txt");
+            assert_eq!((untracked.additions, untracked.deletions), (3, 0));
+
+            let bin = status
+                .unstaged
+                .iter()
+                .find(|f| f.path == "binary.bin")
+                .expect("应包含未跟踪的 binary.bin");
+            assert_eq!((bin.additions, bin.deletions), (0, 0));
+        }
+
+        // 重命名并附带 1 行内容修改后暂存：应统计实际内容差异（+1/-1）而非整文件
+        fs::write(
+            dir.join("rename_dst.rs"),
+            ten_lines.replacen("line 0\n", "line ZERO\n", 1),
+        )
+        .unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("rename_dst.rs")).unwrap();
+            index.write().unwrap();
+        }
+        {
+            let reader = GitReader::open(&dir).unwrap();
+            let status = reader.load_working_tree_status().unwrap();
+            let renamed = status
+                .staged
+                .iter()
+                .find(|f| f.kind == Some(FileChangeKind::Renamed))
+                .expect("重命名并修改后仍应识别为已暂存重命名");
+            assert_eq!(
+                (renamed.additions, renamed.deletions),
+                (1, 1),
+                "带修改的重命名只应统计实际改动的行数"
+            );
+        }
+
+        drop(repo);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

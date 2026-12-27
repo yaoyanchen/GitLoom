@@ -12,6 +12,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl + 1 / 2 / 3", "切换「全部提交 / 本地更改 / 储藏」视图"),
             ("Ctrl + F", "聚焦提交历史搜索框"),
+            ("Enter / Shift + Enter（Diff 查找框）", "在 Diff 查找命中项间跳转下一处 / 上一处"),
             ("↑ / ↓", "在提交历史或本地更改中上下切换条目"),
             ("PageUp / PageDown", "在提交历史或本地更改中快速翻页切换"),
             (
@@ -22,6 +23,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl + Tab / Shift+Tab", "切换下一个 / 上一个仓库标签页"),
             ("Ctrl + O", "打开本地 Git 仓库"),
             ("Ctrl + W", "关闭当前仓库标签页"),
+            ("Ctrl + Shift + T", "重新打开最近关闭的仓库标签页"),
         ],
     ),
     (

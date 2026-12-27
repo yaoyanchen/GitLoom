@@ -94,10 +94,12 @@ cargo test               # 运行单元测试
 | --- | --- |
 | `Ctrl + 1 / 2 / 3` | 切换「全部提交 / 本地更改 / 储藏」视图 |
 | `Ctrl + F` | 聚焦提交历史搜索框 |
-| `↑ / ↓` | 在提交历史列表中上下切换提交 |
+| `Ctrl + K / Ctrl + P` | 打开 / 关闭命令面板 |
+| `Enter / Shift + Enter`（Diff 查找框） | 在 Diff 查找命中项间跳转下一处 / 上一处 |
 | `Ctrl + Tab / Shift+Tab` | 切换下一个 / 上一个仓库标签页 |
 | `Ctrl + O` | 打开本地 Git 仓库 |
 | `Ctrl + W` | 关闭当前仓库标签页 |
+| `Ctrl + Shift + T` | 重新打开最近关闭的仓库标签页 |
 | `↑ / ↓` | 在提交历史或本地更改中上下切换条目 |
 | `PageUp / PageDown` | 在提交历史或本地更改中快速翻页切换 |
 | `Home / End / Ctrl + Home / End` | 跳转到提交历史或本地更改列表首条 / 末条 |
@@ -143,6 +145,7 @@ src/
     cli.rs             本机 git.exe 封装（写操作与网络操作）
     patch.rs           按行 / 按块暂存与丢弃的补丁构造
     merge.rs           三方合并冲突解析与解决引擎
+    merge_lab.rs       三方合并冲突编辑器手工测试仓库生成器
     watcher.rs         仓库文件变更防抖监听器
   graph/
     layout.rs          纯算法泳道布局（无 UI 依赖，含单元测试）

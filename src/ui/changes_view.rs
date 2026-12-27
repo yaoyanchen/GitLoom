@@ -195,11 +195,20 @@ pub(crate) fn visible_wt_file_order(
     out
 }
 
+/// 汇总工作区文件列表的新增与删除总行数
+fn sum_wt_line_stats(files: &[WorkingTreeFile]) -> (usize, usize) {
+    files.iter().fold((0usize, 0usize), |(a, d), f| {
+        (a + f.additions, d + f.deletions)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tree_section(
     section_id: &'static str,
     section_key: &'static str,
     title: String,
+    total_additions: usize,
+    total_deletions: usize,
     action_label: &'static str,
     empty_hint: &'static str,
     staged: bool,
@@ -224,27 +233,70 @@ fn render_tree_section(
     } else {
         rgba(0xDBEAFEFF)
     };
+    let add_stat_color = if is_dark {
+        rgb(0x4ADE80)
+    } else {
+        rgb(0x16A34A)
+    };
+    let del_stat_color = if is_dark {
+        rgb(0xF87171)
+    } else {
+        rgb(0xDC2626)
+    };
 
     v_flex()
         .size_full()
         .bg(theme.sidebar)
         .child(
-            // 区块标题栏（与 Fork 对齐：28px 紧凑高度，左标题计数，右一键全部暂存/取消暂存）
+            // 区块标题栏（与 Fork 对齐：28px 紧凑高度，左标题计数与增删合计，右一键全部暂存/取消暂存）
             h_flex()
                 .w_full()
                 .h(px(28.0))
                 .px(px(8.0))
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.title_bar)
                 .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(title),
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .when(total_additions > 0 || total_deletions > 0, |row| {
+                            row.child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .when(total_additions > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_color(add_stat_color)
+                                                .child(format!("+{total_additions}")),
+                                        )
+                                    })
+                                    .when(total_deletions > 0, |s| {
+                                        s.child(
+                                            div()
+                                                .text_color(del_stat_color)
+                                                .child(format!("−{total_deletions}")),
+                                        )
+                                    }),
+                            )
+                        }),
                 )
                 .when(has_items, |bar| {
                     bar.child(
@@ -548,6 +600,32 @@ fn render_tree_section(
                                                 )
                                             }),
                                     )
+                                    .when(entry.additions > 0 || entry.deletions > 0, |row| {
+                                        let add_n = entry.additions;
+                                        let del_n = entry.deletions;
+                                        row.child(
+                                            h_flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(10.5))
+                                                .when(add_n > 0, |s| {
+                                                    s.child(
+                                                        div()
+                                                            .text_color(add_stat_color)
+                                                            .child(format!("+{add_n}")),
+                                                    )
+                                                })
+                                                .when(del_n > 0, |s| {
+                                                    s.child(
+                                                        div()
+                                                            .text_color(del_stat_color)
+                                                            .child(format!("−{del_n}")),
+                                                    )
+                                                }),
+                                        )
+                                    })
                                     .when(!staged, |row| {
                                         row.child(
                                             Button::new((section_id, 200_000 + idx))
@@ -878,10 +956,15 @@ pub fn render_changes_view(
     let repo_hist_toggle = repo.clone();
     let repo_push_toggle = repo.clone();
 
+    let (unstaged_add, unstaged_del) = sum_wt_line_stats(&unstaged);
+    let (staged_add, staged_del) = sum_wt_line_stats(&staged);
+
     let unstaged_panel = render_tree_section(
         "wt-unstaged-tree",
         "wt-u",
         format!("未暂存 ({unstaged_count})"),
+        unstaged_add,
+        unstaged_del,
         "全部暂存",
         "工作区干净，暂无未暂存更改",
         false,
@@ -896,6 +979,8 @@ pub fn render_changes_view(
         "wt-staged-tree",
         "wt-s",
         format!("已暂存 ({staged_count})"),
+        staged_add,
+        staged_del,
         "全部取消",
         "暂无已暂存文件（双击文件或按 Space 快速暂存）",
         true,
@@ -996,9 +1081,15 @@ pub fn render_changes_view(
         )
         .child(div().flex_1().w_full().min_h_0().child(left_trees));
 
+    let (diff_search_active_idx, diff_scroll_handle) = {
+        let s = repo.read(cx);
+        (s.diff_search_active_index, s.diff_scroll_handle.clone())
+    };
     let diff_opts = DiffRenderOptions {
         wrap_lines: diff_wrap,
         search_query: &diff_search_q,
+        active_search_hit: (!diff_search_q.trim().is_empty()).then_some(diff_search_active_idx),
+        scroll_handle: Some(&diff_scroll_handle),
         image_mode: image_diff_mode,
         repo: Some(repo),
     };
@@ -1485,14 +1576,35 @@ pub fn render_changes_view(
 mod tests {
     use std::collections::HashSet;
 
-    use super::visible_wt_file_order;
+    use super::{sum_wt_line_stats, visible_wt_file_order};
     use crate::git::types::{FileChangeKind, WorkingTreeFile};
 
     fn wt(path: &str, kind: FileChangeKind) -> WorkingTreeFile {
         WorkingTreeFile {
             path: path.to_string(),
             kind: Some(kind),
+            additions: 0,
+            deletions: 0,
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_sum_wt_line_stats() {
+        let files = vec![
+            WorkingTreeFile {
+                path: "a.rs".to_string(),
+                kind: Some(FileChangeKind::Modified),
+                additions: 12,
+                deletions: 4,
+            },
+            WorkingTreeFile {
+                path: "b.rs".to_string(),
+                kind: Some(FileChangeKind::Untracked),
+                additions: 30,
+                deletions: 0,
+            },
+        ];
+        assert_eq!(sum_wt_line_stats(&files), (42, 4));
     }
 
     #[test]

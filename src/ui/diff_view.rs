@@ -5,7 +5,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,7 +20,8 @@ use crate::ui::avatar::render_author_avatar;
 use crate::ui::commit_graph::render_ref_badge;
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::syntax::{
-    build_styled_line, compute_intraline_diff, detect_language, find_search_matches,
+    build_styled_line, build_styled_line_with_active_match, compute_intraline_diff,
+    detect_language, find_search_matches,
 };
 
 fn format_full_timestamp(ts: i64) -> String {
@@ -46,7 +47,9 @@ pub(crate) fn file_kind_badge(kind: FileChangeKind, _is_dark: bool) -> (&'static
 
 struct SplitRow<'a> {
     left: Option<&'a DiffLine>,
+    left_idx: Option<usize>,
     right: Option<&'a DiffLine>,
+    right_idx: Option<usize>,
 }
 
 fn build_split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
@@ -69,19 +72,33 @@ fn build_split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
             for k in 0..max_len {
                 rows.push(SplitRow {
                     left: del_slice.get(k),
+                    left_idx: if k < del_slice.len() {
+                        Some(del_start + k)
+                    } else {
+                        None
+                    },
                     right: add_slice.get(k),
+                    right_idx: if k < add_slice.len() {
+                        Some(add_start + k)
+                    } else {
+                        None
+                    },
                 });
             }
         } else if line.origin == '+' {
             rows.push(SplitRow {
                 left: None,
+                left_idx: None,
                 right: Some(line),
+                right_idx: Some(i),
             });
             i += 1;
         } else {
             rows.push(SplitRow {
                 left: Some(line),
+                left_idx: Some(i),
                 right: Some(line),
+                right_idx: Some(i),
             });
             i += 1;
         }
@@ -469,11 +486,13 @@ fn render_details_tab(
         .into_any_element()
 }
 
-/// Diff 渲染控制选项（换行、查找关键字、图片对比模式与复制反馈回调）
+/// Diff 渲染控制选项（换行、查找关键字、当前命中索引、滚动句柄、图片对比模式与复制反馈回调）
 #[derive(Clone, Copy)]
 pub(crate) struct DiffRenderOptions<'a> {
     pub wrap_lines: bool,
     pub search_query: &'a str,
+    pub active_search_hit: Option<usize>,
+    pub scroll_handle: Option<&'a ScrollHandle>,
     pub image_mode: ImageDiffMode,
     pub repo: Option<&'a Entity<RepoState>>,
 }
@@ -483,6 +502,8 @@ impl Default for DiffRenderOptions<'static> {
         Self {
             wrap_lines: false,
             search_query: "",
+            active_search_hit: None,
+            scroll_handle: None,
             image_mode: ImageDiffMode::SideBySide,
             repo: None,
         }
@@ -518,6 +539,14 @@ pub(crate) fn render_unified_diff_interactive(
     render_unified_diff_impl(file, Some(interactive), opts, cx)
 }
 
+/// Diff 查找单次命中的定位信息（位于哪个 hunk、哪一行以及该行内的第几次命中）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiffSearchHitLocation {
+    pub hunk_idx: usize,
+    pub line_idx: usize,
+    pub match_in_line: usize,
+}
+
 /// 统计当前 Diff 文件中搜索关键字命中的总次数
 pub(crate) fn count_diff_search_hits(file: &DiffFile, query: &str) -> usize {
     if query.trim().is_empty() {
@@ -530,7 +559,115 @@ pub(crate) fn count_diff_search_hits(file: &DiffFile, query: &str) -> usize {
         .sum()
 }
 
-/// 渲染紧凑型 Diff 阅读控制条（Diff 内搜索 / 忽略空白 / 上下文行数 / 换行 / 合并与分栏切换）
+/// 根据全局 0-based 命中序号定位到具体的 `(hunk_idx, line_idx, match_in_line)`
+pub(crate) fn locate_diff_search_hit(
+    file: &DiffFile,
+    query: &str,
+    active_hit: usize,
+) -> Option<DiffSearchHitLocation> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let total = count_diff_search_hits(file, query);
+    if total == 0 {
+        return None;
+    }
+    let target = active_hit.min(total - 1);
+    let mut cursor = 0usize;
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        for (line_idx, line) in hunk.lines.iter().enumerate() {
+            let count = find_search_matches(&line.content, query).len();
+            if target < cursor + count {
+                return Some(DiffSearchHitLocation {
+                    hunk_idx,
+                    line_idx,
+                    match_in_line: target - cursor,
+                });
+            }
+            cursor += count;
+        }
+    }
+    None
+}
+
+/// 计算分栏模式下某一行左右两侧各自需要高亮的行内命中序号（上下文行仅在右侧高亮，避免双重激活态）
+fn split_row_active_matches(
+    left_idx: Option<usize>,
+    right_idx: Option<usize>,
+    active_loc: Option<DiffSearchHitLocation>,
+) -> (Option<usize>, Option<usize>) {
+    let left = active_loc.and_then(|loc| {
+        if left_idx.is_some() && left_idx != right_idx && left_idx == Some(loc.line_idx) {
+            Some(loc.match_in_line)
+        } else {
+            None
+        }
+    });
+    let right = active_loc.and_then(|loc| {
+        if right_idx == Some(loc.line_idx) {
+            Some(loc.match_in_line)
+        } else {
+            None
+        }
+    });
+    (left, right)
+}
+
+/// 计算最小滚动距离偏移，使 `[target_y, target_y + target_h]` 落入可视区；已在可视区内时保持 `cur_offset_y` 不变
+pub(crate) fn minimal_scroll_offset_y(
+    target_y: f32,
+    target_h: f32,
+    viewport_h: f32,
+    cur_offset_y: f32,
+    max_offset_y: f32,
+) -> f32 {
+    let max_offset_y = max_offset_y.max(0.0);
+    let cur = cur_offset_y.clamp(0.0, max_offset_y);
+    if target_y < cur {
+        target_y.clamp(0.0, max_offset_y)
+    } else if target_y + target_h > cur + viewport_h {
+        (target_y + target_h - viewport_h).clamp(0.0, max_offset_y)
+    } else {
+        cur
+    }
+}
+
+/// 估算指定命中项在 Diff 滚动容器中的纵向偏移（单位：px），支持合并与分栏两种视图
+pub(crate) fn estimate_diff_search_hit_y(
+    file: &DiffFile,
+    query: &str,
+    active_hit: usize,
+    mode: DiffViewMode,
+) -> Option<f32> {
+    const HUNK_HEADER_HEIGHT: f32 = 26.0;
+    const DIFF_LINE_HEIGHT: f32 = 19.0;
+
+    let loc = locate_diff_search_hit(file, query, active_hit)?;
+    let mut y = 0.0f32;
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        y += HUNK_HEADER_HEIGHT;
+        if hunk_idx < loc.hunk_idx {
+            let rows = match mode {
+                DiffViewMode::Unified => hunk.lines.len(),
+                DiffViewMode::SideBySide => build_split_rows(&hunk.lines).len(),
+            };
+            y += (rows as f32) * DIFF_LINE_HEIGHT;
+        } else {
+            let row_offset = match mode {
+                DiffViewMode::Unified => loc.line_idx,
+                DiffViewMode::SideBySide => build_split_rows(&hunk.lines)
+                    .iter()
+                    .position(|r| r.left_idx == Some(loc.line_idx) || r.right_idx == Some(loc.line_idx))
+                    .unwrap_or(0),
+            };
+            y += (row_offset as f32) * DIFF_LINE_HEIGHT;
+            break;
+        }
+    }
+    Some(y)
+}
+
+/// 渲染紧凑型 Diff 阅读控制条（Diff 内搜索 / 上下一处跳转 / 忽略空白 / 上下文行数 / 换行 / 合并与分栏切换）
 pub(crate) fn render_diff_controls(
     id_prefix: &'static str,
     repo: &Entity<RepoState>,
@@ -545,9 +682,15 @@ pub(crate) fn render_diff_controls(
     let auto_split = state.diff_options.auto_split_hunks;
     let wrap_lines = state.diff_wrap_lines;
     let search_q = state.diff_search_query.clone();
+    let active_hit = state.diff_search_active_index;
     let hit_count = active_file
         .map(|f| count_diff_search_hits(f, &search_q))
         .unwrap_or(0);
+    let display_idx = if hit_count > 0 {
+        active_hit.min(hit_count - 1) + 1
+    } else {
+        0
+    };
     let theme = cx.theme();
 
     let repo_ws = repo.clone();
@@ -557,6 +700,8 @@ pub(crate) fn render_diff_controls(
     let repo_unified = repo.clone();
     let repo_split = repo.clone();
     let repo_clear = repo.clone();
+    let repo_prev = repo.clone();
+    let repo_next = repo.clone();
     let search_clear = diff_search_input.clone();
 
     let ctx_label = match ctx_lines {
@@ -584,7 +729,51 @@ pub(crate) fn render_diff_controls(
                             } else {
                                 theme.muted_foreground
                             })
-                            .child(format!("{hit_count}处")),
+                            .child(format!("{display_idx}/{hit_count}")),
+                    )
+                    .child(
+                        div()
+                            .id((id_prefix, 902usize))
+                            .px(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(if hit_count > 0 {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground.opacity(0.45)
+                            })
+                            .when(hit_count > 0, |el| {
+                                el.cursor_pointer()
+                                    .hover(|h| h.bg(theme.secondary))
+                                    .on_click(move |_, _, cx| {
+                                        repo_prev.update(cx, |r, cx| {
+                                            r.step_diff_search_match(false, cx);
+                                        });
+                                    })
+                            })
+                            .child("↑"),
+                    )
+                    .child(
+                        div()
+                            .id((id_prefix, 903usize))
+                            .px(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(if hit_count > 0 {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground.opacity(0.45)
+                            })
+                            .when(hit_count > 0, |el| {
+                                el.cursor_pointer()
+                                    .hover(|h| h.bg(theme.secondary))
+                                    .on_click(move |_, _, cx| {
+                                        repo_next.update(cx, |r, cx| {
+                                            r.step_diff_search_match(true, cx);
+                                        });
+                                    })
+                            })
+                            .child("↓"),
                     )
                     .child(
                         div()
@@ -1075,88 +1264,91 @@ fn render_unified_diff_impl(
         .unwrap_or(0);
     let repo_mouse_up = interactive.as_ref().map(|ctx| ctx.repo.clone());
     let sel_border = if is_dark { rgb(0x60A5FA) } else { rgb(0x3B82F6) };
+    let active_hit_border = rgb(0xF97316);
+    let active_loc = opts
+        .active_search_hit
+        .and_then(|idx| locate_diff_search_hit(file, opts.search_query, idx));
 
-    let base = v_flex()
-        .id("unified-diff-scroll")
-        .size_full()
-        .font_family(mono)
-        .text_size(px(12.0))
-        .line_height(px(18.0))
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            if let Some(repo) = &repo_mouse_up {
-                repo.update(cx, |r, _| r.end_diff_line_drag());
-            }
-        });
-    let scroll = if opts.wrap_lines {
-        base.overflow_y_scrollbar()
-    } else {
-        base.overflow_scrollbar()
-    };
-
-    let diff_content = scroll.children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
-        let intraline = compute_hunk_intraline_maps(&hunk.lines);
-        let hunk_line_count = hunk.lines.len();
-        let hunk_lines_box = v_flex()
-            .id(("unified-hunk-box", hunk_idx))
-            .relative()
-            .w_full()
-            .rounded(px(3.0))
-            .border_1()
-            .border_color(rgba(0x00000000))
-            .when(interactive.is_some() && selection_count == 0, |b| {
-                b.hover(move |h| h.border_color(sel_border))
-            })
-            .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
-                let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
-                let is_selected = interactive
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.selected_lines.contains(&(hunk_idx, line_idx)));
-                let prev_selected = line_idx > 0
-                    && interactive.as_ref().is_some_and(|ctx| {
-                        ctx.selected_lines.contains(&(hunk_idx, line_idx - 1))
+    let hunk_elements: Vec<AnyElement> = file
+        .hunks
+        .iter()
+        .enumerate()
+        .map(|(hunk_idx, hunk)| {
+            let intraline = compute_hunk_intraline_maps(&hunk.lines);
+            let hunk_line_count = hunk.lines.len();
+            let hunk_lines_box = v_flex()
+                .id(("unified-hunk-box", hunk_idx))
+                .relative()
+                .w_full()
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .when(interactive.is_some() && selection_count == 0, |b| {
+                    b.hover(move |h| h.border_color(sel_border))
+                })
+                .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
+                    let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
+                    let is_selected = interactive
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.selected_lines.contains(&(hunk_idx, line_idx)));
+                    let prev_selected = line_idx > 0
+                        && interactive.as_ref().is_some_and(|ctx| {
+                            ctx.selected_lines.contains(&(hunk_idx, line_idx - 1))
+                        });
+                    let next_selected = line_idx + 1 < hunk_line_count
+                        && interactive.as_ref().is_some_and(|ctx| {
+                            ctx.selected_lines.contains(&(hunk_idx, line_idx + 1))
+                        });
+                    let active_match_in_line = active_loc.and_then(|loc| {
+                        if loc.hunk_idx == hunk_idx && loc.line_idx == line_idx {
+                            Some(loc.match_in_line)
+                        } else {
+                            None
+                        }
                     });
-                let next_selected = line_idx + 1 < hunk_line_count
-                    && interactive.as_ref().is_some_and(|ctx| {
-                        ctx.selected_lines.contains(&(hunk_idx, line_idx + 1))
-                    });
-                let bg = if is_selected {
-                    Some(sel_bg)
-                } else {
-                    match line.origin {
-                        '+' => Some(add_bg),
-                        '-' => Some(del_bg),
-                        _ => None,
-                    }
-                };
-                let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
-                let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
-                let repo_down = interactive.as_ref().map(|ctx| ctx.repo.clone());
-                let repo_move = interactive.as_ref().map(|ctx| ctx.repo.clone());
-                let repo_up = interactive.as_ref().map(|ctx| ctx.repo.clone());
-                let repo_clear_ctx = interactive.as_ref().map(|ctx| ctx.repo.clone());
-                let repo_copy_line = copy_repo.cloned();
-                let line_text_copy = line.content.clone();
-                let styled = build_styled_line(
-                    &line.content,
-                    lang,
-                    &intraline[line_idx],
-                    opts.search_query,
-                    line.origin,
-                    is_dark,
-                );
+                    let is_active_search_line = active_match_in_line.is_some();
+                    let bg = if is_selected {
+                        Some(sel_bg)
+                    } else {
+                        match line.origin {
+                            '+' => Some(add_bg),
+                            '-' => Some(del_bg),
+                            _ => None,
+                        }
+                    };
+                    let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
+                    let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
+                    let repo_down = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                    let repo_move = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                    let repo_up = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                    let repo_clear_ctx = interactive.as_ref().map(|ctx| ctx.repo.clone());
+                    let repo_copy_line = copy_repo.cloned();
+                    let line_text_copy = line.content.clone();
+                    let styled = build_styled_line_with_active_match(
+                        &line.content,
+                        lang,
+                        &intraline[line_idx],
+                        opts.search_query,
+                        active_match_in_line,
+                        line.origin,
+                        is_dark,
+                    );
 
-                h_flex()
-                    .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
-                    .w_full()
-                    .px(px(6.0))
-                    .py(px(0.5))
-                    .when_some(bg, |el, color| el.bg(color))
-                    .when(is_selected, |el| {
-                        el.border_l_2()
-                            .when(!prev_selected, |d| d.border_t_1())
-                            .when(!next_selected, |d| d.border_b_1())
-                            .border_color(sel_border)
-                    })
+                    h_flex()
+                        .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(0.5))
+                        .when_some(bg, |el, color| el.bg(color))
+                        .when(is_selected, |el| {
+                            el.border_l_2()
+                                .when(!prev_selected, |d| d.border_t_1())
+                                .when(!next_selected, |d| d.border_b_1())
+                                .border_color(sel_border)
+                        })
+                        .when(!is_selected && is_active_search_line, |el| {
+                            el.border_l_2().border_color(active_hit_border)
+                        })
                     .when(interactive.is_some(), |el| {
                         el.on_mouse_move(move |ev, _, cx| {
                             if ev.pressed_button == Some(MouseButton::Left) {
@@ -1258,7 +1450,86 @@ fn render_unified_diff_impl(
                 cx,
             ))
             .child(hunk_lines_box)
-    }));
+            .into_any_element()
+    })
+    .collect();
+
+    let diff_content: AnyElement = if let Some(handle) = opts.scroll_handle {
+        if opts.wrap_lines {
+            let area = v_flex()
+                .id("unified-diff-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .font_family(mono)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    if let Some(repo) = &repo_mouse_up {
+                        repo.update(cx, |r, _| r.end_diff_line_drag());
+                    }
+                })
+                .children(hunk_elements);
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(area)
+                .vertical_scrollbar(handle)
+                .into_any_element()
+        } else {
+            let inner = v_flex()
+                .size_auto()
+                .min_size_full()
+                .font_family(mono)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    if let Some(repo) = &repo_mouse_up {
+                        repo.update(cx, |r, _| r.end_diff_line_drag());
+                    }
+                })
+                .children(hunk_elements);
+            let area = div()
+                .id("unified-diff-scroll")
+                .size_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .overflow_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(handle)
+                .child(inner);
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(area)
+                .scrollbar(handle, ScrollbarAxis::Both)
+                .into_any_element()
+        }
+    } else {
+        let base = v_flex()
+            .id("unified-diff-scroll")
+            .size_full()
+            .font_family(mono)
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                if let Some(repo) = &repo_mouse_up {
+                    repo.update(cx, |r, _| r.end_diff_line_drag());
+                }
+            });
+        if opts.wrap_lines {
+            base.overflow_y_scrollbar()
+                .children(hunk_elements)
+                .into_any_element()
+        } else {
+            base.overflow_scrollbar()
+                .children(hunk_elements)
+                .into_any_element()
+        }
+    };
 
     // 浮动按行暂存/丢弃操作条固定在可视视口右上角，确保非全屏小窗口或横向/纵向滚动时始终可见
     div()
@@ -1414,15 +1685,16 @@ fn render_split_diff_impl(
     }
 
     let sel_border = if is_dark { rgb(0x60A5FA) } else { rgb(0x3B82F6) };
+    let active_hit_border = rgb(0xF97316);
+    let active_loc = opts
+        .active_search_hit
+        .and_then(|idx| locate_diff_search_hit(file, opts.search_query, idx));
 
-    v_flex()
-        .id("split-diff-scroll")
-        .size_full()
-        .overflow_y_scrollbar()
-        .font_family(mono)
-        .text_size(px(12.0))
-        .line_height(px(18.0))
-        .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
+    let hunk_elements: Vec<AnyElement> = file
+        .hunks
+        .iter()
+        .enumerate()
+        .map(|(hunk_idx, hunk)| {
             let split_rows = build_split_rows(&hunk.lines);
             let split_selection_count = interactive
                 .as_ref()
@@ -1455,22 +1727,29 @@ fn render_split_diff_impl(
                         }
                         _ => (Vec::new(), Vec::new()),
                     };
+                    let (left_active_match, right_active_match) = split_row_active_matches(
+                        row.left_idx,
+                        row.right_idx,
+                        active_loc.filter(|loc| loc.hunk_idx == hunk_idx),
+                    );
                     let left_styled = row.left.map(|l| {
-                        build_styled_line(
+                        build_styled_line_with_active_match(
                             &l.content,
                             lang,
                             &old_ranges,
                             opts.search_query,
+                            left_active_match,
                             l.origin,
                             is_dark,
                         )
                     });
                     let right_styled = row.right.map(|r| {
-                        build_styled_line(
+                        build_styled_line_with_active_match(
                             &r.content,
                             lang,
                             &new_ranges,
                             opts.search_query,
+                            right_active_match,
                             r.origin,
                             is_dark,
                         )
@@ -1487,6 +1766,9 @@ fn render_split_diff_impl(
                                 .border_r_1()
                                 .border_color(theme.border)
                                 .when_some(left_bg, |el, c| el.bg(c))
+                                .when(left_active_match.is_some(), |el| {
+                                    el.border_l_2().border_color(active_hit_border)
+                                })
                                 .child(
                                     div()
                                         .w(px(38.0))
@@ -1519,6 +1801,9 @@ fn render_split_diff_impl(
                                 .px(px(6.0))
                                 .py(px(0.5))
                                 .when_some(right_bg, |el, c| el.bg(c))
+                                .when(right_active_match.is_some(), |el| {
+                                    el.border_l_2().border_color(active_hit_border)
+                                })
                                 .child(
                                     div()
                                         .w(px(38.0))
@@ -1557,8 +1842,38 @@ fn render_split_diff_impl(
                     cx,
                 ))
                 .child(split_lines_box)
-        }))
-        .into_any_element()
+                .into_any_element()
+        })
+        .collect();
+
+    if let Some(handle) = opts.scroll_handle {
+        let area = v_flex()
+            .id("split-diff-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(handle)
+            .font_family(mono)
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .children(hunk_elements);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(area)
+            .vertical_scrollbar(handle)
+            .into_any_element()
+    } else {
+        v_flex()
+            .id("split-diff-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .font_family(mono)
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .children(hunk_elements)
+            .into_any_element()
+    }
 }
 
 enum FlatCommitTreeRow {
@@ -2274,9 +2589,16 @@ pub fn render_diff_view(
                                 let repo_reveal = repo.clone();
                                 let repo_hist = repo.clone();
                                 let repo_blame = repo.clone();
+                                let (diff_search_active_idx, diff_scroll_handle) = {
+                                    let s = repo.read(cx);
+                                    (s.diff_search_active_index, s.diff_scroll_handle.clone())
+                                };
                                 let diff_opts = DiffRenderOptions {
                                     wrap_lines: diff_wrap,
                                     search_query: &diff_search_q,
+                                    active_search_hit: (!diff_search_q.trim().is_empty())
+                                        .then_some(diff_search_active_idx),
+                                    scroll_handle: Some(&diff_scroll_handle),
                                     image_mode: image_diff_mode,
                                     repo: Some(repo),
                                 };
@@ -2430,4 +2752,142 @@ pub fn render_diff_view(
                 ),
             },
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DiffSearchHitLocation, count_diff_search_hits, estimate_diff_search_hit_y,
+        locate_diff_search_hit,
+    };
+    use crate::git::types::{DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind};
+
+    fn sample_diff_file() -> DiffFile {
+        DiffFile {
+            path: "src/main.rs".to_string(),
+            kind: FileChangeKind::Modified,
+            additions: 2,
+            deletions: 1,
+            hunks: vec![
+                DiffHunk {
+                    header: "@@ -1,2 +1,2 @@".to_string(),
+                    old_start: 1,
+                    old_lines: 2,
+                    new_start: 1,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            origin: '-',
+                            old_lineno: Some(1),
+                            new_lineno: None,
+                            content: "let foo = foo_init();".to_string(),
+                        },
+                        DiffLine {
+                            origin: '+',
+                            old_lineno: None,
+                            new_lineno: Some(1),
+                            content: "let bar = 1;".to_string(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    header: "@@ -10,1 +10,1 @@".to_string(),
+                    old_start: 10,
+                    old_lines: 1,
+                    new_start: 10,
+                    new_lines: 1,
+                    lines: vec![DiffLine {
+                        origin: '+',
+                        old_lineno: None,
+                        new_lineno: Some(10),
+                        content: "println!(\"{foo}\");".to_string(),
+                    }],
+                },
+            ],
+            image_diff: None,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_split_row_active_matches_highlights_single_side() {
+        use super::split_row_active_matches;
+
+        let loc = |line_idx, match_in_line| {
+            Some(DiffSearchHitLocation {
+                hunk_idx: 0,
+                line_idx,
+                match_in_line,
+            })
+        };
+        // 上下文行在左右两栏共享同一 hunk 行号，只允许右侧高亮
+        assert_eq!(split_row_active_matches(Some(4), Some(4), loc(4, 1)), (None, Some(1)));
+        // 删除行（同行配对或单独一侧）只在左栏高亮
+        assert_eq!(split_row_active_matches(Some(3), Some(5), loc(3, 0)), (Some(0), None));
+        assert_eq!(split_row_active_matches(Some(3), None, loc(3, 0)), (Some(0), None));
+        // 新增行只在右栏高亮
+        assert_eq!(split_row_active_matches(None, Some(6), loc(6, 0)), (None, Some(0)));
+        // 无激活命中时两侧均不高亮
+        assert_eq!(split_row_active_matches(Some(4), Some(4), None), (None, None));
+    }
+
+    #[core::prelude::v1::test]
+    fn test_minimal_scroll_offset_y_only_scrolls_when_out_of_view() {
+        use super::minimal_scroll_offset_y;
+
+        // 目标已在可视区内：保持当前滚动偏移不动，避免逐条跳转时视口反复跳动
+        assert_eq!(minimal_scroll_offset_y(400.0, 19.0, 400.0, 200.0, 2000.0), 200.0);
+        // 目标在可视区上方：最小上滚到目标顶部
+        assert_eq!(minimal_scroll_offset_y(50.0, 19.0, 400.0, 200.0, 2000.0), 50.0);
+        // 目标在可视区下方：最小下滚到目标底部刚好露出
+        assert_eq!(minimal_scroll_offset_y(900.0, 19.0, 400.0, 200.0, 2000.0), 519.0);
+        // 上下边界夹紧
+        assert_eq!(minimal_scroll_offset_y(5000.0, 19.0, 400.0, 200.0, 2000.0), 2000.0);
+        assert_eq!(minimal_scroll_offset_y(0.0, 19.0, 400.0, 200.0, 2000.0), 0.0);
+    }
+
+    #[core::prelude::v1::test]
+    fn test_locate_diff_search_hit_and_estimate_y() {
+        let file = sample_diff_file();
+        assert_eq!(count_diff_search_hits(&file, "foo"), 3);
+        assert_eq!(
+            locate_diff_search_hit(&file, "foo", 0),
+            Some(DiffSearchHitLocation {
+                hunk_idx: 0,
+                line_idx: 0,
+                match_in_line: 0,
+            })
+        );
+        assert_eq!(
+            locate_diff_search_hit(&file, "foo", 1),
+            Some(DiffSearchHitLocation {
+                hunk_idx: 0,
+                line_idx: 0,
+                match_in_line: 1,
+            })
+        );
+        assert_eq!(
+            locate_diff_search_hit(&file, "foo", 2),
+            Some(DiffSearchHitLocation {
+                hunk_idx: 1,
+                line_idx: 0,
+                match_in_line: 0,
+            })
+        );
+        // 超出范围自动夹紧到末位命中
+        assert_eq!(
+            locate_diff_search_hit(&file, "foo", 99),
+            locate_diff_search_hit(&file, "foo", 2)
+        );
+
+        let y_unified_0 =
+            estimate_diff_search_hit_y(&file, "foo", 0, DiffViewMode::Unified).unwrap();
+        let y_unified_2 =
+            estimate_diff_search_hit_y(&file, "foo", 2, DiffViewMode::Unified).unwrap();
+        assert!(y_unified_2 > y_unified_0);
+
+        // 分栏模式下第 0 块中 1 条删除与 1 条新增并排为 1 行，因此第 1 块的估算 Y 小于合并模式
+        let y_split_2 =
+            estimate_diff_search_hit_y(&file, "foo", 2, DiffViewMode::SideBySide).unwrap();
+        assert!(y_split_2 < y_unified_2);
+    }
 }

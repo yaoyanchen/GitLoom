@@ -230,13 +230,19 @@ impl WorkspaceView {
 
         let diff_search_sub = cx.subscribe(
             &diff_search_input,
-            |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
                     if let Some(repo) = this.app_state.read(cx).active_repo() {
                         repo.update(cx, |r, cx| r.set_diff_search_query(query, cx));
                     }
                 }
+                InputEvent::PressEnter { shift, .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, cx| r.step_diff_search_match(!shift, cx));
+                    }
+                }
+                _ => {}
             },
         );
 
@@ -409,7 +415,8 @@ impl WorkspaceView {
                 InputEvent::PressEnter { .. } => {
                     if let Some(palette_state) = this.overlay.read(cx).command_palette.clone() {
                         let all_items = build_palette_items(&this.app_state, cx);
-                        let filtered = filter_palette_items(all_items, &palette_state.query);
+                        let recent_ids = this.app_state.read(cx).recent_palette_commands.clone();
+                        let filtered = filter_palette_items(all_items, &palette_state.query, &recent_ids);
                         if !filtered.is_empty() {
                             let idx = palette_state.selected_index.min(filtered.len() - 1);
                             let action = filtered[idx].action.clone();
@@ -901,7 +908,8 @@ impl Render for WorkspaceView {
                         return;
                     }
                     let all_items = build_palette_items(&app_kb, cx);
-                    let filtered = filter_palette_items(all_items, &palette_state.query);
+                    let recent_ids = app_kb.read(cx).recent_palette_commands.clone();
+                    let filtered = filter_palette_items(all_items, &palette_state.query, &recent_ids);
                     if !filtered.is_empty() {
                         if key == "down" {
                             let next = (palette_state.selected_index + 1) % filtered.len();
@@ -1034,6 +1042,12 @@ impl Render for WorkspaceView {
                             let idx = s.active_repo_index;
                             s.close_repo(idx, cx);
                         }
+                    });
+                    return;
+                }
+                if ctrl && mods.shift && key.eq_ignore_ascii_case("t") {
+                    app_kb.update(cx, |s, cx| {
+                        s.reopen_last_closed_repo(cx);
                     });
                     return;
                 }

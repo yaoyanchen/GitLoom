@@ -1386,3 +1386,164 @@ pub fn render_merge_editor_overlay(
             .into_any_element(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_conflict_data() -> ConflictFileData {
+        let segments = vec![
+            MergeSegment::Common {
+                start_line: 1,
+                lines: vec!["fn demo() {".to_string()],
+            },
+            MergeSegment::Conflict(ConflictBlock {
+                id: 0,
+                ours_label: "main".to_string(),
+                base_label: Some("base".to_string()),
+                theirs_label: "feature".to_string(),
+                ours_lines: vec!["    let value = 1;".to_string()],
+                base_lines: Some(vec!["    let value = 0;".to_string()]),
+                theirs_lines: vec!["    let value = 2;".to_string()],
+                resolution: ConflictResolution::Unresolved,
+            }),
+            MergeSegment::Common {
+                start_line: 6,
+                lines: vec!["".to_string(), "    // 分隔上下文".to_string()],
+            },
+            MergeSegment::Conflict(ConflictBlock {
+                id: 1,
+                ours_label: "main".to_string(),
+                base_label: None,
+                theirs_label: "feature".to_string(),
+                ours_lines: vec!["    let added = \"ours\";".to_string()],
+                base_lines: None,
+                theirs_lines: vec!["    let added = \"theirs\";".to_string()],
+                resolution: ConflictResolution::Unresolved,
+            }),
+            MergeSegment::Common {
+                start_line: 12,
+                lines: vec!["}".to_string()],
+            },
+        ];
+        ConflictFileData {
+            path: "demo.rs".to_string(),
+            kind: ConflictKind::BothModified,
+            ours_label: "main".to_string(),
+            theirs_label: "feature".to_string(),
+            base_content: Some("fn demo() {\n    let value = 0;\n}\n".to_string()),
+            ours_content: None,
+            theirs_content: None,
+            workdir_content: String::new(),
+            use_crlf: false,
+            trailing_newline: true,
+            binary_sizes: (None, None),
+            segments,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_merge_editor_state_load_manual_edit_and_resync() {
+        let mut state = MergeEditorState::loading(
+            "demo.rs".to_string(),
+            vec!["demo.rs".to_string(), "other.rs".to_string()],
+        );
+        assert!(state.is_loading);
+        assert!(state.data.is_none());
+        assert_eq!(state.conflict_files.len(), 2);
+
+        state.set_loaded(sample_conflict_data());
+        assert!(!state.is_loading);
+        assert!(!state.manual_edited);
+        assert_eq!(state.active_conflict, 0);
+        assert_eq!(state.data.as_ref().unwrap().unresolved_count(), 2);
+        assert!(has_conflict_markers(&state.result_text));
+        assert_eq!(
+            state.pending_editor_sync.as_deref(),
+            Some(state.result_text.as_str())
+        );
+
+        // 模拟 Workspace 消费程序同步事件：不应误标为用户手动编辑
+        state.pending_editor_sync = None;
+        state.suppress_next_change = true;
+        let synced = state.result_text.clone();
+        state.on_editor_text_changed(synced);
+        assert!(!state.suppress_next_change);
+        assert!(!state.manual_edited);
+
+        // 用户手动输入：标记已手动编辑并清除旧警告
+        state.warn_markers_on_save = true;
+        let manual = format!("{}\n// 手动补充\n", state.result_text);
+        state.on_editor_text_changed(manual.clone());
+        assert!(state.manual_edited);
+        assert!(!state.warn_markers_on_save);
+        assert_eq!(state.result_text, manual);
+
+        // 从块选择重新生成：覆盖手动内容并恢复为未手动编辑状态
+        state.resync_from_blocks();
+        assert!(!state.manual_edited);
+        let recomposed = state.data.as_ref().unwrap().compose_result();
+        assert_eq!(state.result_text, recomposed);
+        assert_eq!(
+            state.pending_editor_sync.as_deref(),
+            Some(recomposed.as_str())
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn test_merge_editor_state_base_batch_skips_missing_base_and_step_wraps() {
+        let mut state =
+            MergeEditorState::loading("demo.rs".to_string(), vec!["demo.rs".to_string()]);
+        state.set_loaded(sample_conflict_data());
+
+        // 第 1 块有祖先可恢复；第 2 块无祖先（如双方新增），批量恢复祖先应跳过第 2 块
+        state.resolve_all(ConflictResolution::Base);
+        assert_eq!(state.data.as_ref().unwrap().unresolved_count(), 1);
+        assert!(!state.result_text.contains("let value = 1"));
+        assert!(state.result_text.contains("let value = 0"));
+        assert!(has_conflict_markers(&state.result_text));
+
+        // 无祖先块改用传入在前（保留双方顺序反转）
+        state.set_block_resolution(1, ConflictResolution::BothTheirsFirst);
+        assert_eq!(state.data.as_ref().unwrap().unresolved_count(), 0);
+        assert!(!has_conflict_markers(&state.result_text));
+        let ours_pos = state.result_text.find("let added = \"ours\"").unwrap();
+        let theirs_pos = state.result_text.find("let added = \"theirs\"").unwrap();
+        assert!(theirs_pos < ours_pos);
+        assert_eq!(state.active_conflict, 1);
+        assert_eq!(
+            state.pending_editor_sync.as_deref(),
+            Some(state.result_text.as_str())
+        );
+
+        // 上一处 / 下一处按冲突块数循环
+        state.step_conflict(1);
+        assert_eq!(state.active_conflict, 0);
+        state.step_conflict(-1);
+        assert_eq!(state.active_conflict, 1);
+
+        state.resolve_all(ConflictResolution::Unresolved);
+        assert_eq!(state.data.as_ref().unwrap().unresolved_count(), 2);
+        assert!(has_conflict_markers(&state.result_text));
+    }
+
+    #[core::prelude::v1::test]
+    fn test_merge_editor_state_empty_data_navigation_and_error_state() {
+        let mut state = MergeEditorState::loading("empty.txt".to_string(), Vec::new());
+        state.step_conflict(1);
+        assert_eq!(state.active_conflict, 0);
+
+        state.set_error("模拟读取失败".to_string());
+        assert!(!state.is_loading);
+        assert_eq!(state.load_error.as_deref(), Some("模拟读取失败"));
+
+        let mut empty_data = sample_conflict_data();
+        empty_data.segments.clear();
+        state.set_loaded(empty_data);
+        assert_eq!(state.load_error, None);
+        assert_eq!(
+            state.data.as_ref().map(ConflictFileData::conflict_count),
+            Some(0)
+        );
+    }
+}

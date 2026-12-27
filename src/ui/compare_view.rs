@@ -274,9 +274,16 @@ pub fn render_compare_view(
                                 let repo_copy = repo.clone();
                                 let repo_hist = repo.clone();
                                 let repo_blame = repo.clone();
+                                let (diff_search_active_idx, diff_scroll_handle) = {
+                                    let s = repo.read(cx);
+                                    (s.diff_search_active_index, s.diff_scroll_handle.clone())
+                                };
                                 let diff_opts = DiffRenderOptions {
                                     wrap_lines: diff_wrap,
                                     search_query: &diff_search_q,
+                                    active_search_hit: (!diff_search_q.trim().is_empty())
+                                        .then_some(diff_search_active_idx),
+                                    scroll_handle: Some(&diff_scroll_handle),
                                     image_mode,
                                     repo: Some(repo),
                                 };

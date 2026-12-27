@@ -1055,6 +1055,27 @@ pub fn build_styled_line(
     line_origin: char,
     is_dark: bool,
 ) -> StyledText {
+    build_styled_line_with_active_match(
+        text,
+        lang,
+        intraline_ranges,
+        search_query,
+        None,
+        line_origin,
+        is_dark,
+    )
+}
+
+/// 将词法前景色、行内差异背景色、搜索命中背景色合并为 GPUI `StyledText`（支持对当前激活命中项使用更醒目的高亮底色）
+pub fn build_styled_line_with_active_match(
+    text: &str,
+    lang: SyntaxLang,
+    intraline_ranges: &[Range<usize>],
+    search_query: &str,
+    active_match_in_line: Option<usize>,
+    line_origin: char,
+    is_dark: bool,
+) -> StyledText {
     if text.is_empty() {
         return StyledText::new(" ");
     }
@@ -1085,6 +1106,12 @@ pub fn build_styled_line(
     } else {
         rgba(0xFDE047FF).into()
     };
+    let active_search_bg: Hsla = if is_dark {
+        rgba(0xEA580CFF).into()
+    } else {
+        rgba(0xF97316FF).into()
+    };
+    let active_search_fg: Hsla = rgb(0xFFFFFF).into();
 
     // 收集所有分割边界，确保输出给 GPUI 的高亮区间严格递增且无重叠
     let mut boundaries: Vec<usize> = Vec::with_capacity(
@@ -1138,8 +1165,17 @@ pub fn build_styled_line(
             has_style = true;
         }
 
-        if search_spans.iter().any(|r| r.start <= start && r.end >= end) {
-            style.background_color = Some(search_bg);
+        if let Some((hit_idx, _)) = search_spans
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.start <= start && r.end >= end)
+        {
+            if active_match_in_line == Some(hit_idx) {
+                style.background_color = Some(active_search_bg);
+                style.color = Some(active_search_fg);
+            } else {
+                style.background_color = Some(search_bg);
+            }
             has_style = true;
         }
 

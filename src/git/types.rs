@@ -196,6 +196,10 @@ pub struct CommitDetail {
 pub struct WorkingTreeFile {
     pub path: String,
     pub kind: Option<FileChangeKind>,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

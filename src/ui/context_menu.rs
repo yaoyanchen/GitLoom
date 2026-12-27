@@ -5,7 +5,8 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::cli::{preferred_commit_web_url, remote_url_to_web_url};
+use crate::config::TabPosition;
+use crate::git::cli::{open_dir_in_explorer, preferred_commit_web_url, remote_url_to_web_url};
 use crate::git::types::{BranchInfo, CompareTarget, FileInspectorMode};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
@@ -105,6 +106,13 @@ pub enum ContextMenuKind {
         date: String,
         lineno: usize,
         content: String,
+    },
+    RepoTab {
+        position: Point<Pixels>,
+        index: usize,
+        repo_name: String,
+        repo_path: PathBuf,
+        total_count: usize,
     },
 }
 
@@ -3307,6 +3315,170 @@ pub fn render_context_menu_overlay(
                 )
                 .into_any_element(),
             );
+
+            (position, list)
+        }
+        ContextMenuKind::RepoTab {
+            position,
+            index,
+            repo_name,
+            repo_path,
+            total_count,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (tab_pos, has_closed) = {
+                let s = app_state.read(cx);
+                (s.tab_position, !s.recently_closed_repos.is_empty())
+            };
+            let close_after_label = match tab_pos {
+                TabPosition::Top => "关闭右侧标签页",
+                TabPosition::Left => "关闭下方标签页",
+            };
+
+            let (app_c, o_c) = (app_state.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-tab-close",
+                    format!("关闭「{repo_name}」"),
+                    Some("Ctrl+W"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_c.update(cx, |s, cx| s.close_menu(cx));
+                        app_c.update(cx, |s, cx| s.close_repo(index, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (app_o, o_o) = (app_state.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-tab-close-others",
+                    "关闭其他标签页",
+                    None,
+                    total_count <= 1,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_o.update(cx, |s, cx| s.close_menu(cx));
+                        app_o.update(cx, |s, cx| s.close_other_repos(index, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (app_r, o_r) = (app_state.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-tab-close-right",
+                    close_after_label,
+                    None,
+                    index + 1 >= total_count,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_r.update(cx, |s, cx| s.close_menu(cx));
+                        app_r.update(cx, |s, cx| s.close_repos_to_right(index, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (app_a, o_a) = (app_state.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-tab-close-all",
+                    "关闭全部标签页",
+                    None,
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o_a.update(cx, |s, cx| s.close_menu(cx));
+                        app_a.update(cx, |s, cx| s.close_all_repos(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            let (r_cp, o_cp, p_cp) = (repo.clone(), overlay.clone(), repo_path.clone());
+            list.push(
+                menu_item(
+                    "ctx-tab-copy-path",
+                    "复制仓库路径",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp.update(cx, |s, cx| s.close_menu(cx));
+                        let path_text = p_cp.to_string_lossy().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(path_text.clone()));
+                        r_cp.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制路径：{path_text}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (r_exp, o_exp, p_exp) = (repo.clone(), overlay.clone(), repo_path);
+            list.push(
+                menu_item(
+                    "ctx-tab-open-explorer",
+                    "在文件资源管理器中打开",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_exp.update(cx, |s, cx| s.close_menu(cx));
+                        match open_dir_in_explorer(&p_exp, false) {
+                            Ok(msg) => {
+                                r_exp.update(cx, |r, cx| {
+                                    r.show_feedback(StatusBannerKind::Info, msg, cx);
+                                });
+                            }
+                            Err(err) => {
+                                r_exp.update(cx, |r, cx| {
+                                    r.show_feedback(StatusBannerKind::Error, err.to_string(), cx);
+                                });
+                            }
+                        }
+                    },
+                )
+                .into_any_element(),
+            );
+
+            if has_closed {
+                list.push(menu_divider(theme).into_any_element());
+                let (app_re, o_re) = (app_state.clone(), overlay.clone());
+                list.push(
+                    menu_item(
+                        "ctx-tab-reopen-closed",
+                        "重新打开最近关闭的仓库",
+                        Some("Ctrl+Shift+T"),
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_re.update(cx, |s, cx| s.close_menu(cx));
+                            app_re.update(cx, |s, cx| {
+                                s.reopen_last_closed_repo(cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
 
             (position, list)
         }
