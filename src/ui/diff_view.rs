@@ -7,12 +7,13 @@ use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis, ScrollbarMode};
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::preferred_commit_web_url;
+use crate::i18n::{fmt1, s};
 use crate::git::types::{
     CommitDetail, DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind, FileInspectorMode,
     FilePreviewContent, ImageDiffData, ImageDiffMode, ImageSide, RefBadge, TreeDirEntry,
@@ -236,7 +237,7 @@ fn render_details_tab(
                                     Button::new("btn-copy-sha")
                                         .ghost()
                                         .xsmall()
-                                        .label("复制")
+                                        .label(s().common_copy)
                                         .on_click(move |_, _, cx| {
                                             let short: String = full_sha.chars().take(7).collect();
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -245,7 +246,7 @@ fn render_details_tab(
                                             repo_for_copy.update(cx, |r, cx| {
                                                 r.show_feedback(
                                                     StatusBannerKind::Success,
-                                                    format!("✓ 已复制 SHA：{short}"),
+                                                    fmt1(s().diff_copied_sha_fmt, &short),
                                                     cx,
                                                 );
                                             });
@@ -262,7 +263,7 @@ fn render_details_tab(
                                             Button::new("btn-open-commit-browser")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("浏览器打开")
+                                                .label(s().diff_open_in_browser)
                                                 .on_click(move |_, _, cx| {
                                                     repo_open.update(cx, |r, cx| {
                                                         r.run_open_remote_in_browser(
@@ -276,7 +277,7 @@ fn render_details_tab(
                                             Button::new("btn-copy-commit-link")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("复制链接")
+                                                .label(s().diff_copy_link)
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(url_copy.clone()),
@@ -284,7 +285,7 @@ fn render_details_tab(
                                                     repo_copy_link.update(cx, |r, cx| {
                                                         r.show_feedback(
                                                             StatusBannerKind::Success,
-                                                            "✓ 已复制提交链接到剪贴板",
+                                                            s().diff_copied_link,
                                                             cx,
                                                         );
                                                     });
@@ -308,7 +309,7 @@ fn render_details_tab(
                                     div()
                                         .text_size(px(12.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("无（根提交）")
+                                        .child(s().diff_root_commit)
                                         .into_any_element()
                                 } else {
                                     h_flex()
@@ -362,7 +363,7 @@ fn render_details_tab(
                             Button::new("btn-copy-commit-msg")
                                 .ghost()
                                 .xsmall()
-                                .label("复制提交信息")
+                                .label(s().diff_copy_commit_msg)
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         full_message.clone(),
@@ -370,7 +371,7 @@ fn render_details_tab(
                                     repo_for_copy_msg.update(cx, |r, cx| {
                                         r.show_feedback(
                                             StatusBannerKind::Success,
-                                            "✓ 已复制完整提交信息",
+                                            s().diff_copied_commit_msg,
                                             cx,
                                         );
                                     });
@@ -398,7 +399,7 @@ fn render_details_tab(
             div()
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
-                .child(format!("变更文件 ({}) — 点击查看代码 Diff", detail.files.len())),
+                .child(fmt1(s().diff_changed_files_header_fmt, detail.files.len())),
         )
         .child(
             h_flex()
@@ -720,8 +721,8 @@ pub(crate) fn estimate_diff_search_hit_y(
     active_hit: usize,
     mode: DiffViewMode,
 ) -> Option<f32> {
-    const HUNK_HEADER_HEIGHT: f32 = 26.0;
-    const DIFF_LINE_HEIGHT: f32 = 19.0;
+    const HUNK_HEADER_HEIGHT: f32 = 18.0;
+    const DIFF_LINE_HEIGHT: f32 = DIFF_VIRTUAL_ROW_HEIGHT;
 
     let loc = locate_diff_search_hit(file, query, active_hit)?;
     let mut y = 0.0f32;
@@ -747,6 +748,9 @@ pub(crate) fn estimate_diff_search_hit_y(
     }
     Some(y)
 }
+
+/// Diff 单行高度（对标 Fork 紧凑密度，同屏可显示约 35~40 行代码）
+pub(crate) const DIFF_VIRTUAL_ROW_HEIGHT: f32 = 16.0;
 
 /// 大文件 Diff 虚拟化渲染的行数阈值（不开启自动换行时生效）
 pub(crate) const VIRTUAL_DIFF_LINE_THRESHOLD: usize = 250;
@@ -1088,9 +1092,9 @@ pub(crate) fn render_diff_controls(
     let search_clear = diff_search_input.clone();
 
     let ctx_label = match ctx_lines {
-        0..=5 => "3行",
-        6..=50 => "10行",
-        _ => "全部",
+        0..=5 => s().diff_ctx_3,
+        6..=50 => s().diff_ctx_10,
+        _ => s().common_all,
     };
 
     h_flex()
@@ -1188,7 +1192,7 @@ pub(crate) fn render_diff_controls(
                 } else {
                     ButtonVariant::Ghost
                 })
-                .label("略空白")
+                .label(s().diff_ignore_ws_short)
                 .on_click(move |_, _, cx| {
                     repo_ws.update(cx, |r, cx| r.toggle_ignore_whitespace(cx));
                 }),
@@ -1197,7 +1201,7 @@ pub(crate) fn render_diff_controls(
             Button::new((id_prefix, 2usize))
                 .ghost()
                 .small()
-                .label(format!("上下文:{ctx_label}"))
+                .label(fmt1(s().diff_ctx_btn_fmt, ctx_label))
                 .on_click(move |_, _, cx| {
                     repo_ctx.update(cx, |r, cx| r.cycle_context_lines(cx));
                 }),
@@ -1210,7 +1214,7 @@ pub(crate) fn render_diff_controls(
                 } else {
                     ButtonVariant::Ghost
                 })
-                .label("自动分块")
+                .label(s().diff_auto_split_short)
                 .on_click(move |_, _, cx| {
                     repo_split_hunks.update(cx, |r, cx| r.toggle_auto_split_hunks(cx));
                 }),
@@ -1223,7 +1227,7 @@ pub(crate) fn render_diff_controls(
                 } else {
                     ButtonVariant::Ghost
                 })
-                .label("换行")
+                .label(s().diff_wrap_short)
                 .on_click(move |_, _, cx| {
                     repo_wrap.update(cx, |r, cx| r.toggle_diff_wrap(cx));
                 }),
@@ -1237,7 +1241,7 @@ pub(crate) fn render_diff_controls(
                 } else {
                     ButtonVariant::Ghost
                 })
-                .label("合并")
+                .label(s().diff_unified_short)
                 .on_click(move |_, _, cx| {
                     repo_unified.update(cx, |r, cx| r.set_diff_mode(DiffViewMode::Unified, cx));
                 }),
@@ -1250,7 +1254,7 @@ pub(crate) fn render_diff_controls(
                 } else {
                     ButtonVariant::Ghost
                 })
-                .label("分栏")
+                .label(s().diff_split_short)
                 .on_click(move |_, _, cx| {
                     repo_split.update(cx, |r, cx| r.set_diff_mode(DiffViewMode::SideBySide, cx));
                 }),
@@ -1404,7 +1408,7 @@ pub(crate) fn render_image_diff(
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("图片对比预览"),
+                        .child(s().diff_img_preview_title),
                 )
                 .when(repo.is_some(), |bar| {
                     bar.child(
@@ -1418,7 +1422,7 @@ pub(crate) fn render_image_diff(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("并排对比")
+                                    .label(s().diff_img_side_by_side)
                                     .on_click(move |_, _, cx| {
                                         if let Some(r) = &repo_sbs {
                                             r.update(cx, |s, cx| {
@@ -1435,7 +1439,7 @@ pub(crate) fn render_image_diff(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("仅旧图")
+                                    .label(s().diff_img_old_only)
                                     .on_click(move |_, _, cx| {
                                         if let Some(r) = &repo_old {
                                             r.update(cx, |s, cx| {
@@ -1452,7 +1456,7 @@ pub(crate) fn render_image_diff(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("仅新图")
+                                    .label(s().diff_img_new_only)
                                     .on_click(move |_, _, cx| {
                                         if let Some(r) = &repo_new {
                                             r.update(cx, |s, cx| {
@@ -1470,32 +1474,32 @@ pub(crate) fn render_image_diff(
                 .gap(px(12.0))
                 .items_start()
                 .child(render_image_side_card(
-                    "旧版本",
+                    s().diff_img_old_label,
                     rgba(0xDC2626FF),
                     image.old.as_ref(),
-                    "无旧版本（新增图片）",
+                    s().diff_img_no_old,
                     cx,
                 ))
                 .child(render_image_side_card(
-                    "新版本",
+                    s().diff_img_new_label,
                     rgba(0x16A34AFF),
                     image.new.as_ref(),
-                    "已删除图片",
+                    s().diff_img_deleted,
                     cx,
                 ))
                 .into_any_element(),
             ImageDiffMode::OldOnly => render_image_side_card(
-                "旧版本",
+                s().diff_img_old_label,
                 rgba(0xDC2626FF),
                 image.old.as_ref(),
-                "无旧版本（新增图片）",
+                s().diff_img_no_old,
                 cx,
             ),
             ImageDiffMode::NewOnly => render_image_side_card(
-                "新版本",
+                s().diff_img_new_label,
                 rgba(0x16A34AFF),
                 image.new.as_ref(),
-                "已删除图片",
+                s().diff_img_deleted,
                 cx,
             ),
         })
@@ -1503,17 +1507,46 @@ pub(crate) fn render_image_diff(
 }
 
 fn render_hunk_header(
+    hunk: &DiffHunk,
+    hunk_bg: Rgba,
+    compact_virtual: bool,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .h(px(if compact_virtual {
+            DIFF_VIRTUAL_ROW_HEIGHT
+        } else {
+            18.0
+        }))
+        .px(px(8.0))
+        .items_center()
+        .bg(hunk_bg)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .text_color(theme.muted_foreground)
+                .child(hunk.header.clone()),
+        )
+        .into_any_element()
+}
+
+/// Fork 风格悬浮块操作按钮条：仅在光标悬停对应变更块时浮现在该块右上角
+fn render_hunk_floating_actions(
     hunk_idx: usize,
     hunk: &DiffHunk,
     file_path: &str,
-    hunk_bg: Rgba,
     interactive: Option<&InteractiveDiffCtx<'_>>,
     repo_for_copy: Option<&Entity<RepoState>>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let copy_repo = repo_for_copy.cloned();
-    // 有 repo 句柄时仅在真正点击「复制块」时按需拼接，避免超大块每帧重复分配上千行字符串
     let fallback_hunk_code = if copy_repo.is_none() {
         Some(
             hunk.lines
@@ -1527,7 +1560,20 @@ fn render_hunk_header(
         None
     };
 
-    let mut actions = h_flex().flex_none().items_center().gap(px(4.0));
+    let mut actions = h_flex()
+        .id(("diff-hunk-float-actions", hunk_idx))
+        .flex_none()
+        .items_center()
+        .gap(px(3.0))
+        .px(px(4.0))
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_sm()
+        // 使用 stop_propagation 而非 occlude，避免遮挡祖先 hitbox 导致 on_hover 反复离开/进入引发闪烁
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
     if let Some(ctx) = interactive {
         let staged = ctx.staged;
@@ -1539,7 +1585,7 @@ fn render_hunk_header(
                 Button::new(("hunk-stage-toggle", hunk_idx))
                     .outline()
                     .xsmall()
-                    .label(if staged { "取消暂存" } else { "暂存块" })
+                    .label(if staged { s().diff_hunk_unstage } else { s().diff_hunk_stage })
                     .on_click(move |_, _, cx| {
                         if staged {
                             repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
@@ -1553,7 +1599,7 @@ fn render_hunk_header(
                     Button::new(("hunk-discard", hunk_idx))
                         .ghost()
                         .xsmall()
-                        .label("丢弃块")
+                        .label(s().diff_hunk_discard)
                         .on_click(move |_, _, cx| {
                             overlay_discard.update(cx, |o, cx| {
                                 o.open_confirm(
@@ -1573,7 +1619,7 @@ fn render_hunk_header(
         Button::new(("hunk-copy", hunk_idx))
             .ghost()
             .xsmall()
-            .label("复制块")
+            .label(s().diff_hunk_copy)
             .on_click(move |_, _, cx| {
                 let text = if let Some(r) = &copy_repo {
                     r.read(cx)
@@ -1594,32 +1640,13 @@ fn render_hunk_header(
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(r) = &copy_repo {
                     r.update(cx, |s, cx| {
-                        s.show_feedback(StatusBannerKind::Success, "✓ 已复制当前代码块", cx);
+                        s.show_feedback(StatusBannerKind::Success, crate::i18n::s().diff_copied_hunk, cx);
                     });
                 }
             }),
     );
 
-    // 操作按钮靠左紧贴块头放置，确保非全屏横向滚动未右移时也能直接看到每个块的按钮
-    h_flex()
-        .w_full()
-        .px(px(8.0))
-        .py(px(2.5))
-        .gap(px(8.0))
-        .items_center()
-        .justify_start()
-        .bg(hunk_bg)
-        .child(actions)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.5))
-                .text_color(theme.muted_foreground)
-                .child(hunk.header.clone()),
-        )
-        .into_any_element()
+    actions.into_any_element()
 }
 
 fn render_unified_diff_impl(
@@ -1666,7 +1693,7 @@ fn render_unified_diff_impl(
             .justify_center()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("二进制文件或无文本差异")
+            .child(s().diff_binary_or_empty)
             .into_any_element();
     }
 
@@ -1686,16 +1713,18 @@ fn render_unified_diff_impl(
         if let Some(repo_entity) = copy_repo {
             let (rows_arc, cached_width) = ensure_virtual_diff_cache(file);
             let row_count = rows_arc.len();
-            let (virtual_scroll_handle, horizontal_scroll_handle) = {
+            let (virtual_scroll_handle, horizontal_scroll_handle, hovered_hunk) = {
                 let s = repo_entity.read(cx);
                 (
                     s.diff_virtual_scroll_handle.clone(),
                     s.diff_horizontal_scroll_handle.clone(),
+                    s.hovered_diff_hunk,
                 )
             };
             let content_width = cached_width
                 .max(f32::from(horizontal_scroll_handle.bounds().size.width))
                 .max(1.0);
+            let rows_for_hover = rows_arc.clone();
             let repo_v = repo_entity.clone();
             let interactive_meta = interactive
                 .as_ref()
@@ -1711,47 +1740,41 @@ fn render_unified_diff_impl(
                     let state = repo_v.read(cx);
                     let Some(active_file) = state.active_diff_file() else {
                         return range
-                            .map(|_| div().h(px(24.0)).into_any_element())
+                            .map(|_| div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element())
                             .collect();
                     };
                     let selected_lines = &state.selected_diff_lines;
+                    let cur_hovered_hunk = state.hovered_diff_hunk;
                     range
                         .map(|idx| match rows_arc[idx] {
                             UnifiedVirtualRow::HunkHeader { hunk_idx } => {
                                 let Some(hunk) = active_file.hunks.get(hunk_idx) else {
-                                    return div().h(px(24.0)).into_any_element();
+                                    return div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element();
                                 };
-                                let interactive_ctx = interactive_meta.as_ref().map(|(staged, overlay)| {
-                                    InteractiveDiffCtx {
-                                        staged: *staged,
-                                        selected_lines,
-                                        repo: &repo_v,
-                                        overlay,
-                                    }
-                                });
+                                let repo_hover = repo_v.clone();
                                 div()
+                                    .id(("unified-vdiff-hunk", hunk_idx))
                                     .w_full()
-                                    .h(px(24.0))
+                                    .h(px(DIFF_VIRTUAL_ROW_HEIGHT))
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(render_hunk_header(
-                                        hunk_idx,
-                                        hunk,
-                                        &active_file.path,
-                                        hunk_bg,
-                                        interactive_ctx.as_ref(),
-                                        Some(&repo_v),
-                                        cx,
-                                    ))
+                                    .on_hover(move |hovered, _, cx| {
+                                        if *hovered {
+                                            repo_hover.update(cx, |r, cx| {
+                                                r.set_hovered_diff_hunk(hunk_idx, true, cx);
+                                            });
+                                        }
+                                    })
+                                    .child(render_hunk_header(hunk, hunk_bg, true, cx))
                                     .into_any_element()
                             }
                             UnifiedVirtualRow::Line { hunk_idx, line_idx } => {
                                 let Some(hunk) = active_file.hunks.get(hunk_idx) else {
-                                    return div().h(px(24.0)).into_any_element();
+                                    return div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element();
                                 };
                                 let Some(line) = hunk.lines.get(line_idx) else {
-                                    return div().h(px(24.0)).into_any_element();
+                                    return div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element();
                                 };
                                 let is_interactive = interactive_meta.is_some();
                                 let is_selectable =
@@ -1805,14 +1828,24 @@ fn render_unified_diff_impl(
                                 let repo_up = repo_v.clone();
                                 let repo_click = repo_v.clone();
                                 let line_text_copy = line.content.clone();
+                                let repo_hover = repo_v.clone();
+                                let is_hunk_hovered = cur_hovered_hunk == Some(hunk_idx)
+                                    && selected_lines.is_empty();
 
                                 h_flex()
                                     .id(("unified-vdiff-line", hunk_idx * 100_000 + line_idx))
                                     .w_full()
-                                    .h(px(24.0))
+                                    .h(px(DIFF_VIRTUAL_ROW_HEIGHT))
                                     .items_center()
                                     .px(px(6.0))
                                     .overflow_x_hidden()
+                                    .on_hover(move |hovered, _, cx| {
+                                        if *hovered {
+                                            repo_hover.update(cx, |r, cx| {
+                                                r.set_hovered_diff_hunk(hunk_idx, true, cx);
+                                            });
+                                        }
+                                    })
                                     .when_some(bg, |el, color| el.bg(color))
                                     .when(is_selected, |el| {
                                         el.border_l_2()
@@ -1822,6 +1855,9 @@ fn render_unified_diff_impl(
                                     })
                                     .when(!is_selected && is_active_search_line, |el| {
                                         el.border_l_2().border_color(active_hit_border)
+                                    })
+                                    .when(!is_selected && !is_active_search_line && is_hunk_hovered, |el| {
+                                        el.border_l_2().border_color(sel_border)
                                     })
                                     .when(is_interactive, |el| {
                                         el.on_mouse_move(move |ev, _, cx| {
@@ -1857,7 +1893,7 @@ fn render_unified_diff_impl(
                                                 repo_click.update(cx, |r, cx| {
                                                     r.show_feedback(
                                                         StatusBannerKind::Success,
-                                                        "✓ 已复制该行代码",
+                                                        s().diff_copied_line,
                                                         cx,
                                                     );
                                                 });
@@ -1915,13 +1951,64 @@ fn render_unified_diff_impl(
             .size_full()
             .track_scroll(&virtual_scroll_handle);
 
+            let repo_leave = repo_entity.clone();
+            let floating_hunk_bar = if selection_count == 0 {
+                hovered_hunk.and_then(|hi| {
+                    let hunk = file.hunks.get(hi)?;
+                    let start_row = rows_for_hover
+                        .iter()
+                        .position(|r| matches!(r, UnifiedVirtualRow::HunkHeader { hunk_idx } if *hunk_idx == hi))?;
+                    let (scroll_y, viewport_h) = {
+                        let st = virtual_scroll_handle.0.borrow();
+                        (
+                            -f32::from(st.base_handle.offset().y),
+                            f32::from(st.base_handle.bounds().size.height),
+                        )
+                    };
+                    let raw_y = (start_row as f32) * DIFF_VIRTUAL_ROW_HEIGHT - scroll_y + 1.0;
+                    let max_y = if viewport_h > 36.0 { viewport_h - 30.0 } else { 4.0 };
+                    let clamped_y = raw_y.clamp(4.0, max_y);
+                    let repo_keep = repo_entity.clone();
+                    Some(
+                        div()
+                            .id(("unified-vdiff-float-wrap", hi))
+                            .absolute()
+                            .top(px(clamped_y))
+                            .right(px(16.0))
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    repo_keep.update(cx, |r, cx| {
+                                        r.set_hovered_diff_hunk(hi, true, cx);
+                                    });
+                                }
+                            })
+                            .child(render_hunk_floating_actions(
+                                hi,
+                                hunk,
+                                &file.path,
+                                interactive.as_ref(),
+                                Some(repo_entity),
+                                cx,
+                            )),
+                    )
+                })
+            } else {
+                None
+            };
+
             div()
+                .id("unified-diff-virtual-root")
                 .relative()
                 .size_full()
                 .overflow_hidden()
                 .font_family(mono)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(11.5))
+                .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
+                .on_hover(move |hovered, _, cx| {
+                    if !*hovered {
+                        repo_leave.update(cx, |r, cx| r.clear_hovered_diff_hunk(cx));
+                    }
+                })
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     if let Some(repo) = &repo_mouse_up {
                         repo.update(cx, |r, _| r.end_diff_line_drag());
@@ -1931,6 +2018,8 @@ fn render_unified_diff_impl(
                     div()
                         .id("unified-diff-virtual-hscroll")
                         .size_full()
+                        .flex()
+                        .flex_row()
                         .overflow_x_scroll()
                         .restrict_scroll_to_axis()
                         .track_scroll(&horizontal_scroll_handle)
@@ -1949,10 +2038,17 @@ fn render_unified_diff_impl(
                                 .child(list),
                         ),
                 )
+                .when_some(floating_hunk_bar, |el, bar| el.child(bar))
                 .child(
-                    Scrollbar::vertical(&virtual_scroll_handle).mode(ScrollbarMode::Always),
+                    Scrollbar::vertical(&virtual_scroll_handle)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
                 )
-                .child(Scrollbar::horizontal(&horizontal_scroll_handle))
+                .child(
+                    Scrollbar::horizontal(&horizontal_scroll_handle)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                )
                 .into_any_element()
         } else {
             // 无 repo 句柄时的兜底全量渲染
@@ -2037,9 +2133,9 @@ fn render_unified_diff_impl(
                             .primary()
                             .small()
                             .label(if staged {
-                                format!("取消暂存 ({selection_count})")
+                                fmt1(s().diff_lines_unstage_fmt, selection_count)
                             } else {
-                                format!("暂存 ({selection_count})")
+                                fmt1(s().diff_lines_stage_fmt, selection_count)
                             })
                             .on_click(move |_, _, cx| {
                                 repo_stage.update(cx, |r, cx| {
@@ -2056,7 +2152,7 @@ fn render_unified_diff_impl(
                             Button::new("diff-float-discard-lines")
                                 .outline()
                                 .small()
-                                .label("丢弃...")
+                                .label(s().diff_lines_discard)
                                 .on_click(move |_, _, cx| {
                                     overlay_discard.update(cx, |o, cx| {
                                         o.open_confirm(
@@ -2107,6 +2203,19 @@ fn render_unified_diff_non_virtual(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let hovered_hunk = copy_repo.and_then(|r| r.read(cx).hovered_diff_hunk);
+    let (hscroll_left, hscroll_viewport_w) = if !opts.wrap_lines {
+        opts.scroll_handle
+            .map(|h| {
+                (
+                    (-f32::from(h.offset().x)).max(0.0),
+                    f32::from(h.bounds().size.width),
+                )
+            })
+            .unwrap_or((0.0, 0.0))
+    } else {
+        (0.0, 0.0)
+    };
     let hunk_elements: Vec<AnyElement> = file
         .hunks
         .iter()
@@ -2114,15 +2223,17 @@ fn render_unified_diff_non_virtual(
         .map(|(hunk_idx, hunk)| {
             let intraline = compute_hunk_intraline_maps(&hunk.lines);
             let hunk_line_count = hunk.lines.len();
+            let is_hunk_hovered = hovered_hunk == Some(hunk_idx) && selection_count == 0;
             let hunk_lines_box = v_flex()
                 .id(("unified-hunk-box", hunk_idx))
                 .relative()
                 .w_full()
                 .rounded(px(3.0))
                 .border_1()
-                .border_color(rgba(0x00000000))
-                .when(interactive.is_some() && selection_count == 0, |b| {
-                    b.hover(move |h| h.border_color(sel_border))
+                .border_color(if is_hunk_hovered {
+                    sel_border
+                } else {
+                    rgba(0x00000000)
                 })
                 .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
                     let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
@@ -2173,7 +2284,6 @@ fn render_unified_diff_non_virtual(
                         .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
                         .w_full()
                         .px(px(6.0))
-                        .py(px(0.5))
                         .when_some(bg, |el, color| el.bg(color))
                         .when(is_selected, |el| {
                             el.border_l_2()
@@ -2224,7 +2334,7 @@ fn render_unified_diff_non_virtual(
                                         repo.update(cx, |r, cx| {
                                             r.show_feedback(
                                                 StatusBannerKind::Success,
-                                                "✓ 已复制该行代码",
+                                                s().diff_copied_line,
                                                 cx,
                                             );
                                         });
@@ -2266,7 +2376,7 @@ fn render_unified_diff_non_virtual(
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .when(opts.wrap_lines, |d| d.min_w_0())
                                 .when(!opts.wrap_lines, |d| d.whitespace_nowrap())
                                 .text_color(theme.foreground)
                                 .child(styled),
@@ -2274,21 +2384,53 @@ fn render_unified_diff_non_virtual(
                 }));
 
             v_flex()
+                .id(("unified-hunk-wrap", hunk_idx))
+                .relative()
                 .w_full()
-                .child(render_hunk_header(
-                    hunk_idx,
-                    hunk,
-                    &file.path,
-                    hunk_bg,
-                    interactive,
-                    copy_repo,
-                    cx,
-                ))
+                .when_some(copy_repo.cloned(), |wrap, repo| {
+                    wrap.on_hover(move |hovered, _, cx| {
+                        repo.update(cx, |r, cx| {
+                            r.set_hovered_diff_hunk(hunk_idx, *hovered, cx);
+                        });
+                    })
+                })
+                .child(render_hunk_header(hunk, hunk_bg, false, cx))
                 .child(hunk_lines_box)
+                .when(is_hunk_hovered, |wrap_el| {
+                    let bar = render_hunk_floating_actions(
+                        hunk_idx,
+                        hunk,
+                        &file.path,
+                        interactive,
+                        copy_repo,
+                        cx,
+                    );
+                    if !opts.wrap_lines && hscroll_viewport_w > 120.0 {
+                        wrap_el.child(
+                            h_flex()
+                                .absolute()
+                                .top(px(1.0))
+                                .left(px(hscroll_left))
+                                .w(px(hscroll_viewport_w))
+                                .pr(px(16.0))
+                                .justify_end()
+                                .child(bar),
+                        )
+                    } else {
+                        wrap_el.child(
+                            div()
+                                .absolute()
+                                .top(px(1.0))
+                                .right(px(14.0))
+                                .child(bar),
+                        )
+                    }
+                })
                 .into_any_element()
         })
         .collect();
 
+    let repo_leave = copy_repo.cloned();
     if let Some(handle) = opts.scroll_handle {
         if opts.wrap_lines {
             let area = v_flex()
@@ -2297,8 +2439,8 @@ fn render_unified_diff_non_virtual(
                 .overflow_y_scroll()
                 .track_scroll(handle)
                 .font_family(mono)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(11.5))
+                .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     if let Some(repo) = &repo_mouse_up {
                         repo.update(cx, |r, _| r.end_diff_line_drag());
@@ -2306,19 +2448,28 @@ fn render_unified_diff_non_virtual(
                 })
                 .children(hunk_elements);
             div()
+                .id("unified-diff-nonvirtual-wrap-root")
                 .relative()
                 .size_full()
                 .overflow_hidden()
+                .when_some(repo_leave, |el, repo| {
+                    el.on_hover(move |hovered, _, cx| {
+                        if !*hovered {
+                            repo.update(cx, |r, cx| r.clear_hovered_diff_hunk(cx));
+                        }
+                    })
+                })
                 .child(area)
-                .vertical_scrollbar(handle)
+                .child(Scrollbar::vertical(handle).mode(ScrollbarMode::Always))
                 .into_any_element()
         } else {
             let inner = v_flex()
                 .size_auto()
                 .min_size_full()
+                .flex_none()
                 .font_family(mono)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(11.5))
+                .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     if let Some(repo) = &repo_mouse_up {
                         repo.update(cx, |r, _| r.end_diff_line_drag());
@@ -2336,11 +2487,20 @@ fn render_unified_diff_non_virtual(
                 .track_scroll(handle)
                 .child(inner);
             div()
+                .id("unified-diff-nonvirtual-nowrap-root")
                 .relative()
                 .size_full()
                 .overflow_hidden()
+                .when_some(repo_leave, |el, repo| {
+                    el.on_hover(move |hovered, _, cx| {
+                        if !*hovered {
+                            repo.update(cx, |r, cx| r.clear_hovered_diff_hunk(cx));
+                        }
+                    })
+                })
                 .child(area)
-                .scrollbar(handle, ScrollbarAxis::Both)
+                .child(Scrollbar::vertical(handle).mode(ScrollbarMode::Always))
+                .child(Scrollbar::horizontal(handle).mode(ScrollbarMode::Always))
                 .into_any_element()
         }
     } else {
@@ -2348,8 +2508,8 @@ fn render_unified_diff_non_virtual(
             .id("unified-diff-scroll")
             .size_full()
             .font_family(mono)
-            .text_size(px(12.0))
-            .line_height(px(18.0))
+            .text_size(px(11.5))
+            .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 if let Some(repo) = &repo_mouse_up {
                     repo.update(cx, |r, _| r.end_diff_line_drag());
@@ -2425,7 +2585,7 @@ fn render_split_diff_impl(
             .justify_center()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("二进制文件或无文本差异")
+            .child(s().diff_binary_or_empty)
             .into_any_element();
     }
 
@@ -2440,20 +2600,20 @@ fn render_split_diff_impl(
         if let Some(repo_entity) = copy_repo {
             let (rows_arc, cached_width) = ensure_split_virtual_diff_cache(file);
             let row_count = rows_arc.len();
-            let (virtual_scroll_handle, horizontal_scroll_handle) = {
+            let (virtual_scroll_handle, horizontal_scroll_handle, hovered_hunk, selection_is_empty) = {
                 let s = repo_entity.read(cx);
                 (
                     s.diff_virtual_scroll_handle.clone(),
                     s.diff_horizontal_scroll_handle.clone(),
+                    s.hovered_diff_hunk,
+                    s.selected_diff_lines.is_empty(),
                 )
             };
             let content_width = cached_width
                 .max(f32::from(horizontal_scroll_handle.bounds().size.width))
                 .max(1.0);
+            let rows_for_hover = rows_arc.clone();
             let repo_v = repo_entity.clone();
-            let interactive_meta = interactive
-                .as_ref()
-                .map(|ctx| (ctx.staged, ctx.overlay.clone()));
             let search_query_owned = opts.search_query.to_string();
             let border_color = theme.border;
             let muted_fg = theme.muted_foreground;
@@ -2466,39 +2626,32 @@ fn render_split_diff_impl(
                     let state = repo_v.read(cx);
                     let Some(active_file) = state.active_diff_file() else {
                         return range
-                            .map(|_| div().h(px(24.0)).into_any_element())
+                            .map(|_| div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element())
                             .collect();
                     };
-                    let selected_lines = &state.selected_diff_lines;
+                    let cur_hovered_hunk = state.hovered_diff_hunk;
                     range
                         .map(|idx| match rows_arc[idx] {
                             SplitVirtualRow::HunkHeader { hunk_idx } => {
                                 let Some(hunk) = active_file.hunks.get(hunk_idx) else {
-                                    return div().h(px(24.0)).into_any_element();
+                                    return div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element();
                                 };
-                                let interactive_ctx = interactive_meta.as_ref().map(|(staged, overlay)| {
-                                    InteractiveDiffCtx {
-                                        staged: *staged,
-                                        selected_lines,
-                                        repo: &repo_v,
-                                        overlay,
-                                    }
-                                });
+                                let repo_hover = repo_v.clone();
                                 div()
+                                    .id(("split-vdiff-hunk", hunk_idx))
                                     .w_full()
-                                    .h(px(24.0))
+                                    .h(px(DIFF_VIRTUAL_ROW_HEIGHT))
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
-                                    .child(render_hunk_header(
-                                        hunk_idx,
-                                        hunk,
-                                        &active_file.path,
-                                        hunk_bg,
-                                        interactive_ctx.as_ref(),
-                                        Some(&repo_v),
-                                        cx,
-                                    ))
+                                    .on_hover(move |hovered, _, cx| {
+                                        if *hovered {
+                                            repo_hover.update(cx, |r, cx| {
+                                                r.set_hovered_diff_hunk(hunk_idx, true, cx);
+                                            });
+                                        }
+                                    })
+                                    .child(render_hunk_header(hunk, hunk_bg, true, cx))
                                     .into_any_element()
                             }
                             SplitVirtualRow::Pair {
@@ -2508,7 +2661,7 @@ fn render_split_diff_impl(
                                 allow_intraline,
                             } => {
                                 let Some(hunk) = active_file.hunks.get(hunk_idx) else {
-                                    return div().h(px(24.0)).into_any_element();
+                                    return div().h(px(DIFF_VIRTUAL_ROW_HEIGHT)).into_any_element();
                                 };
                                 let left = left_idx.and_then(|i| hunk.lines.get(i));
                                 let right = right_idx.and_then(|i| hunk.lines.get(i));
@@ -2563,10 +2716,23 @@ fn render_split_diff_impl(
                                     )
                                 });
 
+                                let repo_hover = repo_v.clone();
+                                let is_hunk_hovered = cur_hovered_hunk == Some(hunk_idx) && selection_is_empty;
                                 h_flex()
+                                    .id(("split-vdiff-pair", idx))
                                     .w_full()
-                                    .h(px(24.0))
+                                    .h(px(DIFF_VIRTUAL_ROW_HEIGHT))
                                     .items_center()
+                                    .on_hover(move |hovered, _, cx| {
+                                        if *hovered {
+                                            repo_hover.update(cx, |r, cx| {
+                                                r.set_hovered_diff_hunk(hunk_idx, true, cx);
+                                            });
+                                        }
+                                    })
+                                    .when(is_hunk_hovered, |el| {
+                                        el.border_l_2().border_color(sel_border)
+                                    })
                                     .child(
                                         h_flex()
                                             .flex_1()
@@ -2647,17 +2813,70 @@ fn render_split_diff_impl(
             .size_full()
             .track_scroll(&virtual_scroll_handle);
 
+            let repo_leave = repo_entity.clone();
+            let floating_hunk_bar = if selection_is_empty {
+                hovered_hunk.and_then(|hi| {
+                    let hunk = file.hunks.get(hi)?;
+                    let start_row = rows_for_hover
+                        .iter()
+                        .position(|r| matches!(r, SplitVirtualRow::HunkHeader { hunk_idx } if *hunk_idx == hi))?;
+                    let (scroll_y, viewport_h) = {
+                        let st = virtual_scroll_handle.0.borrow();
+                        (
+                            -f32::from(st.base_handle.offset().y),
+                            f32::from(st.base_handle.bounds().size.height),
+                        )
+                    };
+                    let raw_y = (start_row as f32) * DIFF_VIRTUAL_ROW_HEIGHT - scroll_y + 1.0;
+                    let max_y = if viewport_h > 36.0 { viewport_h - 30.0 } else { 4.0 };
+                    let clamped_y = raw_y.clamp(4.0, max_y);
+                    let repo_keep = repo_entity.clone();
+                    Some(
+                        div()
+                            .id(("split-vdiff-float-wrap", hi))
+                            .absolute()
+                            .top(px(clamped_y))
+                            .right(px(16.0))
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    repo_keep.update(cx, |r, cx| {
+                                        r.set_hovered_diff_hunk(hi, true, cx);
+                                    });
+                                }
+                            })
+                            .child(render_hunk_floating_actions(
+                                hi,
+                                hunk,
+                                &file.path,
+                                interactive.as_ref(),
+                                Some(repo_entity),
+                                cx,
+                            )),
+                    )
+                })
+            } else {
+                None
+            };
+
             return div()
+                .id("split-diff-virtual-root")
                 .relative()
                 .size_full()
                 .overflow_hidden()
                 .font_family(mono)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
+                .text_size(px(11.5))
+                .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
+                .on_hover(move |hovered, _, cx| {
+                    if !*hovered {
+                        repo_leave.update(cx, |r, cx| r.clear_hovered_diff_hunk(cx));
+                    }
+                })
                 .child(
                     div()
                         .id("split-diff-virtual-hscroll")
                         .size_full()
+                        .flex()
+                        .flex_row()
                         .overflow_x_scroll()
                         .restrict_scroll_to_axis()
                         .track_scroll(&horizontal_scroll_handle)
@@ -2676,14 +2895,22 @@ fn render_split_diff_impl(
                                 .child(list),
                         ),
                 )
+                .when_some(floating_hunk_bar, |el, bar| el.child(bar))
                 .child(
-                    Scrollbar::vertical(&virtual_scroll_handle).mode(ScrollbarMode::Always),
+                    Scrollbar::vertical(&virtual_scroll_handle)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
                 )
-                .child(Scrollbar::horizontal(&horizontal_scroll_handle))
+                .child(
+                    Scrollbar::horizontal(&horizontal_scroll_handle)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                )
                 .into_any_element();
         }
     }
 
+    let hovered_hunk = copy_repo.and_then(|r| r.read(cx).hovered_diff_hunk);
     let hunk_elements: Vec<AnyElement> = file
         .hunks
         .iter()
@@ -2694,15 +2921,17 @@ fn render_split_diff_impl(
                 .as_ref()
                 .map(|ctx| ctx.selected_lines.len())
                 .unwrap_or(0);
+            let is_hunk_hovered = hovered_hunk == Some(hunk_idx) && split_selection_count == 0;
             let split_lines_box = v_flex()
                 .id(("split-hunk-box", hunk_idx))
                 .relative()
                 .w_full()
                 .rounded(px(3.0))
                 .border_1()
-                .border_color(rgba(0x00000000))
-                .when(interactive.is_some() && split_selection_count == 0, |b| {
-                    b.hover(move |h| h.border_color(sel_border))
+                .border_color(if is_hunk_hovered {
+                    sel_border
+                } else {
+                    rgba(0x00000000)
                 })
                 .children(split_rows.into_iter().map(|row| {
                     let left_bg = match row.left {
@@ -2756,7 +2985,6 @@ fn render_split_diff_impl(
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(6.0))
-                                .py(px(0.5))
                                 .border_r_1()
                                 .border_color(theme.border)
                                 .when_some(left_bg, |el, c| el.bg(c))
@@ -2793,7 +3021,6 @@ fn render_split_diff_impl(
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(6.0))
-                                .py(px(0.5))
                                 .when_some(right_bg, |el, c| el.bg(c))
                                 .when(right_active_match.is_some(), |el| {
                                     el.border_l_2().border_color(active_hit_border)
@@ -2825,21 +3052,39 @@ fn render_split_diff_impl(
                         )
                 }));
             v_flex()
+                .id(("split-hunk-wrap", hunk_idx))
+                .relative()
                 .w_full()
-                .child(render_hunk_header(
-                    hunk_idx,
-                    hunk,
-                    &file.path,
-                    hunk_bg,
-                    interactive.as_ref(),
-                    copy_repo,
-                    cx,
-                ))
+                .when_some(copy_repo.cloned(), |wrap, repo| {
+                    wrap.on_hover(move |hovered, _, cx| {
+                        repo.update(cx, |r, cx| {
+                            r.set_hovered_diff_hunk(hunk_idx, *hovered, cx);
+                        });
+                    })
+                })
+                .child(render_hunk_header(hunk, hunk_bg, false, cx))
                 .child(split_lines_box)
+                .when(is_hunk_hovered, |wrap_el| {
+                    wrap_el.child(
+                        div()
+                            .absolute()
+                            .top(px(1.0))
+                            .right(px(14.0))
+                            .child(render_hunk_floating_actions(
+                                hunk_idx,
+                                hunk,
+                                &file.path,
+                                interactive.as_ref(),
+                                copy_repo,
+                                cx,
+                            )),
+                    )
+                })
                 .into_any_element()
         })
         .collect();
 
+    let repo_leave = copy_repo.cloned();
     if let Some(handle) = opts.scroll_handle {
         let area = v_flex()
             .id("split-diff-scroll")
@@ -2847,15 +3092,23 @@ fn render_split_diff_impl(
             .overflow_y_scroll()
             .track_scroll(handle)
             .font_family(mono)
-            .text_size(px(12.0))
-            .line_height(px(18.0))
+            .text_size(px(11.5))
+            .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
             .children(hunk_elements);
         div()
+            .id("split-diff-nonvirtual-root")
             .relative()
             .size_full()
             .overflow_hidden()
+            .when_some(repo_leave, |el, repo| {
+                el.on_hover(move |hovered, _, cx| {
+                    if !*hovered {
+                        repo.update(cx, |r, cx| r.clear_hovered_diff_hunk(cx));
+                    }
+                })
+            })
             .child(area)
-            .vertical_scrollbar(handle)
+            .child(Scrollbar::vertical(handle).mode(ScrollbarMode::Always))
             .into_any_element()
     } else {
         v_flex()
@@ -2863,8 +3116,8 @@ fn render_split_diff_impl(
             .size_full()
             .overflow_y_scrollbar()
             .font_family(mono)
-            .text_size(px(12.0))
-            .line_height(px(18.0))
+            .text_size(px(11.5))
+            .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
             .children(hunk_elements)
             .into_any_element()
     }
@@ -2998,14 +3251,14 @@ fn render_file_tree_tab(
                         .p(px(10.0))
                         .text_size(px(12.5))
                         .text_color(theme.muted_foreground)
-                        .child("正在加载提交文件树...")
+                        .child(s().diff_loading_tree)
                         .into_any_element()
                 } else if row_count == 0 {
                     div()
                         .p(px(10.0))
                         .text_size(px(12.5))
                         .text_color(theme.muted_foreground)
-                        .child("该提交快照中没有文件")
+                        .child(s().diff_tree_empty)
                         .into_any_element()
                 } else {
                     div()
@@ -3077,7 +3330,7 @@ fn render_file_tree_tab(
                                                                 .flex_none()
                                                                 .text_size(px(11.0))
                                                                 .text_color(muted_fg)
-                                                                .child("加载中..."),
+                                                                .child(s().stash_loading_short),
                                                         )
                                                     })
                                                     .into_any_element()
@@ -3221,7 +3474,7 @@ fn render_file_tree_tab(
                                                     .text_size(px(11.5))
                                                     .text_color(theme.muted_foreground)
                                                     .child(if p.truncated {
-                                                        format!("{size_text}（已截断预览前 256 KB）")
+                                                        fmt1(s().diff_truncated_256k_fmt, &size_text)
                                                     } else {
                                                         size_text
                                                     }),
@@ -3230,7 +3483,7 @@ fn render_file_tree_tab(
                                                 Button::new("tree-file-history")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("历史")
+                                                    .label(s().common_history)
                                                     .on_click(move |_, _, cx| {
                                                         repo_hist.update(cx, |r, cx| {
                                                             r.open_file_inspector(
@@ -3262,7 +3515,7 @@ fn render_file_tree_tab(
                                                 Button::new("tree-copy-path")
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("复制路径")
+                                                    .label(s().common_copy_path)
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -3272,7 +3525,7 @@ fn render_file_tree_tab(
                                                         repo_copy.update(cx, |r, cx| {
                                                             r.show_feedback(
                                                                 StatusBannerKind::Success,
-                                                                format!("✓ 已复制路径：{path_copy}"),
+                                                                fmt1(s().feedback_copied_path_fmt, &path_copy),
                                                                 cx,
                                                             );
                                                         });
@@ -3287,7 +3540,7 @@ fn render_file_tree_tab(
                                     .justify_center()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("二进制文件（{}），暂不支持文本预览", format_byte_size(p.size)))
+                                    .child(fmt1(s().diff_binary_preview_unsupported_fmt, format_byte_size(p.size)))
                                     .into_any_element()
                             } else {
                                 let lang = detect_language(&p.path);
@@ -3366,9 +3619,9 @@ fn render_file_tree_tab(
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(if is_loading_preview {
-                            "正在读取文件内容..."
+                            s().diff_loading_file_content
                         } else {
-                            "点击左侧文件树中的任意文件即可预览该提交时的完整内容"
+                            s().diff_select_tree_file_hint
                         })
                         .into_any_element(),
                 }),
@@ -3451,7 +3704,7 @@ pub fn render_diff_view(
                                     repo_tab_details
                                         .update(cx, |r, cx| r.set_detail_tab(DetailTab::Details, cx));
                                 })
-                                .child("提交详情"),
+                                .child(s().diff_tab_details),
                         )
                         .child(
                             div()
@@ -3477,8 +3730,8 @@ pub fn render_diff_view(
                                         .update(cx, |r, cx| r.set_detail_tab(DetailTab::Changes, cx));
                                 })
                                 .child(match &detail {
-                                    Some(d) => format!("文件变更 ({})", d.files.len()),
-                                    None => "文件变更".to_string(),
+                                    Some(d) => fmt1(s().diff_tab_changes_count_fmt, d.files.len()),
+                                    None => s().diff_tab_changes.to_string(),
                                 }),
                         )
                         .child(
@@ -3504,7 +3757,7 @@ pub fn render_diff_view(
                                     repo_tab_tree
                                         .update(cx, |r, cx| r.set_detail_tab(DetailTab::FileTree, cx));
                                 })
-                                .child("文件树"),
+                                .child(s().diff_tab_tree),
                         ),
                 )
                 .when(detail_tab == DetailTab::Changes, |bar| {
@@ -3525,9 +3778,9 @@ pub fn render_diff_view(
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(if is_loading_diff {
-                    "正在加载提交详情与 Diff…"
+                    s().diff_loading_commit
                 } else {
-                    "选中上方任意提交查看详情与代码变更"
+                    s().diff_select_commit_hint
                 })
                 .into_any_element(),
             Some(d) => match detail_tab {
@@ -3655,7 +3908,7 @@ pub fn render_diff_view(
                                                                 .text_size(px(11.0))
                                                                 .text_color(theme.muted_foreground)
                                                                 .child(if !f.hunks_loaded {
-                                                                    "待加载".to_string()
+                                                                    s().diff_pending_load.to_string()
                                                                 } else {
                                                                     format!(
                                                                         "+{} -{}",
@@ -3748,7 +4001,7 @@ pub fn render_diff_view(
                                                         Button::new("diff-file-history")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("历史")
+                                                            .label(s().common_history)
                                                             .on_click(move |_, _, cx| {
                                                                 repo_hist.update(cx, |r, cx| {
                                                                     r.open_file_inspector(
@@ -3780,7 +4033,7 @@ pub fn render_diff_view(
                                                         Button::new("diff-file-copy-path")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("复制路径")
+                                                            .label(s().common_copy_path)
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(
@@ -3790,7 +4043,7 @@ pub fn render_diff_view(
                                                                 repo_copy.update(cx, |r, cx| {
                                                                     r.show_feedback(
                                                                         StatusBannerKind::Success,
-                                                                        format!("✓ 已复制路径：{path_copy}"),
+                                                                        fmt1(s().feedback_copied_path_fmt, &path_copy),
                                                                         cx,
                                                                     );
                                                                 });
@@ -3800,7 +4053,7 @@ pub fn render_diff_view(
                                                         Button::new("diff-file-reveal")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("在资源管理器中显示")
+                                                            .label(s().diff_reveal_in_explorer)
                                                             .on_click(move |_, _, cx| {
                                                                 repo_reveal.update(cx, |r, cx| {
                                                                     r.run_reveal_in_explorer(
@@ -3823,14 +4076,14 @@ pub fn render_diff_view(
                                                 .text_sm()
                                                 .text_color(theme.muted_foreground);
                                             if is_loading_selected_file_diff {
-                                                pane = pane.child("正在按需加载该文件的 Diff…");
+                                                pane = pane.child(s().compare_loading_file_diff);
                                             } else {
                                                 pane = pane
-                                                    .child("文件 Diff 尚未加载")
+                                                    .child(s().compare_file_diff_not_loaded)
                                                     .child(
                                                         Button::new("commit-file-diff-retry")
                                                             .outline()
-                                                            .label("加载 Diff")
+                                                            .label(s().compare_load_diff)
                                                             .on_click(move |_, _, cx| {
                                                                 repo_retry.update(cx, |r, cx| {
                                                                     r.ensure_selected_commit_file_loaded(cx);
@@ -3863,7 +4116,7 @@ pub fn render_diff_view(
                                 .justify_center()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("本次提交没有文件变更")
+                                .child(s().diff_commit_no_files)
                                 .into_any_element(),
                         },
                     ))

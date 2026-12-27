@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{DiffViewMode, FileChangeKind, FileInspectorMode};
+use crate::i18n::{fmt1, fmt3, s};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::diff_view::{
     DiffRenderOptions, render_diff_controls, render_image_diff, render_split_diff_with_options,
@@ -88,7 +89,7 @@ pub fn render_compare_view(
                             Button::new("compare-back")
                                 .outline()
                                 .xsmall()
-                                .label("← 返回")
+                                .label(s().common_back)
                                 .on_click(move |_, _, cx| {
                                     repo_back.update(cx, |r, cx| r.close_compare(cx));
                                 }),
@@ -138,7 +139,7 @@ pub fn render_compare_view(
                                         Button::new("compare-swap")
                                             .ghost()
                                             .xsmall()
-                                            .label("⇄ 交换")
+                                            .label(s().compare_swap)
                                             .on_click(move |_, _, cx| {
                                                 repo_swap.update(cx, |r, cx| {
                                                     r.swap_compare_direction(cx);
@@ -150,11 +151,11 @@ pub fn render_compare_view(
                                             .text_size(px(11.5))
                                             .font_family(theme.mono_font_family.clone())
                                             .text_color(theme.muted_foreground)
-                                            .child(format!(
-                                                "{} 个文件 (+{} -{})",
+                                            .child(fmt3(
+                                                s().compare_stats_fmt,
                                                 d.files.len(),
                                                 d.total_additions,
-                                                d.total_deletions
+                                                d.total_deletions,
                                             )),
                                     ),
                             )
@@ -175,7 +176,7 @@ pub fn render_compare_view(
                 .justify_center()
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
-                .child("正在计算两次提交之间的差异...")
+                .child(s().compare_computing)
                 .into_any_element()
         } else if let Some(d) = detail.as_ref() {
             if d.files.is_empty() {
@@ -185,7 +186,7 @@ pub fn render_compare_view(
                     .justify_center()
                     .text_size(px(13.0))
                     .text_color(theme.muted_foreground)
-                    .child("两个目标之间没有文件差异")
+                    .child(s().compare_no_diff)
                     .into_any_element()
             } else {
                 let detail_list = d.clone();
@@ -350,7 +351,7 @@ pub fn render_compare_view(
                                                         Button::new("compare-file-history")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("历史")
+                                                            .label(s().common_history)
                                                             .on_click(move |_, _, cx| {
                                                                 repo_hist.update(cx, |r, cx| {
                                                                     r.open_file_inspector(
@@ -382,7 +383,7 @@ pub fn render_compare_view(
                                                         Button::new("compare-file-copy")
                                                             .ghost()
                                                             .xsmall()
-                                                            .label("复制路径")
+                                                            .label(s().common_copy_path)
                                                             .on_click(move |_, _, cx| {
                                                                 cx.write_to_clipboard(
                                                                     ClipboardItem::new_string(
@@ -392,9 +393,7 @@ pub fn render_compare_view(
                                                                 repo_copy.update(cx, |r, cx| {
                                                                     r.show_feedback(
                                                                         StatusBannerKind::Success,
-                                                                        format!(
-                                                                            "✓ 已复制路径：{path_copy}"
-                                                                        ),
+                                                                        fmt1(s().feedback_copied_path_fmt, &path_copy),
                                                                         cx,
                                                                     );
                                                                 });
@@ -413,14 +412,14 @@ pub fn render_compare_view(
                                                 .text_size(px(12.5))
                                                 .text_color(theme.muted_foreground);
                                             if is_loading_file {
-                                                pane = pane.child("正在按需加载该文件的 Diff…");
+                                                pane = pane.child(s().compare_loading_file_diff);
                                             } else {
                                                 pane = pane
-                                                    .child("文件 Diff 尚未加载")
+                                                    .child(s().compare_file_diff_not_loaded)
                                                     .child(
                                                         Button::new("compare-file-diff-retry")
                                                             .outline()
-                                                            .label("加载 Diff")
+                                                            .label(s().compare_load_diff)
                                                             .on_click(move |_, _, cx| {
                                                                 repo_retry.update(cx, |r, cx| {
                                                                     r.ensure_selected_compare_file_loaded(cx);
@@ -461,7 +460,7 @@ pub fn render_compare_view(
                 .justify_center()
                 .text_size(px(13.0))
                 .text_color(theme.muted_foreground)
-                .child("右键任意提交或分支即可发起差异对比")
+                .child(s().compare_empty_hint)
                 .into_any_element()
         }))
 }

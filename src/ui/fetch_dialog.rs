@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::BranchInfo;
+use crate::i18n::s;
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -222,13 +223,13 @@ pub fn render_fetch_dialog_overlay(
                                                     .text_size(px(16.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("抓取"),
+                                                    .child(s().toolbar_fetch),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child("从远程仓库抓取最新更改"),
+                                                    .child(s().fetch_subtitle),
                                             ),
                                     ),
                             )
@@ -248,7 +249,7 @@ pub fn render_fetch_dialog_overlay(
                             .w_full()
                             .items_start()
                             .gap(px(8.0))
-                            .child(field_label("远端：", theme))
+                            .child(field_label(s().field_remote, theme))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -373,7 +374,7 @@ pub fn render_fetch_dialog_overlay(
                             Checkbox::new("fetch-all-remotes")
                                 .small()
                                 .checked(state.fetch_all)
-                                .label("抓取所有远端")
+                                .label(s().fetch_all_remotes)
                                 .on_click(move |checked, _, cx| {
                                     ov_fetch_all.update(cx, |o, cx| {
                                         if let Some(d) = o.fetch.as_mut() {
@@ -394,7 +395,7 @@ pub fn render_fetch_dialog_overlay(
                                 Button::new("fetch-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         ov_cancel.update(cx, |o, cx| o.close_fetch(cx));
                                     }),
@@ -403,7 +404,7 @@ pub fn render_fetch_dialog_overlay(
                                 Button::new("fetch-confirm")
                                     .primary()
                                     .small()
-                                    .label("抓取")
+                                    .label(s().toolbar_fetch)
                                     .disabled(!can_submit)
                                     .on_click(move |_, _, cx| {
                                         submit_fetch_dialog(&ov_ok, &repo_ok, cx);

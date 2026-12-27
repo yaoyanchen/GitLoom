@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::BranchInfo;
+use crate::i18n::{Strings, fmt1, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -19,12 +20,12 @@ pub struct PushTarget {
 }
 
 impl PushTarget {
-    pub fn label(&self) -> String {
+    pub fn label(&self, t: &Strings) -> String {
         let base = format!("{}/{}", self.remote, self.branch);
         if self.exists {
             base
         } else {
-            format!("{base} (新建)")
+            fmt1(t.push_new_target_fmt, &base)
         }
     }
 }
@@ -320,13 +321,13 @@ pub fn render_push_dialog_overlay(
 
     let local_names = state.local_branch_names();
     let branch_text = if state.branch.is_empty() {
-        "没有可推送的本地分支".to_string()
+        s().push_no_local_branches.to_string()
     } else {
         state.branch.clone()
     };
     let target_text = state
         .selected_target()
-        .map(PushTarget::label)
+        .map(|t| t.label(s()))
         .unwrap_or_else(|| "—".to_string());
     let can_submit = !state.branch.is_empty() && state.selected_target().is_some();
 
@@ -377,7 +378,7 @@ pub fn render_push_dialog_overlay(
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("推送"),
+                                    .child(s().toolbar_push),
                             )
                             .child(
                                 Button::new("push-modal-close")
@@ -394,7 +395,7 @@ pub fn render_push_dialog_overlay(
                             .w_full()
                             .items_start()
                             .gap(px(8.0))
-                            .child(field_label("分支：", theme))
+                            .child(field_label(s().field_branch, theme))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -480,7 +481,7 @@ pub fn render_push_dialog_overlay(
                             .w_full()
                             .items_start()
                             .gap(px(8.0))
-                            .child(field_label("推送到：", theme))
+                            .child(field_label(s().field_push_to, theme))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -546,7 +547,7 @@ pub fn render_push_dialog_overlay(
                                                                             cx.notify();
                                                                         });
                                                                     })
-                                                                    .child(div().child(target.label()))
+                                                                    .child(div().child(target.label(s())))
                                                                     .when(selected, |r| {
                                                                         r.child(
                                                                             div()
@@ -571,7 +572,7 @@ pub fn render_push_dialog_overlay(
                                 Checkbox::new("push-create-tracking")
                                     .small()
                                     .checked(state.create_tracking)
-                                    .label("创建跟踪引用")
+                                    .label(s().push_set_upstream)
                                     .on_click(move |checked, _, cx| {
                                         ov_tracking.update(cx, |o, cx| {
                                             if let Some(d) = o.push.as_mut() {
@@ -585,7 +586,7 @@ pub fn render_push_dialog_overlay(
                                 Checkbox::new("push-all-tags")
                                     .small()
                                     .checked(state.push_all_tags)
-                                    .label("推送所有标签")
+                                    .label(s().push_all_tags)
                                     .on_click(move |checked, _, cx| {
                                         ov_tags.update(cx, |o, cx| {
                                             if let Some(d) = o.push.as_mut() {
@@ -599,7 +600,7 @@ pub fn render_push_dialog_overlay(
                                 Checkbox::new("push-force")
                                     .small()
                                     .checked(state.force_push)
-                                    .label("强制推送")
+                                    .label(s().push_force)
                                     .on_click(move |checked, _, cx| {
                                         ov_force.update(cx, |o, cx| {
                                             if let Some(d) = o.push.as_mut() {
@@ -619,7 +620,7 @@ pub fn render_push_dialog_overlay(
                                 Button::new("push-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         ov_cancel.update(cx, |o, cx| o.close_push(cx));
                                     }),
@@ -628,7 +629,7 @@ pub fn render_push_dialog_overlay(
                                 Button::new("push-confirm")
                                     .primary()
                                     .small()
-                                    .label("推送")
+                                    .label(s().toolbar_push)
                                     .disabled(!can_submit)
                                     .on_click(move |_, _, cx| {
                                         submit_push_dialog(&ov_ok, &repo_ok, cx);
@@ -681,7 +682,7 @@ mod tests {
         let target = state.selected_target().unwrap();
         assert_eq!((target.remote.as_str(), target.branch.as_str()), ("origin", "master"));
         assert!(target.exists);
-        assert_eq!(target.label(), "origin/master");
+        assert_eq!(target.label(crate::i18n::Language::ZhCn.strings()), "origin/master");
         assert!(!state.create_tracking);
     }
 
@@ -706,7 +707,14 @@ mod tests {
 
         let target = state.selected_target().unwrap();
         assert_eq!((target.remote.as_str(), target.branch.as_str()), ("origin", "feature"));
-        assert_eq!(target.label(), "origin/feature (新建)");
+        assert_eq!(
+            target.label(crate::i18n::Language::ZhCn.strings()),
+            "origin/feature (新建)"
+        );
+        assert_eq!(
+            target.label(crate::i18n::Language::EnUs.strings()),
+            "origin/feature (new)"
+        );
         assert!(state.create_tracking);
     }
 

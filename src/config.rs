@@ -11,8 +11,18 @@ use crate::git::types::DiffViewMode;
 #[serde(rename_all = "lowercase")]
 pub enum AppThemeMode {
     #[default]
+    System,
     Dark,
     Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppLanguage {
+    #[default]
+    System,
+    ZhCn,
+    EnUs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -27,6 +37,8 @@ pub enum TabPosition {
 pub struct AppConfig {
     #[serde(default)]
     pub theme: AppThemeMode,
+    #[serde(default)]
+    pub language: AppLanguage,
     #[serde(default)]
     pub tab_position: TabPosition,
     /// 最近打开过的仓库路径历史（用于欢迎页最近列表与旧配置回退恢复，最多保留 12 条）
@@ -99,7 +111,8 @@ fn default_window_height() -> f32 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme: AppThemeMode::Dark,
+            theme: AppThemeMode::System,
+            language: AppLanguage::System,
             tab_position: TabPosition::Left,
             recent_paths: Vec::new(),
             open_repo_paths: None,
@@ -199,5 +212,26 @@ mod tests {
             cfg.avatar_github_user_template,
             AppConfig::default().avatar_github_user_template
         );
+    }
+
+    #[test]
+    fn theme_and_language_toml_defaults_and_roundtrip() {
+        let empty: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(empty.theme, AppThemeMode::System);
+        assert_eq!(empty.language, AppLanguage::System);
+
+        let explicit: AppConfig = toml::from_str("theme = \"dark\"\nlanguage = \"en-us\"\n").unwrap();
+        assert_eq!(explicit.theme, AppThemeMode::Dark);
+        assert_eq!(explicit.language, AppLanguage::EnUs);
+
+        let roundtrip_cfg = AppConfig {
+            theme: AppThemeMode::System,
+            language: AppLanguage::ZhCn,
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&roundtrip_cfg).unwrap();
+        let restored: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(restored.theme, AppThemeMode::System);
+        assert_eq!(restored.language, AppLanguage::ZhCn);
     }
 }

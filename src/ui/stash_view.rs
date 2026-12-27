@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::DiffViewMode;
+use crate::i18n::{fmt1, fmt2, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::{ConfirmModalKind, UiOverlayState};
 use crate::ui::diff_view::{
@@ -135,13 +136,13 @@ pub fn render_stash_dialog_overlay(
                                                     .text_size(px(15.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("保存储藏 (Save Stash)"),
+                                                    .child(s().stash_dialog_title),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child("将当前本地更改保存到新的储藏记录中"),
+                                                    .child(s().stash_dialog_subtitle),
                                             ),
                                     ),
                             )
@@ -174,7 +175,7 @@ pub fn render_stash_dialog_overlay(
                                     .text_right()
                                     .text_size(px(13.0))
                                     .text_color(theme.foreground)
-                                    .child("备注："),
+                                    .child(s().stash_field_message),
                             )
                             .child(div().flex_1().child(Input::new(stash_msg_input).small())),
                     )
@@ -231,13 +232,13 @@ pub fn render_stash_dialog_overlay(
                                                 div()
                                                     .text_size(px(13.0))
                                                     .text_color(theme.foreground)
-                                                    .child("包含新建文件（未跟踪文件）"),
+                                                    .child(s().stash_include_untracked),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child("默认情况下储藏会忽略未暂存的新建文件，勾选后将一并储藏"),
+                                                    .child(s().stash_include_untracked_desc),
                                             ),
                                     ),
                             ),
@@ -253,7 +254,7 @@ pub fn render_stash_dialog_overlay(
                                 Button::new("stash-dialog-save")
                                     .primary()
                                     .small()
-                                    .label("保存储藏")
+                                    .label(s().stash_save_btn)
                                     .on_click(move |_, _, cx| {
                                         submit_stash_dialog(&overlay_ok, &repo_ok, &input_ok, cx);
                                     }),
@@ -262,7 +263,7 @@ pub fn render_stash_dialog_overlay(
                                 Button::new("stash-dialog-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         overlay_cancel.update(cx, |o, cx| o.close_stash(cx));
                                     }),
@@ -308,7 +309,7 @@ pub fn render_stash_view(
             .justify_center()
             .text_size(px(13.5))
             .text_color(theme.muted_foreground)
-            .child("请在左侧「储藏」列表中选择一条储藏记录查看详情")
+            .child(s().stash_empty_selection)
             .into_any_element();
     };
 
@@ -385,13 +386,13 @@ pub fn render_stash_view(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "时间：{}  ·  {}",
-                                    stash_time,
+                                .child(fmt2(
+                                    s().stash_meta_fmt,
+                                    &stash_time,
                                     match &detail {
-                                        Some(d) => format!("共 {} 个变更文件", d.files.len()),
-                                        None => "加载中...".to_string(),
-                                    }
+                                        Some(d) => fmt1(s().stash_files_count_fmt, d.files.len()),
+                                        None => s().stash_loading_short.to_string(),
+                                    },
                                 )),
                         ),
                 )
@@ -404,7 +405,7 @@ pub fn render_stash_view(
                             Button::new("stash-btn-apply")
                                 .outline()
                                 .small()
-                                .label("应用 (Apply)")
+                                .label(s().stash_apply_btn)
                                 .on_click(move |_, _, cx| {
                                     repo_apply.update(cx, |r, cx| r.run_stash_apply(stash_index, cx));
                                 }),
@@ -413,7 +414,7 @@ pub fn render_stash_view(
                             Button::new("stash-btn-pop")
                                 .primary()
                                 .small()
-                                .label("弹出 (Pop)")
+                                .label(s().stash_pop_btn)
                                 .on_click(move |_, _, cx| {
                                     repo_pop.update(cx, |r, cx| r.run_stash_pop(stash_index, cx));
                                 }),
@@ -422,7 +423,7 @@ pub fn render_stash_view(
                             Button::new("stash-btn-drop")
                                 .danger()
                                 .small()
-                                .label("删除")
+                                .label(s().common_delete)
                                 .on_click(move |_, _, cx| {
                                     overlay_drop.update(cx, |o, cx| {
                                         o.open_confirm(
@@ -445,7 +446,7 @@ pub fn render_stash_view(
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .label("合并视图")
+                                .label(s().settings_diff_unified)
                                 .on_click(move |_, _, cx| {
                                     repo_unified.update(cx, |r, cx| {
                                         r.set_diff_mode(DiffViewMode::Unified, cx);
@@ -460,7 +461,7 @@ pub fn render_stash_view(
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .label("分栏视图")
+                                .label(s().settings_diff_split)
                                 .on_click(move |_, _, cx| {
                                     repo_split.update(cx, |r, cx| {
                                         r.set_diff_mode(DiffViewMode::SideBySide, cx);
@@ -477,9 +478,9 @@ pub fn render_stash_view(
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(if is_loading {
-                    "正在加载储藏内容与 Diff..."
+                    s().stash_loading_diff
                 } else {
-                    "暂无可预览的储藏差异"
+                    s().stash_no_diff
                 })
                 .into_any_element(),
             Some(d) => {
@@ -619,7 +620,7 @@ pub fn render_stash_view(
                                     .justify_center()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("此储藏不包含文件变更")
+                                    .child(s().stash_no_files)
                                     .into_any_element(),
                             }),
                     )

@@ -51,9 +51,11 @@ impl Render for DraggedRepoTabView {
 }
 
 pub fn apply_tine_theme(mode: AppThemeMode, window: Option<&mut Window>, cx: &mut App) {
-    let target = match mode {
-        AppThemeMode::Dark => ThemeMode::Dark,
-        AppThemeMode::Light => ThemeMode::Light,
+    let is_dark = crate::ui::win_theme::resolve_theme_is_dark(mode);
+    let target = if is_dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
     };
     Theme::change(target, window, cx);
     Theme::update(cx, |theme| {
@@ -73,7 +75,7 @@ pub fn trigger_open_repo_dialog(app_state: Entity<AppState>, cx: &mut App) {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("选择本地 Git 仓库目录".into()),
+        prompt: Some(crate::i18n::s().prompt_open_repo.into()),
     });
 
     cx.spawn(async move |cx| {
@@ -94,7 +96,7 @@ pub fn trigger_init_repo_dialog(app_state: Entity<AppState>, cx: &mut App) {
         files: false,
         directories: true,
         multiple: false,
-        prompt: Some("选择要初始化为 Git 仓库的目录".into()),
+        prompt: Some(crate::i18n::s().prompt_init_repo.into()),
     });
 
     cx.spawn(async move |cx| {
@@ -114,7 +116,10 @@ pub fn trigger_init_repo_dialog(app_state: Entity<AppState>, cx: &mut App) {
                 }
                 Err(err) => {
                     let _ = app_state.update(cx, |state, cx| {
-                        state.last_error = Some(format!("初始化仓库失败：{err:#}"));
+                        state.last_error = Some(crate::i18n::fmt1(
+                            crate::i18n::s().err_init_repo_fmt,
+                            format_args!("{err:#}"),
+                        ));
                         cx.notify();
                     });
                 }
@@ -260,7 +265,7 @@ pub fn render_left_repo_tabs(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(IconName::Folder).size(px(13.0)))
-                        .child("工作区"),
+                        .child(crate::i18n::s().toolbar_workspace),
                 )
                 .child(
                     h_flex()
@@ -287,7 +292,7 @@ pub fn render_left_repo_tabs(
                                         );
                                     });
                                 })
-                                .child("克隆"),
+                                .child(crate::i18n::s().toolbar_clone),
                         )
                         .child(
                             div()
@@ -302,7 +307,7 @@ pub fn render_left_repo_tabs(
                                 .on_click(move |_, _, cx| {
                                     trigger_init_repo_dialog(app_for_init.clone(), cx);
                                 })
-                                .child("新建"),
+                                .child(crate::i18n::s().toolbar_init),
                         )
                         .child(
                             div()
@@ -576,7 +581,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-tab-pos-toggle",
                             IconName::PanelLeft,
-                            "工作区",
+                            crate::i18n::s().toolbar_tabs,
                             tab_position == TabPosition::Left,
                             None,
                             cx,
@@ -590,7 +595,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-fetch",
                             IconName::Download,
-                            "抓取",
+                            crate::i18n::s().toolbar_fetch,
                             false,
                             Some((behind_count, rgb(0x3B82F6))),
                             cx,
@@ -612,7 +617,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-pull",
                             IconName::ArrowDown,
-                            "拉取",
+                            crate::i18n::s().toolbar_pull,
                             false,
                             Some((behind_count, rgb(0x3B82F6))),
                             cx,
@@ -634,7 +639,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-push",
                             IconName::ArrowUp,
-                            "推送",
+                            crate::i18n::s().toolbar_push,
                             false,
                             Some((ahead_count, rgb(0x16A34A))),
                             cx,
@@ -656,7 +661,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-stash",
                             IconName::Inbox,
-                            "储藏",
+                            crate::i18n::s().toolbar_stash,
                             false,
                             None,
                             cx,
@@ -672,7 +677,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-branch",
                             IconName::GitBranch,
-                            "新建分支",
+                            crate::i18n::s().toolbar_new_branch,
                             false,
                             None,
                             cx,
@@ -682,7 +687,7 @@ pub fn render_toolbar(
                                         o.open_modal(
                                             InputModalKind::NewBranch {
                                                 start_point: None,
-                                                base_label: "基于当前 HEAD 创建新分支".to_string(),
+                                                base_label: crate::i18n::s().toolbar_new_branch_base.to_string(),
                                             },
                                             "",
                                             &modal_input_for_branch,
@@ -696,7 +701,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-refresh",
                             IconName::RefreshCw,
-                            "刷新",
+                            crate::i18n::s().toolbar_refresh,
                             false,
                             None,
                             cx,
@@ -705,7 +710,7 @@ pub fn render_toolbar(
                                     repo.update(cx, |r, cx| {
                                         r.show_feedback(
                                             StatusBannerKind::Success,
-                                            "✓ 已触发仓库刷新",
+                                            crate::i18n::s().feedback_refresh_triggered,
                                             cx,
                                         );
                                         r.reload(cx);
@@ -807,7 +812,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-open-terminal",
                             IconName::SquareTerminal,
-                            "终端",
+                            crate::i18n::s().toolbar_terminal,
                             false,
                             None,
                             cx,
@@ -820,7 +825,7 @@ pub fn render_toolbar(
                         .child(toolbar_icon_btn(
                             "btn-open-explorer",
                             IconName::FolderOpen,
-                            "目录",
+                            crate::i18n::s().toolbar_folder,
                             false,
                             None,
                             cx,
@@ -834,11 +839,16 @@ pub fn render_toolbar(
                         ))
                         .child(toolbar_icon_btn(
                             "btn-theme-toggle",
-                            match theme_mode {
-                                AppThemeMode::Dark => IconName::Sun,
-                                AppThemeMode::Light => IconName::Moon,
+                            if theme.is_dark() {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
                             },
-                            "外观",
+                            match theme_mode {
+                                AppThemeMode::System => crate::i18n::s().theme_auto_short,
+                                AppThemeMode::Dark => crate::i18n::s().dark,
+                                AppThemeMode::Light => crate::i18n::s().light,
+                            },
                             false,
                             None,
                             cx,
@@ -996,7 +1006,7 @@ pub fn render_toolbar(
                             .on_click(move |_, _, cx| {
                                 trigger_open_repo_dialog(app_for_open.clone(), cx);
                             })
-                            .child("+ 打开"),
+                            .child(crate::i18n::s().toolbar_open_plus),
                     )
                     .child(
                         div()
@@ -1019,7 +1029,7 @@ pub fn render_toolbar(
                                     );
                                 });
                             })
-                            .child("克隆"),
+                            .child(crate::i18n::s().toolbar_clone),
                     )
                     .child(
                         div()
@@ -1034,7 +1044,7 @@ pub fn render_toolbar(
                             .on_click(move |_, _, cx| {
                                 trigger_init_repo_dialog(app_for_init_top.clone(), cx);
                             })
-                            .child("新建"),
+                            .child(crate::i18n::s().toolbar_init),
                     ),
             )
         })

@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::BranchInfo;
+use crate::i18n::s;
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -299,7 +300,7 @@ pub fn render_pull_dialog_overlay(
     let into_text = state
         .into_branch
         .clone()
-        .unwrap_or_else(|| "HEAD (分离头指针)".to_string());
+        .unwrap_or_else(|| s().pull_detached_head.to_string());
     let can_submit = state.selected_remote().is_some() && state.selected_remote_branch().is_some();
 
     let icon_bg = if is_dark {
@@ -385,13 +386,13 @@ pub fn render_pull_dialog_overlay(
                                                     .text_size(px(16.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("拉取"),
+                                                    .child(s().toolbar_pull),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child("拉取远端分支并合并到本地分支"),
+                                                    .child(s().pull_subtitle),
                                             ),
                                     ),
                             )
@@ -411,7 +412,7 @@ pub fn render_pull_dialog_overlay(
                             .w_full()
                             .items_start()
                             .gap(px(8.0))
-                            .child(field_label("远端：", theme))
+                            .child(field_label(s().field_remote, theme))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -504,7 +505,7 @@ pub fn render_pull_dialog_overlay(
                             .w_full()
                             .items_start()
                             .gap(px(8.0))
-                            .child(field_label("分支：", theme))
+                            .child(field_label(s().field_branch, theme))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -609,7 +610,7 @@ pub fn render_pull_dialog_overlay(
                             .w_full()
                             .items_center()
                             .gap(px(8.0))
-                            .child(field_label("合并到：", theme))
+                            .child(field_label(s().field_merge_into, theme))
                             .child(
                                 h_flex()
                                     .flex_1()
@@ -645,7 +646,7 @@ pub fn render_pull_dialog_overlay(
                                 Checkbox::new("pull-rebase")
                                     .small()
                                     .checked(state.rebase)
-                                    .label("使用变基代替合并")
+                                    .label(s().pull_rebase_instead)
                                     .on_click(move |checked, _, cx| {
                                         ov_rebase.update(cx, |o, cx| {
                                             if let Some(d) = o.pull.as_mut() {
@@ -659,7 +660,7 @@ pub fn render_pull_dialog_overlay(
                                 Checkbox::new("pull-autostash")
                                     .small()
                                     .checked(state.autostash)
-                                    .label("暂存并重新应用本地更改")
+                                    .label(s().pull_autostash)
                                     .on_click(move |checked, _, cx| {
                                         ov_autostash.update(cx, |o, cx| {
                                             if let Some(d) = o.pull.as_mut() {
@@ -680,7 +681,7 @@ pub fn render_pull_dialog_overlay(
                                 Button::new("pull-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         ov_cancel.update(cx, |o, cx| o.close_pull(cx));
                                     }),
@@ -689,7 +690,7 @@ pub fn render_pull_dialog_overlay(
                                 Button::new("pull-confirm")
                                     .primary()
                                     .small()
-                                    .label("拉取")
+                                    .label(s().toolbar_pull)
                                     .disabled(!can_submit)
                                     .on_click(move |_, _, cx| {
                                         submit_pull_dialog(&ov_ok, &repo_ok, cx);

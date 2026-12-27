@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{DiffViewMode, FileChangeKind, FileInspectorMode};
+use crate::i18n::{fmt1, s};
 use crate::state::repo_state::{RepoState, parse_blame_line_jump};
 use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
 use crate::ui::diff_view::{
@@ -123,7 +124,7 @@ pub fn render_file_inspector_view(
         state.file_inspector_path.as_ref()
     }
     .cloned()
-    .unwrap_or_else(|| "(未选择文件)".to_string());
+    .unwrap_or_else(|| s().inspector_no_file.to_string());
     let current_rev = if mode == FileInspectorMode::Blame {
         state.blame_view_rev.clone()
     } else {
@@ -187,7 +188,7 @@ pub fn render_file_inspector_view(
                             Button::new("file-inspector-back")
                                 .outline()
                                 .xsmall()
-                                .label("← 返回")
+                                .label(s().common_back)
                                 .on_click(move |_, _, cx| {
                                     repo_back.update(cx, |r, cx| r.close_file_inspector(cx));
                                 }),
@@ -203,7 +204,7 @@ pub fn render_file_inspector_view(
                                         } else {
                                             ButtonVariant::Ghost
                                         })
-                                        .label(format!("文件历史 ({})", entries.len()))
+                                        .label(fmt1(s().inspector_file_history_fmt, entries.len()))
                                         .on_click(move |_, _, cx| {
                                             repo_tab_hist.update(cx, |r, cx| {
                                                 r.set_file_inspector_mode(
@@ -265,9 +266,9 @@ pub fn render_file_inspector_view(
                     let match_label = if trimmed_q.is_empty() {
                         String::new()
                     } else if is_line_jump {
-                        "回车跳转".to_string()
+                        s().inspector_enter_jump.to_string()
                     } else if blame_search_match_count == 0 {
-                        "0 匹配".to_string()
+                        s().inspector_zero_matches.to_string()
                     } else {
                         format!(
                             "{}/{}",
@@ -307,7 +308,7 @@ pub fn render_file_inspector_view(
                                     Button::new("blame-nav-back-rev")
                                         .outline()
                                         .xsmall()
-                                        .label(format!("← 上一层 ({blame_stack_depth})"))
+                                        .label(fmt1(s().inspector_prev_layer_fmt, blame_stack_depth))
                                         .on_click(move |_, _, cx| {
                                             repo_back_rev
                                                 .update(cx, |r, cx| r.blame_navigate_back(cx));
@@ -322,7 +323,7 @@ pub fn render_file_inspector_view(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("忽略空白")
+                                    .label(s().inspector_ignore_ws)
                                     .on_click(move |_, _, cx| {
                                         repo_ws.update(cx, |r, cx| {
                                             r.toggle_blame_ignore_whitespace(cx);
@@ -395,14 +396,14 @@ pub fn render_file_inspector_view(
                                     .p(px(16.0))
                                     .text_size(px(12.5))
                                     .text_color(theme.muted_foreground)
-                                    .child("正在加载文件提交历史...")
+                                    .child(s().inspector_loading_history)
                                     .into_any_element()
                             } else if entries.is_empty() {
                                 div()
                                     .p(px(16.0))
                                     .text_size(px(12.5))
                                     .text_color(theme.muted_foreground)
-                                    .child("未找到该文件的提交历史")
+                                    .child(s().inspector_no_history)
                                     .into_any_element()
                             } else {
                                 div()
@@ -572,13 +573,13 @@ pub fn render_file_inspector_view(
                                                 .text_size(px(12.0))
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_color(theme.muted_foreground)
-                                                .child(format!("提交 {short} 中的变更")),
+                                                .child(fmt1(s().inspector_changes_in_commit_fmt, &short)),
                                         )
                                         .child(
                                             Button::new("file-hist-jump-commit")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("跳转到此提交 →")
+                                                .label(s().inspector_jump_to_commit)
                                                 .on_click(move |_, _, cx| {
                                                     repo_jump.update(cx, |r, cx| {
                                                         r.jump_to_oid(oid_jump.clone(), cx);
@@ -595,7 +596,7 @@ pub fn render_file_inspector_view(
                                         .justify_center()
                                         .text_size(px(12.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("正在加载文件差异...")
+                                        .child(s().inspector_loading_diff)
                                         .into_any_element()
                                 } else if let Some(file) = selected_diff.as_deref() {
                                     let (diff_search_active_idx, diff_scroll_handle) = {
@@ -632,7 +633,7 @@ pub fn render_file_inspector_view(
                                         .justify_center()
                                         .text_size(px(12.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("请选择左侧提交查看该文件的具体改动")
+                                        .child(s().inspector_select_commit_hint)
                                         .into_any_element()
                                 },
                             )),
@@ -647,7 +648,7 @@ pub fn render_file_inspector_view(
                         .justify_center()
                         .text_size(px(12.5))
                         .text_color(theme.muted_foreground)
-                        .child("正在计算 Git Blame 逐行归属...")
+                        .child(s().inspector_loading_blame)
                         .into_any_element()
                 } else if blame_lines.is_empty() {
                     v_flex()
@@ -658,7 +659,7 @@ pub fn render_file_inspector_view(
                         .text_size(px(12.5))
                         .text_color(theme.muted_foreground)
                         .child(Icon::new(IconName::File).size(px(24.0)))
-                        .child("无 Blame 内容（可能为二进制文件、未跟踪文件或空文件）")
+                        .child(s().inspector_no_blame)
                         .into_any_element()
                 } else {
                     let lang = detect_language(&path);
@@ -1030,7 +1031,7 @@ pub fn render_file_inspector_view(
                                                     .flex_none()
                                                     .text_size(px(11.0))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(format!("第 {lineno} 行")),
+                                                    .child(fmt1(s().inspector_line_num_fmt, lineno)),
                                             )
                                             .child(
                                                 div()
@@ -1061,7 +1062,7 @@ pub fn render_file_inspector_view(
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.foreground)
                                                     .child(if info.summary.is_empty() {
-                                                        "(无提交摘要)".to_string()
+                                                        s().inspector_no_commit_summary.to_string()
                                                     } else {
                                                         info.summary.clone()
                                                     }),
@@ -1089,7 +1090,7 @@ pub fn render_file_inspector_view(
                                                     Button::new("blame-bar-prev-commit")
                                                         .outline()
                                                         .xsmall()
-                                                        .label(format!("穿透上一版 ({prev_short})"))
+                                                        .label(fmt1(s().inspector_drill_prev_fmt, &prev_short))
                                                         .on_click(move |_, _, cx| {
                                                             repo_prev.update(cx, |r, cx| {
                                                                 r.blame_previous_commit(
@@ -1108,7 +1109,7 @@ pub fn render_file_inspector_view(
                                                     Button::new("blame-bar-jump-commit")
                                                         .ghost()
                                                         .xsmall()
-                                                        .label("跳转到提交 →")
+                                                        .label(s().inspector_jump_commit_short)
                                                         .on_click(move |_, _, cx| {
                                                             repo_jmp.update(cx, |r, cx| {
                                                                 r.jump_to_oid(oid_jmp.clone(), cx);

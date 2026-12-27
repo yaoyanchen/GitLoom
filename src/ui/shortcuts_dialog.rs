@@ -4,52 +4,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::i18n::{Strings, s};
 use crate::ui::context_menu::UiOverlayState;
-
-const SHORTCUT_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "导航与视图",
-        &[
-            ("Ctrl + 1 / 2 / 3", "切换「全部提交 / 本地更改 / 储藏」视图"),
-            ("Ctrl + F", "聚焦提交历史搜索框"),
-            ("Enter / Shift + Enter（Diff 查找框）", "在 Diff 查找命中项间跳转下一处 / 上一处"),
-            ("↑ / ↓", "在提交历史或本地更改中上下切换条目"),
-            ("PageUp / PageDown", "在提交历史或本地更改中快速翻页切换"),
-            (
-                "Home / End / Ctrl+Home / End",
-                "跳转到提交历史或本地更改列表首条 / 末条",
-            ),
-            ("Space", "在本地更改视图快捷暂存 / 取消暂存当前文件"),
-            ("Ctrl + Tab / Shift+Tab", "切换下一个 / 上一个仓库标签页"),
-            ("Ctrl + O", "打开本地 Git 仓库"),
-            ("Ctrl + W", "关闭当前仓库标签页"),
-            ("Ctrl + Shift + T", "重新打开最近关闭的仓库标签页"),
-        ],
-    ),
-    (
-        "Git 高频操作",
-        &[
-            ("F5 / Ctrl + R", "刷新当前仓库状态"),
-            ("Ctrl + Shift + F", "打开抓取 (Fetch) 弹窗"),
-            ("Ctrl + Shift + L", "打开拉取 (Pull) 弹窗"),
-            ("Ctrl + Shift + P", "打开推送 (Push) 弹窗"),
-            ("Ctrl + Shift + S", "打开储藏 (Stash) 弹窗"),
-            ("Ctrl + B", "快速切换分支（模糊搜索检出）"),
-            ("Ctrl + Shift + B", "新建分支"),
-            ("Ctrl + Shift + G", "新建标签"),
-            ("Ctrl + Enter", "在提交输入框中快速提交"),
-        ],
-    ),
-    (
-        "通用",
-        &[
-            ("Ctrl + K / Ctrl + P", "打开命令面板（快速执行命令、切换视图与仓库）"),
-            ("Ctrl + ,", "打开或关闭偏好设置弹窗"),
-            ("F1 / Ctrl + /", "打开或关闭本快捷键速查（支持搜索过滤）"),
-            ("Esc", "关闭当前弹窗/菜单、清除行选区或退出检查器"),
-        ],
-    ),
-];
 
 /// 将文本归一化为小写且去除所有空白字符，便于支持 `ctrl+k` / `Ctrl + K` 等无空格匹配
 fn normalize_shortcut_text(s: &str) -> String {
@@ -59,10 +15,10 @@ fn normalize_shortcut_text(s: &str) -> String {
         .collect()
 }
 
-/// 按关键词过滤快捷键分组（支持按分组名、快捷键按键与中文说明不区分大小写且忽略空格匹配）
-fn filter_shortcut_groups(query: &str) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+/// 按关键词过滤快捷键分组（支持按分组名、快捷键按键与当前词表说明不区分大小写且忽略空格匹配）
+fn filter_shortcut_groups(t: &Strings, query: &str) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let q = normalize_shortcut_text(query);
-    SHORTCUT_GROUPS
+    t.shortcut_groups
         .iter()
         .filter_map(|(group_title, items)| {
             if q.is_empty() || normalize_shortcut_text(group_title).contains(&q) {
@@ -97,7 +53,7 @@ pub fn render_shortcuts_dialog_overlay(
         return None;
     }
     let query = ov.shortcuts_query.clone();
-    let filtered_groups = filter_shortcut_groups(&query);
+    let filtered_groups = filter_shortcut_groups(s(), &query);
     let theme = cx.theme();
     let is_dark = theme.is_dark();
     let kbd_bg = if is_dark {
@@ -151,13 +107,13 @@ pub fn render_shortcuts_dialog_overlay(
                                     .text_size(px(14.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("快捷键速查"),
+                                    .child(s().shortcuts_title),
                             )
                             .child(
                                 Button::new("shortcuts-close-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label("关闭 (Esc)")
+                                    .label(s().shortcuts_close_esc)
                                     .on_click(move |_, _, cx| {
                                         ov_close.update(cx, |o, cx| o.close_shortcuts(cx));
                                     }),
@@ -181,7 +137,7 @@ pub fn render_shortcuts_dialog_overlay(
                                     .text_center()
                                     .text_size(px(12.5))
                                     .text_color(theme.muted_foreground)
-                                    .child("未找到匹配的快捷键")
+                                    .child(s().shortcuts_no_matches)
                                     .into_any_element()
                             } else {
                                 v_flex()
@@ -240,40 +196,54 @@ pub fn render_shortcuts_dialog_overlay(
 
 #[cfg(test)]
 mod tests {
-    use super::{SHORTCUT_GROUPS, filter_shortcut_groups};
+    use super::filter_shortcut_groups;
+    use crate::i18n::Language;
 
     #[test]
     fn test_filter_shortcut_groups_matches_keys_and_desc() {
-        let all = filter_shortcut_groups("");
-        assert_eq!(all.len(), SHORTCUT_GROUPS.len());
+        let zh = Language::ZhCn.strings();
+        let all = filter_shortcut_groups(zh, "");
+        assert_eq!(all.len(), zh.shortcut_groups.len());
+        assert_eq!(all.len(), 3);
 
-        let page_hits = filter_shortcut_groups("  PAGEUP  ");
+        let page_hits = filter_shortcut_groups(zh, "  PAGEUP  ");
         assert_eq!(page_hits.len(), 1);
         assert!(page_hits[0].1.iter().any(|(k, _)| k.contains("PageUp")));
 
         // 无空格快捷键查询应能命中带空格的 "Ctrl + K" / "Ctrl + /" / "Ctrl + Shift + B"
-        let ctrl_k = filter_shortcut_groups("ctrl+k");
+        let ctrl_k = filter_shortcut_groups(zh, "ctrl+k");
         assert_eq!(ctrl_k.len(), 1);
         assert!(ctrl_k[0].1.iter().any(|(k, _)| k.contains("Ctrl + K")));
 
-        let ctrl_slash = filter_shortcut_groups("ctrl+/");
+        let ctrl_slash = filter_shortcut_groups(zh, "ctrl+/");
         assert_eq!(ctrl_slash.len(), 1);
         assert!(ctrl_slash[0].1.iter().any(|(k, _)| k.contains("Ctrl + /")));
 
-        let ctrl_shift_b = filter_shortcut_groups("ctrl+shift+b");
+        let ctrl_shift_b = filter_shortcut_groups(zh, "ctrl+shift+b");
         assert_eq!(ctrl_shift_b.len(), 1);
         assert!(ctrl_shift_b[0].1.iter().any(|(k, _)| *k == "Ctrl + Shift + B"));
 
         // 分组名命中返回整组
-        let nav_group = filter_shortcut_groups("导航");
+        let nav_group = filter_shortcut_groups(zh, "导航");
         assert_eq!(nav_group.len(), 1);
         assert_eq!(nav_group[0].0, "导航与视图");
-        assert_eq!(nav_group[0].1.len(), SHORTCUT_GROUPS[0].1.len());
+        assert_eq!(nav_group[0].1.len(), all[0].1.len());
 
-        let zh_hits = filter_shortcut_groups("暂存");
+        let zh_hits = filter_shortcut_groups(zh, "暂存");
         assert_eq!(zh_hits.len(), 1);
         assert!(zh_hits[0].1.iter().any(|(k, _)| *k == "Space"));
 
-        assert!(filter_shortcut_groups("不存在的按键XYZ").is_empty());
+        assert!(filter_shortcut_groups(zh, "不存在的按键XYZ").is_empty());
+
+        // 英文词表同样支持按英文分组名与说明过滤（显式传词表，不依赖全局语言）
+        let en = Language::EnUs.strings();
+        let nav_en = filter_shortcut_groups(en, "navigation");
+        assert_eq!(nav_en.len(), 1);
+        assert_eq!(nav_en[0].0, "Navigation & Views");
+        assert_eq!(nav_en[0].1.len(), all[0].1.len());
+
+        let stage_en = filter_shortcut_groups(en, "stage");
+        assert_eq!(stage_en.len(), 1);
+        assert!(stage_en[0].1.iter().any(|(k, _)| *k == "Space"));
     }
 }

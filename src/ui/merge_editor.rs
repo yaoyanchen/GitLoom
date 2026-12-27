@@ -14,6 +14,7 @@ use crate::git::merge::{
     has_conflict_markers,
 };
 use crate::git::reader::GitReader;
+use crate::i18n::{fmt1, fmt2, s};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::UiOverlayState;
 
@@ -246,7 +247,7 @@ pub fn open_merge_conflict_editor(
             {
                 match result {
                     Ok(data) => editor.set_loaded(data),
-                    Err(err) => editor.set_error(format!("加载冲突文件失败：{err:#}")),
+                    Err(err) => editor.set_error(fmt1(s().merge_err_load_fmt, format_args!("{err:#}"))),
                 }
                 cx.notify();
             }
@@ -257,7 +258,7 @@ pub fn open_merge_conflict_editor(
 
 fn format_bytes(bytes: Option<u64>) -> String {
     match bytes {
-        None => "（该侧已删除）".to_string(),
+        None => s().merge_side_deleted.to_string(),
         Some(b) if b < 1024 => format!("{b} B"),
         Some(b) if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
         Some(b) => format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)),
@@ -283,7 +284,7 @@ fn render_code_lines_column(
             .when_some(bg, |el, c| el.bg(c))
             .text_size(px(11.5))
             .text_color(muted_fg)
-            .child(empty_placeholder.unwrap_or("（空）"))
+            .child(empty_placeholder.unwrap_or(s().merge_empty_placeholder))
             .into_any_element();
     }
 
@@ -446,10 +447,10 @@ fn render_conflict_block(
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(status_fg)
-                                .child(format!(
-                                    "冲突 #{} · {}",
+                                .child(fmt2(
+                                    s().merge_conflict_num_fmt,
                                     block_id + 1,
-                                    block.resolution.label()
+                                    block.resolution.label(),
                                 )),
                         )
                         .when(is_active, |row| {
@@ -465,7 +466,7 @@ fn render_conflict_block(
                                     } else {
                                         rgb(0x92400E)
                                     })
-                                    .child("当前聚焦"),
+                                    .child(s().merge_focused_badge),
                             )
                         }),
                 )
@@ -482,7 +483,7 @@ fn render_conflict_block(
                                     |b| b.primary(),
                                     |b| b.outline(),
                                 )
-                                .label("采用当前")
+                                .label(s().changes_use_ours)
                                 .on_click(move |_, _, cx| {
                                     ov_ours.update(cx, |o, cx| {
                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -503,7 +504,7 @@ fn render_conflict_block(
                                     |b| b.primary(),
                                     |b| b.outline(),
                                 )
-                                .label("采用传入")
+                                .label(s().changes_use_theirs)
                                 .on_click(move |_, _, cx| {
                                     ov_theirs.update(cx, |o, cx| {
                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -524,7 +525,7 @@ fn render_conflict_block(
                                     |b| b.primary(),
                                     |b| b.outline(),
                                 )
-                                .label("保留双方")
+                                .label(s().merge_keep_both)
                                 .on_click(move |_, _, cx| {
                                     ov_both1.update(cx, |o, cx| {
                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -547,7 +548,7 @@ fn render_conflict_block(
                                         ButtonVariant::Ghost
                                     },
                                 )
-                                .label("传入在前")
+                                .label(s().merge_theirs_first)
                                 .on_click(move |_, _, cx| {
                                     ov_both2.update(cx, |o, cx| {
                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -569,7 +570,7 @@ fn render_conflict_block(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("恢复祖先")
+                                    .label(s().merge_restore_base)
                                     .on_click(move |_, _, cx| {
                                         ov_base.update(cx, |o, cx| {
                                             if let Some(m) = o.merge_editor.as_mut() {
@@ -591,7 +592,7 @@ fn render_conflict_block(
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .label("清空")
+                                .label(s().common_clear)
                                 .on_click(move |_, _, cx| {
                                     ov_none.update(cx, |o, cx| {
                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -619,7 +620,7 @@ fn render_conflict_block(
                     theme.muted_foreground.into(),
                     mono_font.clone(),
                     1,
-                    Some("（当前分支为空）"),
+                    Some(s().merge_ours_empty),
                 ))
                 .when(show_base, |row| {
                     row.child(div().w(px(1.0)).bg(theme.border))
@@ -632,9 +633,9 @@ fn render_conflict_block(
                             mono_font.clone(),
                             1,
                             Some(if has_base {
-                                "（共同祖先此处为空）"
+                                s().merge_base_empty
                             } else {
-                                "（无共同祖先信息）"
+                                s().merge_no_base
                             }),
                         ))
                 })
@@ -647,7 +648,7 @@ fn render_conflict_block(
                     theme.muted_foreground.into(),
                     mono_font,
                     1,
-                    Some("（传入分支为空）"),
+                    Some(s().merge_theirs_empty),
                 )),
         )
         .into_any_element()
@@ -671,18 +672,20 @@ fn render_special_conflict_view(
     let ov_del = overlay.clone();
 
     let desc = match data.kind {
-        ConflictKind::Binary => format!(
-            "该文件为二进制文件，无法按行文本合并。当前版本大小：{}，传入版本大小：{}。",
+        ConflictKind::Binary => fmt2(
+            s().merge_binary_desc_fmt,
             format_bytes(data.binary_sizes.0),
             format_bytes(data.binary_sizes.1),
         ),
-        ConflictKind::DeletedByUs => format!(
-            "当前分支（{}）删除了此文件，而传入分支（{}）修改了它。请选择保留传入版本或确认删除：",
-            data.ours_label, data.theirs_label
+        ConflictKind::DeletedByUs => fmt2(
+            s().merge_deleted_ours_desc_fmt,
+            &data.ours_label,
+            &data.theirs_label,
         ),
-        ConflictKind::DeletedByThem => format!(
-            "当前分支（{}）修改了此文件，而传入分支（{}）删除了它。请选择保留当前版本或确认删除：",
-            data.ours_label, data.theirs_label
+        ConflictKind::DeletedByThem => fmt2(
+            s().merge_deleted_theirs_desc_fmt,
+            &data.ours_label,
+            &data.theirs_label,
         ),
         _ => String::new(),
     };
@@ -716,7 +719,7 @@ fn render_special_conflict_view(
                         Button::new("special-resolve-ours")
                             .primary()
                             .small()
-                            .label(format!("采用当前版本 ({})", data.ours_label))
+                            .label(fmt1(s().merge_keep_ours_ver_fmt, &data.ours_label))
                             .on_click(move |_, _, cx| {
                                 repo_ours.update(cx, |r, cx| {
                                     r.run_resolve_conflict_ours(path_ours.clone(), cx);
@@ -730,7 +733,7 @@ fn render_special_conflict_view(
                         Button::new("special-resolve-theirs")
                             .primary()
                             .small()
-                            .label(format!("采用传入版本 ({})", data.theirs_label))
+                            .label(fmt1(s().merge_keep_theirs_ver_fmt, &data.theirs_label))
                             .on_click(move |_, _, cx| {
                                 repo_theirs.update(cx, |r, cx| {
                                     r.run_resolve_conflict_theirs(path_theirs.clone(), cx);
@@ -743,7 +746,7 @@ fn render_special_conflict_view(
                     Button::new("special-resolve-delete")
                         .danger()
                         .small()
-                        .label("删除该文件并暂存")
+                        .label(s().merge_delete_and_stage)
                         .on_click(move |_, _, cx| {
                             repo_del.update(cx, |r, cx| {
                                 r.run_resolve_conflict_delete(path_del.clone(), cx);
@@ -803,7 +806,7 @@ pub fn render_merge_editor_overlay(
         .data
         .as_ref()
         .map(|d| (d.ours_label.clone(), d.theirs_label.clone(), d.kind.label()))
-        .unwrap_or_else(|| ("当前分支".to_string(), "传入分支".to_string(), "加载中"));
+        .unwrap_or_else(|| (s().merge_ours_default.to_string(), s().merge_theirs_default.to_string(), s().merge_loading_short));
 
     let show_base = state.show_base;
     let active_conflict = state.active_conflict;
@@ -819,7 +822,7 @@ pub fn render_merge_editor_overlay(
             .justify_center()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("正在读取三方合并版本（Base / Ours / Theirs）...")
+            .child(s().merge_loading_3way)
             .into_any_element()
     } else if let Some(err) = state.load_error.clone() {
         v_flex()
@@ -861,7 +864,7 @@ pub fn render_merge_editor_overlay(
                                 } else {
                                     rgb(0x1D4ED8)
                                 })
-                                .child(format!("当前分支 (Ours · {ours_label})")),
+                                .child(fmt1(s().merge_pane_ours_fmt, &ours_label)),
                         )
                         .when(show_base, |row| {
                             row.child(div().w(px(1.0)).h_full().bg(theme.border))
@@ -877,7 +880,7 @@ pub fn render_merge_editor_overlay(
                                         } else {
                                             rgb(0xB45309)
                                         })
-                                        .child("共同祖先 (Base)"),
+                                        .child(s().merge_pane_base),
                                 )
                         })
                         .child(div().w(px(1.0)).h_full().bg(theme.border))
@@ -893,7 +896,7 @@ pub fn render_merge_editor_overlay(
                                 } else {
                                     rgb(0x7E22CE)
                                 })
-                                .child(format!("传入变更 (Theirs · {theirs_label})")),
+                                .child(fmt1(s().merge_pane_theirs_fmt, &theirs_label)),
                         ),
                 )
                 .child(
@@ -988,9 +991,7 @@ pub fn render_merge_editor_overlay(
                                                         }
                                                     });
                                                 })
-                                                .child(format!(
-                                                    "⋯ 已折叠 {hidden_count} 行未变更上下文（点击展开）"
-                                                )),
+                                                .child(fmt1(s().merge_folded_ctx_fmt, hidden_count)),
                                         )
                                         .child(render_common_slice(tail, *start_line + tail_offset))
                                         .into_any_element()
@@ -1026,7 +1027,7 @@ pub fn render_merge_editor_overlay(
                                                         }
                                                     });
                                                 })
-                                                .child(format!("收起 {total} 行未变更上下文")),
+                                                .child(fmt1(s().merge_collapse_ctx_fmt, total)),
                                         )
                                         .child(render_common_slice(lines, *start_line))
                                         .into_any_element()
@@ -1072,7 +1073,7 @@ pub fn render_merge_editor_overlay(
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child("合并结果 (Result · 可直接手动编辑)"),
+                                        .child(s().merge_result_header),
                                 )
                                 .when(manual_edited, |row| {
                                     row.child(
@@ -1083,7 +1084,7 @@ pub fn render_merge_editor_overlay(
                                             .bg(rgba(0x3B82F633))
                                             .text_size(px(11.0))
                                             .text_color(rgb(0x60A5FA))
-                                            .child("已手动编辑"),
+                                            .child(s().merge_manual_edited),
                                     )
                                 })
                                 .child(
@@ -1097,9 +1098,9 @@ pub fn render_merge_editor_overlay(
                                             rgb(0x15803D)
                                         })
                                         .child(if markers_remaining {
-                                            "⚠ 仍含冲突标记（<<<<<<< / ======= / >>>>>>>）"
+                                            s().merge_markers_remain
                                         } else {
-                                            "✓ 无残留冲突标记，可保存并暂存"
+                                            s().merge_markers_clean
                                         }),
                                 ),
                         )
@@ -1108,7 +1109,7 @@ pub fn render_merge_editor_overlay(
                                 Button::new("merge-resync-blocks")
                                     .ghost()
                                     .xsmall()
-                                    .label("从上方选择重新生成")
+                                    .label(s().merge_regen_from_top)
                                     .on_click(move |_, _, cx| {
                                         ov_resync.update(cx, |o, cx| {
                                             if let Some(m) = o.merge_editor.as_mut() {
@@ -1203,7 +1204,7 @@ pub fn render_merge_editor_overlay(
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child("三方合并冲突编辑器"),
+                                            .child(s().merge_title),
                                     )
                                     .child(
                                         div()
@@ -1245,11 +1246,11 @@ pub fn render_merge_editor_overlay(
                                             .child(if is_special {
                                                 kind_label.to_string()
                                             } else if conflict_count == 0 {
-                                                "无冲突标记".to_string()
+                                                s().merge_no_markers.to_string()
                                             } else if unresolved_count == 0 {
-                                                format!("✓ 全部 {conflict_count} 处冲突已选定")
+                                                fmt1(s().merge_all_chosen_fmt, conflict_count)
                                             } else {
-                                                format!("待解决 {unresolved_count} / {conflict_count} 处冲突")
+                                                fmt2(s().merge_unresolved_fmt, unresolved_count, conflict_count)
                                             }),
                                     ),
                             )
@@ -1263,7 +1264,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-prev-conflict")
                                                 .outline()
                                                 .xsmall()
-                                                .label("↑ 上一处")
+                                                .label(s().merge_prev_conflict)
                                                 .on_click(move |_, _, cx| {
                                                     ov_prev.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1277,7 +1278,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-next-conflict")
                                                 .outline()
                                                 .xsmall()
-                                                .label("↓ 下一处")
+                                                .label(s().merge_next_conflict)
                                                 .on_click(move |_, _, cx| {
                                                     ov_next.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1298,7 +1299,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-all-ours")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("全部采用当前")
+                                                .label(s().merge_all_ours)
                                                 .on_click(move |_, _, cx| {
                                                     ov_all_ours.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1312,7 +1313,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-all-theirs")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("全部采用传入")
+                                                .label(s().merge_all_theirs)
                                                 .on_click(move |_, _, cx| {
                                                     ov_all_theirs.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1328,7 +1329,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-all-both")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("全部保留双方")
+                                                .label(s().merge_all_both)
                                                 .on_click(move |_, _, cx| {
                                                     ov_all_both.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1344,7 +1345,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-reset-all")
                                                 .ghost()
                                                 .xsmall()
-                                                .label("重置")
+                                                .label(s().merge_reset)
                                                 .on_click(move |_, _, cx| {
                                                     ov_reset.update(cx, |o, cx| {
                                                         if let Some(m) = o.merge_editor.as_mut() {
@@ -1361,9 +1362,9 @@ pub fn render_merge_editor_overlay(
                                                 .xsmall()
                                                 .when_else(show_base, |b| b.primary(), |b| b.outline())
                                                 .label(if show_base {
-                                                    "三栏 (含 Base)"
+                                                    s().merge_3pane_btn
                                                 } else {
-                                                    "双栏 (隐藏 Base)"
+                                                    s().merge_2pane_btn
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     ov_toggle_base.update(cx, |o, cx| {
@@ -1380,9 +1381,9 @@ pub fn render_merge_editor_overlay(
                                                     .outline()
                                                     .xsmall()
                                                     .label(if all_common_expanded {
-                                                        "折叠长上下文"
+                                                        s().merge_fold_ctx_btn
                                                     } else {
-                                                        "展开全部上下文"
+                                                        s().merge_expand_ctx_btn
                                                     })
                                                     .on_click(move |_, _, cx| {
                                                         ov_toggle_all_common.update(cx, |o, cx| {
@@ -1399,7 +1400,7 @@ pub fn render_merge_editor_overlay(
                                         Button::new("merge-editor-close")
                                             .ghost()
                                             .xsmall()
-                                            .label("关闭")
+                                            .label(s().common_close)
                                             .on_click(move |_, _, cx| {
                                                 ov_close
                                                     .update(cx, |o, cx| o.close_merge_editor(cx));
@@ -1425,9 +1426,9 @@ pub fn render_merge_editor_overlay(
                                         .flex_none()
                                         .text_size(px(11.5))
                                         .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "冲突文件 ({})：",
-                                            state.conflict_files.len()
+                                        .child(fmt1(
+                                            s().merge_conflict_files_fmt,
+                                            state.conflict_files.len(),
                                         )),
                                 )
                                 .children(state.conflict_files.iter().enumerate().map(
@@ -1480,9 +1481,9 @@ pub fn render_merge_editor_overlay(
                                             theme.muted_foreground
                                         })
                                         .child(if warn_markers {
-                                            "⚠ 当前结果仍包含 Git 冲突标记！请先解决冲突，或再次点击「强制保存并暂存」"
+                                            s().merge_warn_force_save
                                         } else {
-                                            "提示：可在上方逐块点选，或在下方结果区直接手工修改后保存"
+                                            s().merge_footer_hint
                                         }),
                                 )
                                 .child(
@@ -1493,7 +1494,7 @@ pub fn render_merge_editor_overlay(
                                             Button::new("merge-save-only")
                                                 .outline()
                                                 .small()
-                                                .label("仅保存到工作区")
+                                                .label(s().merge_save_only)
                                                 .on_click(move |_, _, cx| {
                                                     let content =
                                                         editor_save_only.read(cx).value().to_string();
@@ -1515,9 +1516,9 @@ pub fn render_merge_editor_overlay(
                                                 .primary()
                                                 .small()
                                                 .label(if warn_markers {
-                                                    "强制保存并暂存"
+                                                    s().merge_force_save_stage
                                                 } else {
-                                                    "保存并标记已解决"
+                                                    s().merge_save_mark_resolved
                                                 })
                                                 .on_click(move |_, _, cx| {
                                                     let content =
@@ -1536,7 +1537,7 @@ pub fn render_merge_editor_overlay(
                                                         repo_save_stage.update(cx, |r, cx| {
                                                             r.show_feedback(
                                                                 StatusBannerKind::Error,
-                                                                "当前合并结果仍残留冲突标记（<<<<<<<），请先解决所有冲突块",
+                                                                s().merge_err_markers_remain,
                                                                 cx,
                                                             );
                                                         });

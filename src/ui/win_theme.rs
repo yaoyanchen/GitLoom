@@ -1,5 +1,70 @@
 use crate::config::AppThemeMode;
 
+/// 检测 Windows 系统当前是否处于深色应用模式（读取注册表 `AppsUseLightTheme`）
+///
+/// - `AppsUseLightTheme == 0` -> 深色模式 (`true`)
+/// - `AppsUseLightTheme != 0` -> 浅色模式 (`false`)
+/// - 读取失败时默认回退深色模式 (`true`)
+#[cfg(target_os = "windows")]
+pub fn detect_system_dark_mode() -> bool {
+    use std::ffi::c_void;
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2147483647isize; // 0x8000_0001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 0;
+    let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut data_size,
+        )
+    };
+    if status == 0 {
+        data == 0
+    } else {
+        true
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_system_dark_mode() -> bool {
+    true
+}
+
+/// 将应用主题配置解析为最终深浅模式（`true` 为深色，`false` 为浅色）
+pub fn resolve_theme_is_dark(mode: AppThemeMode) -> bool {
+    match mode {
+        AppThemeMode::System => detect_system_dark_mode(),
+        AppThemeMode::Dark => true,
+        AppThemeMode::Light => false,
+    }
+}
+
 /// 在 Windows 10/11 上同步原生标题栏的深色/浅色沉浸模式，并显式设置标题栏与任务栏图标
 #[cfg(target_os = "windows")]
 pub fn sync_native_window_chrome(mode: AppThemeMode) {
@@ -107,7 +172,7 @@ pub fn sync_native_window_chrome(mode: AppThemeMode) {
 
         let ctx = EnumCtx {
             pid: GetCurrentProcessId(),
-            is_dark: matches!(mode, AppThemeMode::Dark),
+            is_dark: resolve_theme_is_dark(mode),
             icon_small,
             icon_big,
         };

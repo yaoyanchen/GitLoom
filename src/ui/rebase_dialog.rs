@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::{self, RebaseTodoAction, RebaseTodoEntry};
+use crate::i18n::{fmt1, fmt3, fmt5, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -104,7 +105,7 @@ impl RebaseDialogState {
             return None;
         }
         if self.entries.is_empty() {
-            return Some("当前范围内没有可参与变基的提交");
+            return Some(s().rebase_err_no_commits);
         }
         if let Some(first_active) = self
             .entries
@@ -115,7 +116,7 @@ impl RebaseDialogState {
                 RebaseTodoAction::Squash | RebaseTodoAction::Fixup
             )
         {
-            return Some("第一条未丢弃的提交不能设为「压缩」或「静默」");
+            return Some(s().rebase_err_first_cannot_squash);
         }
         None
     }
@@ -335,17 +336,17 @@ pub fn render_rebase_dialog_overlay(
                                                     .text_size(px(16.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child("交互式变基 (Interactive Rebase)"),
+                                                    .child(s().rebase_title),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(format!(
-                                                        "将当前分支「{}」变基到「{}」（共 {} 条提交）",
-                                                        state.current_branch,
-                                                        state.onto_label,
-                                                        total
+                                                    .child(fmt3(
+                                                        s().rebase_subtitle_fmt,
+                                                        &state.current_branch,
+                                                        &state.onto_label,
+                                                        total,
                                                     )),
                                             ),
                                     ),
@@ -364,7 +365,7 @@ pub fn render_rebase_dialog_overlay(
                         div()
                             .text_size(px(12.0))
                             .text_color(theme.muted_foreground)
-                            .child("执行顺序：从上到下（最早 → 最新）；「压缩/静默」会合并到上一条提交，点击「改写/压缩」可在下方编辑新提交说明。"),
+                            .child(s().rebase_order_hint),
                     )
                     .child(
                         // 提交计划列表
@@ -389,7 +390,7 @@ pub fn render_rebase_dialog_overlay(
                                     .justify_center()
                                     .text_size(px(13.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("正在读取待变基提交列表...")
+                                    .child(s().rebase_loading)
                                     .into_any_element()
                             } else if let Some(ref err) = state.load_error {
                                 div()
@@ -398,7 +399,7 @@ pub fn render_rebase_dialog_overlay(
                                     .px(px(12.0))
                                     .text_size(px(12.5))
                                     .text_color(rgb(0xEF4444))
-                                    .child(format!("读取提交列表失败：{err}"))
+                                    .child(fmt1(s().rebase_load_err_fmt, err))
                                     .into_any_element()
                             } else if state.entries.is_empty() {
                                 div()
@@ -409,7 +410,7 @@ pub fn render_rebase_dialog_overlay(
                                     .justify_center()
                                     .text_size(px(13.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("当前分支与目标基点之间没有可重放的提交")
+                                    .child(s().rebase_empty)
                                     .into_any_element()
                             } else {
                                 v_flex()
@@ -697,7 +698,7 @@ pub fn render_rebase_dialog_overlay(
                                                                     .bg(icon_bg)
                                                                     .text_size(px(10.5))
                                                                     .text_color(icon_fg)
-                                                                    .child("已改写"),
+                                                                    .child(s().rebase_badge_edited),
                                                             )
                                                         }),
                                                 )
@@ -720,10 +721,10 @@ pub fn render_rebase_dialog_overlay(
                     .when_some(selected_editable, |card, (short_oid, action)| {
                         let prompt = match action {
                             RebaseTodoAction::Reword => {
-                                format!("改写提交 {short_oid} 的说明：")
+                                fmt1(s().rebase_reword_label_fmt, &short_oid)
                             }
                             _ => {
-                                format!("自定义压缩提交 {short_oid} 后的说明（留空则保留默认合并说明）：")
+                                fmt1(s().rebase_squash_label_fmt, &short_oid)
                             }
                         };
                         card.child(
@@ -761,8 +762,13 @@ pub fn render_rebase_dialog_overlay(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "保留 {pick} · 改写 {reword} · 压缩 {squash} · 静默 {fixup} · 丢弃 {drop}"
+                                    .child(fmt5(
+                                        s().rebase_summary_fmt,
+                                        pick,
+                                        reword,
+                                        squash,
+                                        fixup,
+                                        drop,
                                     ))
                             })
                             .child(
@@ -772,7 +778,7 @@ pub fn render_rebase_dialog_overlay(
                                         Button::new("rebase-cancel")
                                             .ghost()
                                             .small()
-                                            .label("取消")
+                                            .label(s().common_cancel)
                                             .on_click(move |_, _, cx| {
                                                 ov_cancel.update(cx, |o, cx| o.close_rebase(cx));
                                             }),
@@ -781,7 +787,7 @@ pub fn render_rebase_dialog_overlay(
                                         Button::new("rebase-confirm")
                                             .primary()
                                             .small()
-                                            .label("开始变基")
+                                            .label(s().rebase_start)
                                             .disabled(!can_submit)
                                             .on_click(move |_, _, cx| {
                                                 submit_rebase_dialog(&ov_ok, &repo_ok, cx);

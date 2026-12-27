@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::worktree_add;
+use crate::i18n::{fmt1, s};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::UiOverlayState;
@@ -26,9 +27,9 @@ pub enum WorktreeCreateMode {
 impl WorktreeCreateMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::NewBranch => "新建分支",
-            Self::ExistingBranch => "已有分支",
-            Self::Detached => "分离头指针",
+            Self::NewBranch => s().wt_mode_new_branch,
+            Self::ExistingBranch => s().wt_mode_existing_branch,
+            Self::Detached => s().wt_mode_detached,
         }
     }
 }
@@ -147,18 +148,15 @@ pub fn worktree_target_dir_error(target: &Path) -> Option<String> {
         return None;
     }
     if !target.is_dir() {
-        return Some(format!("目标路径已存在且不是目录：{}", target.display()));
+        return Some(fmt1(s().wt_err_not_dir_fmt, target.display()));
     }
     match std::fs::read_dir(target) {
         Ok(mut entries) => match entries.next() {
             None => None,
-            Some(Ok(_)) => Some(format!(
-                "目标目录非空，请选择其他目录名称：{}",
-                target.display()
-            )),
-            Some(Err(err)) => Some(format!("读取目标目录内容失败：{err}")),
+            Some(Ok(_)) => Some(fmt1(s().wt_err_dir_not_empty_fmt, target.display())),
+            Some(Err(err)) => Some(fmt1(s().wt_err_read_entries_fmt, err)),
         },
-        Err(err) => Some(format!("无法读取目标目录：{err}")),
+        Err(err) => Some(fmt1(s().wt_err_read_dir_fmt, err)),
     }
 }
 
@@ -181,7 +179,7 @@ pub fn submit_worktree_dialog(
     if repo.read(cx).is_busy {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.worktree_dialog.as_mut() {
-                d.error = Some("仓库正在执行其他 Git 操作，请稍后再试".to_string());
+                d.error = Some(s().wt_err_busy.to_string());
             }
             cx.notify();
         });
@@ -210,7 +208,7 @@ pub fn submit_worktree_dialog(
     if dialog.mode == WorktreeCreateMode::NewBranch && new_branch.is_empty() {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.worktree_dialog.as_mut() {
-                d.error = Some("请输入要新建的分支名称".to_string());
+                d.error = Some(s().wt_err_empty_branch.to_string());
             }
             cx.notify();
         });
@@ -221,7 +219,7 @@ pub fn submit_worktree_dialog(
     {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.worktree_dialog.as_mut() {
-                d.error = Some("当前没有可检出的空闲本地分支，请切换为「新建分支」或「分离头指针」".to_string());
+                d.error = Some(s().wt_err_no_free_branches.to_string());
             }
             cx.notify();
         });
@@ -236,7 +234,7 @@ pub fn submit_worktree_dialog(
     ) else {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.worktree_dialog.as_mut() {
-                d.error = Some("请先选择工作树存放父目录".to_string());
+                d.error = Some(s().wt_err_no_parent_dir.to_string());
             }
             cx.notify();
         });
@@ -330,7 +328,7 @@ pub fn submit_worktree_dialog(
                     r.is_busy = false;
                     r.show_feedback(
                         StatusBannerKind::Success,
-                        format!("✓ 已创建工作树：{target_display}"),
+                        fmt1(s().wt_created_ok_fmt, &target_display),
                         cx,
                     );
                     r.reload(cx);
@@ -348,7 +346,7 @@ pub fn submit_worktree_dialog(
                         session_open = true;
                         if let Some(d) = o.worktree_dialog.as_mut() {
                             d.is_creating = false;
-                            d.error = Some(format!("创建工作树失败：{err:#}"));
+                            d.error = Some(fmt1(s().wt_create_failed_fmt, format_args!("{err:#}")));
                         }
                         cx.notify();
                     }
@@ -358,7 +356,7 @@ pub fn submit_worktree_dialog(
                     if !session_open {
                         r.show_feedback(
                             StatusBannerKind::Error,
-                            format!("创建工作树失败：{err:#}"),
+                            fmt1(s().wt_create_failed_fmt, format_args!("{err:#}")),
                             cx,
                         );
                     }
@@ -476,7 +474,7 @@ pub fn render_worktree_dialog_overlay(
                             .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("添加工作树（Worktree）"),
+                            .child(s().wt_title),
                     )
                     // 模式切换栏
                     .child(
@@ -558,7 +556,7 @@ pub fn render_worktree_dialog_overlay(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.muted_foreground)
-                                        .child("新分支名称"),
+                                        .child(s().wt_new_branch_label),
                                 )
                                 .child(Input::new(branch_input).small().disabled(dialog.is_creating)),
                         )
@@ -569,7 +567,7 @@ pub fn render_worktree_dialog_overlay(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.muted_foreground)
-                                        .child("基于引用 / 提交（留空默认 HEAD）"),
+                                        .child(s().wt_base_ref_label),
                                 )
                                 .child(
                                     Input::new(base_input)
@@ -586,9 +584,9 @@ pub fn render_worktree_dialog_overlay(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "选择空闲本地分支（{} 个可选）",
-                                            dialog.available_branches.len()
+                                        .child(fmt1(
+                                            s().wt_free_branch_label_fmt,
+                                            dialog.available_branches.len(),
                                         )),
                                 )
                                 .child(if dialog.available_branches.is_empty() {
@@ -599,7 +597,7 @@ pub fn render_worktree_dialog_overlay(
                                         .bg(theme.secondary.opacity(0.4))
                                         .text_size(px(12.0))
                                         .text_color(theme.muted_foreground)
-                                        .child("所有本地分支都已被现有工作树检出，请改用「新建分支」或「分离头指针」")
+                                        .child(s().wt_all_branches_checked_out)
                                         .into_any_element()
                                 } else {
                                     v_flex()
@@ -672,7 +670,7 @@ pub fn render_worktree_dialog_overlay(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(theme.muted_foreground)
-                                        .child("检出提交 / 引用（留空默认 HEAD）"),
+                                        .child(s().wt_detached_ref_label),
                                 )
                                 .child(
                                     Input::new(base_input)
@@ -689,7 +687,7 @@ pub fn render_worktree_dialog_overlay(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("工作树存放父目录"),
+                                    .child(s().wt_parent_dir_label),
                             )
                             .child(
                                 h_flex()
@@ -718,7 +716,7 @@ pub fn render_worktree_dialog_overlay(
                                                     .dest_parent
                                                     .as_ref()
                                                     .map(|p| p.display().to_string())
-                                                    .unwrap_or_else(|| "尚未选择目录…".to_string()),
+                                                    .unwrap_or_else(|| s().clone_dir_not_selected.to_string()),
                                             ),
                                     )
                                     .child(
@@ -726,7 +724,7 @@ pub fn render_worktree_dialog_overlay(
                                             .outline()
                                             .small()
                                             .disabled(dialog.is_creating)
-                                            .label("选择目录...")
+                                            .label(s().clone_choose_dir)
                                             .on_click(move |_, _, cx| {
                                                 let receiver = cx.prompt_for_paths(
                                                     PathPromptOptions {
@@ -734,7 +732,7 @@ pub fn render_worktree_dialog_overlay(
                                                         directories: true,
                                                         multiple: false,
                                                         prompt: Some(
-                                                            "选择工作树存放父目录".into(),
+                                                            s().wt_choose_parent_prompt.into(),
                                                         ),
                                                     },
                                                 );
@@ -766,9 +764,7 @@ pub fn render_worktree_dialog_overlay(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "目录名称（留空默认：{suggested_folder}）"
-                                    )),
+                                    .child(fmt1(s().wt_folder_name_fmt, &suggested_folder)),
                             )
                             .child(Input::new(folder_input).small().disabled(dialog.is_creating)),
                     )
@@ -783,14 +779,14 @@ pub fn render_worktree_dialog_overlay(
                                 .font_family(theme.mono_font_family.clone())
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(format!("目标路径：{}", path.display())),
+                                .child(fmt1(s().clone_target_path_fmt, path.display())),
                         )
                     })
                     .child(
                         Checkbox::new("wt-open-after-create")
                             .checked(dialog.open_after_create)
                             .disabled(dialog.is_creating)
-                            .label("创建成功后立即在新标签页中打开")
+                            .label(s().wt_open_after_create)
                             .on_click(move |checked, _, cx| {
                                 let val = *checked;
                                 overlay_chk.update(cx, |o, cx| {
@@ -826,7 +822,7 @@ pub fn render_worktree_dialog_overlay(
                                     .outline()
                                     .small()
                                     .disabled(dialog.is_creating)
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         overlay_cancel.update(cx, |o, cx| {
                                             o.close_worktree_dialog(cx);
@@ -839,9 +835,9 @@ pub fn render_worktree_dialog_overlay(
                                     .small()
                                     .disabled(!can_submit)
                                     .label(if dialog.is_creating {
-                                        "正在创建..."
+                                        s().wt_creating
                                     } else {
-                                        "创建工作树"
+                                        s().wt_create_btn
                                     })
                                     .on_click(move |_, _, cx| {
                                         submit_worktree_dialog(

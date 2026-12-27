@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::{clone_repo, infer_repo_name_from_url};
+use crate::i18n::{fmt1, s};
 use crate::state::app_state::AppState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -65,7 +66,7 @@ pub fn submit_clone_dialog(
     if url.is_empty() {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.clone_dialog.as_mut() {
-                d.error = Some("请输入远程仓库地址（HTTPS 或 SSH）".to_string());
+                d.error = Some(s().clone_err_empty_url.to_string());
             }
             cx.notify();
         });
@@ -76,7 +77,7 @@ pub fn submit_clone_dialog(
     else {
         overlay.update(cx, |o, cx| {
             if let Some(d) = o.clone_dialog.as_mut() {
-                d.error = Some("请先选择存放目录，并确认仓库目录名有效".to_string());
+                d.error = Some(s().clone_err_invalid_dir.to_string());
             }
             cx.notify();
         });
@@ -110,7 +111,7 @@ pub fn submit_clone_dialog(
                 let _ = overlay_done.update(cx, |o, cx| {
                     if let Some(d) = o.clone_dialog.as_mut() {
                         d.is_cloning = false;
-                        d.error = Some(format!("克隆失败：{err:#}"));
+                        d.error = Some(fmt1(s().clone_err_failed_fmt, format_args!("{err:#}")));
                     }
                     cx.notify();
                 });
@@ -178,7 +179,7 @@ pub fn render_clone_dialog_overlay(
                             .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("克隆远程仓库"),
+                            .child(s().welcome_clone_repo),
                     )
                     .child(
                         v_flex()
@@ -187,7 +188,7 @@ pub fn render_clone_dialog_overlay(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("远程仓库地址（HTTPS / SSH）"),
+                                    .child(s().clone_url_label),
                             )
                             .child(Input::new(clone_url_input).small()),
                     )
@@ -198,7 +199,7 @@ pub fn render_clone_dialog_overlay(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("本地存放父目录"),
+                                    .child(s().clone_parent_dir_label),
                             )
                             .child(
                                 h_flex()
@@ -227,7 +228,7 @@ pub fn render_clone_dialog_overlay(
                                                     .dest_parent
                                                     .as_ref()
                                                     .map(|p| p.display().to_string())
-                                                    .unwrap_or_else(|| "尚未选择目录…".to_string()),
+                                                    .unwrap_or_else(|| s().clone_dir_not_selected.to_string()),
                                             ),
                                     )
                                     .child(
@@ -235,14 +236,14 @@ pub fn render_clone_dialog_overlay(
                                             .outline()
                                             .small()
                                             .disabled(dialog.is_cloning)
-                                            .label("选择目录...")
+                                            .label(s().clone_choose_dir)
                                             .on_click(move |_, _, cx| {
                                                 let receiver = cx.prompt_for_paths(
                                                     PathPromptOptions {
                                                         files: false,
                                                         directories: true,
                                                         multiple: false,
-                                                        prompt: Some("选择克隆存放目录".into()),
+                                                        prompt: Some(s().clone_choose_dir_prompt.into()),
                                                     },
                                                 );
                                                 let overlay_set = overlay_pick.clone();
@@ -273,9 +274,9 @@ pub fn render_clone_dialog_overlay(
                                     .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
                                     .child(if inferred.is_empty() {
-                                        "目标文件夹名（可选，留空将按地址自动推断）".to_string()
+                                        s().clone_folder_opt_auto.to_string()
                                     } else {
-                                        format!("目标文件夹名（可选，默认：{inferred}）")
+                                        fmt1(s().clone_folder_opt_default_fmt, &inferred)
                                     }),
                             )
                             .child(Input::new(clone_name_input).small()),
@@ -291,7 +292,7 @@ pub fn render_clone_dialog_overlay(
                                 .font_family(theme.mono_font_family.clone())
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(format!("目标路径：{}", preview.display())),
+                                .child(fmt1(s().clone_target_path_fmt, preview.display())),
                         )
                     })
                     .when_some(dialog.error.clone(), |col, err| {
@@ -318,7 +319,7 @@ pub fn render_clone_dialog_overlay(
                                     .ghost()
                                     .small()
                                     .disabled(dialog.is_cloning)
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         overlay_cancel.update(cx, |o, cx| o.close_clone_dialog(cx));
                                     }),
@@ -329,9 +330,9 @@ pub fn render_clone_dialog_overlay(
                                     .small()
                                     .disabled(!can_submit)
                                     .label(if dialog.is_cloning {
-                                        "正在克隆…"
+                                        s().clone_cloning
                                     } else {
-                                        "克隆并打开"
+                                        s().clone_submit
                                     })
                                     .on_click(move |_, _, cx| {
                                         submit_clone_dialog(

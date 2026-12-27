@@ -11,6 +11,7 @@ use gpui_kit::*;
 use crate::config::TabPosition;
 use crate::git::cli::git_activity_log_counts;
 use crate::git::types::{FileInspectorMode, MainViewMode, RepoOperationState};
+use crate::i18n::{fmt1, fmt2, fmt3, s};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{
     EscapeMultiSelectionTarget, RepoState, StatusBannerKind, escape_multi_selection_target,
@@ -82,9 +83,11 @@ pub struct WorkspaceView {
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
+    placeholder_lang: crate::i18n::Language,
     _app_subscription: Subscription,
     _overlay_subscription: Subscription,
     _window_activation_subscription: Subscription,
+    _window_appearance_subscription: Subscription,
     _search_subscription: Subscription,
     _search_author_subscription: Subscription,
     _search_path_subscription: Subscription,
@@ -113,70 +116,122 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
+    /// 按当前激活语言同步所有输入框占位文案（语言热切换后立即生效，无需重启）
+    fn sync_input_placeholders(&mut self, window: &mut Window, cx: &mut App) {
+        let values = workspace_placeholder_values(crate::i18n::s());
+        let inputs = [
+            &self.search_input,
+            &self.search_author_input,
+            &self.search_path_input,
+            &self.search_code_input,
+            &self.branch_filter_input,
+            &self.changes_filter_input,
+            &self.diff_search_input,
+            &self.blame_search_input,
+            &self.modal_input,
+            &self.commit_subject_input,
+            &self.rebase_msg_input,
+            &self.stash_msg_input,
+            &self.remote_name_input,
+            &self.remote_url_input,
+            &self.clone_url_input,
+            &self.clone_name_input,
+            &self.worktree_branch_input,
+            &self.worktree_base_input,
+            &self.worktree_folder_input,
+            &self.palette_input,
+            &self.branch_switcher_input,
+            &self.shortcuts_search_input,
+        ];
+        for (input, text) in inputs.into_iter().zip(values) {
+            apply_input_placeholder(input, text, window, cx);
+        }
+    }
+
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let overlay = cx.new(|_| UiOverlayState::default());
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索提交、author:、path:、code:、SHA...")
-        });
+        let tr = s();
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_search_commits));
         let search_author_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按作者过滤..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_filter_author));
         let search_path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按文件路径过滤（如 src/ui）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_filter_path));
         let search_code_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按变更代码内容 (-S) 检索..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_search_code));
         let branch_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("过滤分支..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_filter_branches));
         let changes_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("过滤文件..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_filter_files));
         let diff_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Diff 查找..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_find_in_diff));
         let blame_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索代码/作者/SHA 或 :行号..."));
-        let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("请输入名称..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_blame_search));
+        let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_enter_name));
         let commit_subject_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("提交标题（必填）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_commit_summary));
         let commit_body_input = cx.new(|cx| EditorState::new(window, cx));
         let rebase_msg_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_rebase_msg));
         let stash_msg_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("储藏备注（可选）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_stash_msg));
         let remote_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：origin"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_remote_name));
         let remote_url_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://... 或 git@..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_remote_url));
         let clone_url_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入远程仓库 URL（HTTPS 或 SSH）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_clone_url));
         let clone_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("可选：自定义目录名..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_clone_name));
         let worktree_branch_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：feature/login..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_worktree_branch));
         let worktree_base_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：HEAD、main 或提交 SHA..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_worktree_base));
         let worktree_folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("留空则按分支/起点自动命名..."));
-        let palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入命令、视图或仓库名称..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_worktree_folder));
+        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_palette));
         let branch_switcher_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入分支名模糊搜索（回车检出）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_branch_switcher));
         let shortcuts_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索快捷键（按键或功能说明）..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_shortcuts_search));
         let workspace_focus_handle = cx.focus_handle();
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
-        let app_sub = cx.observe(&app_state, |this, app_state, cx| {
+        let app_sub = cx.observe_in(&app_state, window, |this, app_state, window, cx| {
             let active = app_state.read(cx).active_repo();
             this.sync_repo_observer(active, cx);
+            let cur_lang = crate::i18n::current_language();
+            if this.placeholder_lang != cur_lang {
+                this.placeholder_lang = cur_lang;
+                this.sync_input_placeholders(window, cx);
+            }
             cx.notify();
         });
 
         let overlay_sub = cx.observe(&overlay, |_, _, cx| cx.notify());
 
-        // 窗口重新获得焦点时若距上次刷新超过 3 秒则静默重载当前仓库（不触发网络 fetch）
+        // 窗口重新获得焦点时若距上次刷新超过 3 秒则静默重载当前仓库（不触发网络 fetch），并同步系统深浅主题
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.app_state.update(cx, |s, cx| s.refresh_system_language(cx));
+                let theme_mode = this.app_state.read(cx).theme;
+                if theme_mode == crate::config::AppThemeMode::System
+                    && cx.theme().is_dark()
+                        != crate::ui::win_theme::resolve_theme_is_dark(theme_mode)
+                {
+                    crate::ui::toolbar::apply_tine_theme(theme_mode, Some(window), cx);
+                }
                 if let Some(repo) = this.app_state.read(cx).active_repo() {
                     repo.update(cx, |r, cx| r.reload_if_stale(Duration::from_secs(3), cx));
                 }
+            }
+        });
+
+        // 监听 Windows 系统深浅外观变更，在「跟随系统」模式下实时热切换主题与原生标题栏
+        let window_appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            let theme_mode = this.app_state.read(cx).theme;
+            if theme_mode == crate::config::AppThemeMode::System {
+                crate::ui::toolbar::apply_tine_theme(theme_mode, Some(window), cx);
+                cx.notify();
             }
         });
 
@@ -599,9 +654,11 @@ impl WorkspaceView {
             merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
+            placeholder_lang: crate::i18n::current_language(),
             _app_subscription: app_sub,
             _overlay_subscription: overlay_sub,
             _window_activation_subscription: window_activation_sub,
+            _window_appearance_subscription: window_appearance_sub,
             _search_subscription: search_sub,
             _search_author_subscription: search_author_sub,
             _search_path_subscription: search_path_sub,
@@ -1315,7 +1372,7 @@ impl Render for WorkspaceView {
                 }
                 if key == "f5" || (ctrl && !mods.shift && key.eq_ignore_ascii_case("r")) {
                     repo.update(cx, |r, cx| {
-                        r.show_feedback(StatusBannerKind::Info, "正在刷新仓库状态...", cx);
+                        r.show_feedback(StatusBannerKind::Info, s().feedback_refreshing_repo, cx);
                         r.reload(cx);
                     });
                     return;
@@ -1359,7 +1416,7 @@ impl Render for WorkspaceView {
                         o.open_modal(
                             InputModalKind::NewBranch {
                                 start_point: None,
-                                base_label: format!("基于当前分支 {cur} 创建新分支"),
+                                base_label: fmt1(s().create_branch_from_cur_fmt, &cur),
                             },
                             "",
                             &modal_input_kb,
@@ -1379,7 +1436,7 @@ impl Render for WorkspaceView {
                         o.open_modal(
                             InputModalKind::NewTag {
                                 target: None,
-                                base_label: format!("在当前分支 {cur} 最新提交上创建标签"),
+                                base_label: fmt1(s().create_tag_on_cur_fmt, &cur),
                             },
                             "",
                             &modal_input_kb,
@@ -1581,34 +1638,27 @@ impl Render for WorkspaceView {
                 } else {
                     (rgba(0xFEF3C7FF), rgba(0xF59E0BFF), rgb(0x92400E))
                 };
+                let tr = s();
                 let banner_msg = match (repo_operation, conflict_count > 0) {
-                    (RepoOperationState::Merging, true) => format!(
-                        "正在合并分支（剩余 {conflict_count} 个冲突文件）：请使用三方合并编辑器解决所有冲突后点击「继续合并」"
-                    ),
-                    (RepoOperationState::Merging, false) => {
-                        "所有合并冲突已解决，可点击「继续合并」完成合并提交".to_string()
+                    (RepoOperationState::Merging, true) => {
+                        fmt1(tr.op_merge_conflicts_fmt, conflict_count)
                     }
-                    (RepoOperationState::Rebasing, true) => format!(
-                        "正在进行变基（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续变基」"
-                    ),
-                    (RepoOperationState::Rebasing, false) => {
-                        "正在进行变基 (Rebase in progress)：所有冲突已处理，可点击「继续变基」".to_string()
+                    (RepoOperationState::Merging, false) => tr.op_merge_ready.to_string(),
+                    (RepoOperationState::Rebasing, true) => {
+                        fmt1(tr.op_rebase_conflicts_fmt, conflict_count)
                     }
-                    (RepoOperationState::CherryPicking, true) => format!(
-                        "正在拣选提交（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续拣选」"
-                    ),
-                    (RepoOperationState::CherryPicking, false) => {
-                        "拣选冲突已解决，可点击「继续拣选」完成提交".to_string()
+                    (RepoOperationState::Rebasing, false) => tr.op_rebase_ready.to_string(),
+                    (RepoOperationState::CherryPicking, true) => {
+                        fmt1(tr.op_cherry_conflicts_fmt, conflict_count)
                     }
-                    (RepoOperationState::Reverting, true) => format!(
-                        "正在还原提交（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续还原」"
-                    ),
-                    (RepoOperationState::Reverting, false) => {
-                        "还原冲突已解决，可点击「继续还原」完成提交".to_string()
+                    (RepoOperationState::CherryPicking, false) => tr.op_cherry_ready.to_string(),
+                    (RepoOperationState::Reverting, true) => {
+                        fmt1(tr.op_revert_conflicts_fmt, conflict_count)
                     }
-                    (RepoOperationState::None, _) => format!(
-                        "工作区存在 {conflict_count} 个未解决的合并冲突文件，请打开三方合并编辑器处理"
-                    ),
+                    (RepoOperationState::Reverting, false) => tr.op_revert_ready.to_string(),
+                    (RepoOperationState::None, _) => {
+                        fmt1(tr.op_generic_conflicts_fmt, conflict_count)
+                    }
                 };
                 let r_open = repo_for_op_bar.clone();
                 let ov_open = overlay_for_op_bar.clone();
@@ -1645,7 +1695,10 @@ impl Render for WorkspaceView {
                                         Button::new("op-bar-open-merge-editor")
                                             .primary()
                                             .xsmall()
-                                            .label(format!("打开冲突编辑器 ({conflict_count})"))
+                                            .label(fmt1(
+                                                tr.op_open_merge_editor_fmt,
+                                                conflict_count,
+                                            ))
                                             .on_click(move |_, _, cx| {
                                                 if let Some(repo) = &r_open {
                                                     open_merge_conflict_editor(
@@ -1660,18 +1713,18 @@ impl Render for WorkspaceView {
                                 })
                                 .when(repo_operation != RepoOperationState::None, |bar| {
                                     let cont_label = match repo_operation {
-                                        RepoOperationState::Merging => "继续合并",
-                                        RepoOperationState::Rebasing => "继续变基",
-                                        RepoOperationState::CherryPicking => "继续拣选",
-                                        RepoOperationState::Reverting => "继续还原",
-                                        RepoOperationState::None => "继续",
+                                        RepoOperationState::Merging => tr.op_continue_merge,
+                                        RepoOperationState::Rebasing => tr.op_continue_rebase,
+                                        RepoOperationState::CherryPicking => tr.op_continue_cherry,
+                                        RepoOperationState::Reverting => tr.op_continue_revert,
+                                        RepoOperationState::None => tr.op_continue,
                                     };
                                     let abort_label = match repo_operation {
-                                        RepoOperationState::Merging => "中止合并",
-                                        RepoOperationState::Rebasing => "中止变基",
-                                        RepoOperationState::CherryPicking => "中止拣选",
-                                        RepoOperationState::Reverting => "中止还原",
-                                        RepoOperationState::None => "中止",
+                                        RepoOperationState::Merging => tr.op_abort_merge,
+                                        RepoOperationState::Rebasing => tr.op_abort_rebase,
+                                        RepoOperationState::CherryPicking => tr.op_abort_cherry,
+                                        RepoOperationState::Reverting => tr.op_abort_revert,
+                                        RepoOperationState::None => tr.op_abort,
                                     };
                                     bar.child(
                                         Button::new("op-bar-continue")
@@ -1704,7 +1757,7 @@ impl Render for WorkspaceView {
                                             Button::new("op-bar-skip")
                                                 .outline()
                                                 .xsmall()
-                                                .label("跳过提交")
+                                                .label(tr.op_skip_commit)
                                                 .on_click(move |_, _, cx| {
                                                     if let Some(repo) = &r_skip {
                                                         repo.update(cx, |r, cx| {
@@ -1838,7 +1891,9 @@ impl Render for WorkspaceView {
                                 .child(resizable_panel().child(right_pane))
                                 .into_any_element()
                         }
-                        None => v_flex()
+                        None => {
+                            let tr = s();
+                            v_flex()
                             .size_full()
                             .items_center()
                             .justify_center()
@@ -1848,13 +1903,13 @@ impl Render for WorkspaceView {
                                     .text_lg()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("欢迎使用 Tine"),
+                                    .child(tr.welcome_title),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("选择、克隆或直接拖放本地 Git 仓库目录到窗口即可开始"),
+                                    .child(tr.welcome_subtitle),
                             )
                             .child(
                                 h_flex()
@@ -1864,7 +1919,7 @@ impl Render for WorkspaceView {
                                         Button::new("welcome-open-repo")
                                             .primary()
                                             .small()
-                                            .label("+ 打开本地仓库 (Ctrl+O)")
+                                            .label(tr.welcome_open_repo)
                                             .on_click(move |_, _, cx| {
                                                 trigger_open_repo_dialog(app_for_empty.clone(), cx);
                                             }),
@@ -1873,7 +1928,7 @@ impl Render for WorkspaceView {
                                         Button::new("welcome-clone-repo")
                                             .outline()
                                             .small()
-                                            .label("克隆远程仓库")
+                                            .label(tr.welcome_clone_repo)
                                             .on_click(move |_, window, cx| {
                                                 overlay_for_welcome_clone.update(cx, |o, cx| {
                                                     o.open_clone_dialog(
@@ -1890,7 +1945,7 @@ impl Render for WorkspaceView {
                                         Button::new("welcome-init-repo")
                                             .outline()
                                             .small()
-                                            .label("初始化新仓库")
+                                            .label(tr.welcome_init_repo)
                                             .on_click(move |_, _, cx| {
                                                 trigger_init_repo_dialog(
                                                     app_for_welcome_init.clone(),
@@ -1917,7 +1972,7 @@ impl Render for WorkspaceView {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.muted_foreground)
-                                                .child("最近打开的仓库"),
+                                                .child(tr.welcome_recent_repos),
                                         )
                                         .children(recent_paths_for_welcome.into_iter().take(6).enumerate().map(|(idx, path)| {
                                             let app_open = app_for_recent.clone();
@@ -1969,7 +2024,8 @@ impl Render for WorkspaceView {
                                         })),
                                 )
                             })
-                            .into_any_element(),
+                            .into_any_element()
+                        }
                     })),
             )
             .when_some(activity_log_el, |root, drawer| root.child(drawer))
@@ -2002,12 +2058,13 @@ fn render_status_bar(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let tr = s();
     let state = repo.read(cx);
     let auto_fetch_mins = app_state.read(cx).auto_fetch_interval_minutes;
     let branch = state
         .current_branch_name()
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| "游离 HEAD".to_string());
+        .unwrap_or_else(|| tr.detached_head.to_string());
     let (ahead, behind) = state.head_ahead_behind();
     let staged = state.working_tree.staged.len();
     let unstaged = state.working_tree.unstaged.len();
@@ -2076,20 +2133,20 @@ fn render_status_bar(
                                 .update(cx, |r, cx| r.set_active_view(MainViewMode::Changes, cx));
                         })
                         .child(if conflicted > 0 {
-                            format!("冲突 {conflicted} · 暂存 {staged} · 未暂存 {unstaged}")
+                            fmt3(tr.status_conflicts_fmt, conflicted, staged, unstaged)
                         } else if staged + unstaged > 0 {
-                            format!("暂存 {staged} · 未暂存 {unstaged}")
+                            fmt2(tr.status_changes_fmt, staged, unstaged)
                         } else {
-                            "工作区干净".to_string()
+                            tr.status_clean.to_string()
                         }),
                 )
                 .child(if is_filtered {
-                    format!("提交 {filtered_commits} / {total_commits}")
+                    fmt2(tr.status_commits_filtered_fmt, filtered_commits, total_commits)
                 } else {
-                    format!("提交 {total_commits}")
+                    fmt1(tr.status_commits_total_fmt, total_commits)
                 })
                 .when(is_loading, |row| {
-                    row.child(div().text_color(rgb(0x3B82F6)).child("正在同步..."))
+                    row.child(div().text_color(rgb(0x3B82F6)).child(tr.status_syncing))
                 }),
         )
         .child(
@@ -2106,21 +2163,22 @@ fn render_status_bar(
                         .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
                         .on_click(move |_, _, cx| {
                             let next = app_for_af.update(cx, |s, cx| s.cycle_auto_fetch_interval(cx));
+                            let tr = s();
                             let msg = if next == 0 {
-                                "已关闭后台定时自动抓取".to_string()
+                                tr.feedback_af_disabled.to_string()
                             } else {
-                                format!("✓ 后台定时自动抓取已设为每 {next} 分钟")
+                                fmt1(tr.feedback_af_set_fmt, next)
                             };
                             repo_for_af.update(cx, |r, cx| {
                                 r.show_feedback(StatusBannerKind::Info, msg, cx);
                             });
                         })
                         .child(if auto_fetch_mins == 0 {
-                            "自动抓取: 关闭".to_string()
+                            tr.status_af_off.to_string()
                         } else if let Some(ref ts) = last_auto_fetch_time {
-                            format!("自动抓取: {auto_fetch_mins}分 · {ts}")
+                            fmt2(tr.status_af_with_ts_fmt, auto_fetch_mins, ts)
                         } else {
-                            format!("自动抓取: {auto_fetch_mins}分钟")
+                            fmt1(tr.status_af_mins_fmt, auto_fetch_mins)
                         }),
                 )
                 .child(
@@ -2139,11 +2197,11 @@ fn render_status_bar(
                             overlay_for_activity.update(cx, |o, cx| o.toggle_activity_log(cx));
                         })
                         .child(if log_errs > 0 {
-                            format!("日志 ({log_total} · {log_errs}错)")
+                            fmt2(tr.status_log_errs_fmt, log_total, log_errs)
                         } else if log_total > 0 {
-                            format!("日志 ({log_total})")
+                            fmt1(tr.status_log_count_fmt, log_total)
                         } else {
-                            "活动日志".to_string()
+                            tr.status_activity_log.to_string()
                         }),
                 )
                 .child(
@@ -2159,7 +2217,7 @@ fn render_status_bar(
                                 o.open_command_palette(&palette_inp_btn, window, cx);
                             });
                         })
-                        .child("命令面板 (Ctrl+K)"),
+                        .child(tr.status_palette),
                 )
                 .child(
                     div()
@@ -2172,7 +2230,7 @@ fn render_status_bar(
                         .on_click(move |_, _, cx| {
                             overlay_for_settings.update(cx, |o, cx| o.toggle_settings(cx));
                         })
-                        .child("设置 (Ctrl+,)"),
+                        .child(tr.status_settings),
                 )
                 .child(
                     div()
@@ -2185,8 +2243,63 @@ fn render_status_bar(
                         .on_click(move |_, _, cx| {
                             overlay_for_shortcuts.update(cx, |o, cx| o.toggle_shortcuts(cx));
                         })
-                        .child("快捷键 (F1)"),
+                        .child(tr.status_shortcuts),
                 ),
         )
         .into_any_element()
+}
+
+/// 与 `sync_input_placeholders` 中 22 个输入框顺序一一对应的占位文案列表（纯函数便于单测）
+fn workspace_placeholder_values(t: &crate::i18n::Strings) -> [&'static str; 22] {
+    [
+        t.ph_search_commits,
+        t.ph_filter_author,
+        t.ph_filter_path,
+        t.ph_search_code,
+        t.ph_filter_branches,
+        t.ph_filter_files,
+        t.ph_find_in_diff,
+        t.ph_blame_search,
+        t.ph_enter_name,
+        t.ph_commit_summary,
+        t.ph_rebase_msg,
+        t.ph_stash_msg,
+        t.ph_remote_name,
+        t.ph_remote_url,
+        t.ph_clone_url,
+        t.ph_clone_name,
+        t.ph_worktree_branch,
+        t.ph_worktree_base,
+        t.ph_worktree_folder,
+        t.ph_palette,
+        t.ph_branch_switcher,
+        t.ph_shortcuts_search,
+    ]
+}
+
+fn apply_input_placeholder(
+    input: &Entity<InputState>,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    input.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_placeholder_values;
+    use crate::i18n::Language;
+
+    #[test]
+    fn workspace_placeholder_values_cover_all_inputs_and_switch_by_language() {
+        let zh = workspace_placeholder_values(Language::ZhCn.strings());
+        let en = workspace_placeholder_values(Language::EnUs.strings());
+        assert!(zh.iter().all(|s| !s.is_empty()));
+        assert!(en.iter().all(|s| !s.is_empty()));
+        assert_eq!(zh[0], "搜索提交、author:、path:、code:、SHA...");
+        assert_ne!(zh, en);
+        assert_ne!(zh[18], en[18]);
+        assert_ne!(zh[21], en[21]);
+    }
 }

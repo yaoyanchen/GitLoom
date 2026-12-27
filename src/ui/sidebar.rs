@@ -127,6 +127,7 @@ fn build_sidebar_rows(
     active_view: MainViewMode,
     selected_stash_index: Option<usize>,
     repo_root: &Path,
+    t: &crate::i18n::Strings,
 ) -> Vec<SidebarRow> {
     let mut rows = Vec::with_capacity(
         16 + local_total + remote_folders.len() + tags.len() + stashes.len() + submodules.len() + worktrees.len(),
@@ -136,7 +137,7 @@ fn build_sidebar_rows(
     let local_collapsed = collapsed.contains("section/local_branches");
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/local_branches",
-        title: "本地分支",
+        title: t.sidebar_local_branches,
         count: local_total,
         is_collapsed: local_collapsed,
         menu: SidebarSectionMenu::Branches,
@@ -173,7 +174,7 @@ fn build_sidebar_rows(
     let remote_count = remote_folders.len();
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/remotes",
-        title: "远端分支",
+        title: t.sidebar_remote_branches,
         count: remote_count,
         is_collapsed: remotes_collapsed,
         menu: SidebarSectionMenu::Remotes,
@@ -181,7 +182,7 @@ fn build_sidebar_rows(
     });
     if !remotes_collapsed {
         if remote_folders.is_empty() && remote_roots.is_empty() {
-            rows.push(SidebarRow::EmptyHint("暂无远程仓库（右键标题可添加）"));
+            rows.push(SidebarRow::EmptyHint(t.sidebar_no_remotes_hint));
         } else {
             for (folder_name, children) in remote_folders {
                 let group_key = format!("remote/{folder_name}");
@@ -217,7 +218,7 @@ fn build_sidebar_rows(
     let tags_collapsed = collapsed.contains("section/tags");
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/tags",
-        title: "标签",
+        title: t.sidebar_tags,
         count: tags.len(),
         is_collapsed: tags_collapsed,
         menu: SidebarSectionMenu::Tags,
@@ -225,7 +226,7 @@ fn build_sidebar_rows(
     });
     if !tags_collapsed {
         if tags.is_empty() {
-            rows.push(SidebarRow::EmptyHint("暂无标签"));
+            rows.push(SidebarRow::EmptyHint(t.sidebar_no_tags));
         } else {
             for (name, oid) in tags {
                 rows.push(SidebarRow::TagItem { name, oid });
@@ -237,7 +238,7 @@ fn build_sidebar_rows(
     let stashes_collapsed = collapsed.contains("section/stashes");
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/stashes",
-        title: "储藏",
+        title: t.sidebar_stashes,
         count: stashes.len(),
         is_collapsed: stashes_collapsed,
         menu: SidebarSectionMenu::Stashes,
@@ -245,7 +246,7 @@ fn build_sidebar_rows(
     });
     if !stashes_collapsed {
         if stashes.is_empty() {
-            rows.push(SidebarRow::EmptyHint("暂无储藏"));
+            rows.push(SidebarRow::EmptyHint(t.sidebar_no_stashes));
         } else {
             for s in stashes {
                 let is_active =
@@ -272,7 +273,7 @@ fn build_sidebar_rows(
     let sm_collapsed = collapsed.contains("section/submodules");
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/submodules",
-        title: "子模块",
+        title: t.sidebar_submodules,
         count: submodules.len(),
         is_collapsed: sm_collapsed,
         menu: SidebarSectionMenu::Submodules,
@@ -280,7 +281,7 @@ fn build_sidebar_rows(
     });
     if !sm_collapsed {
         if submodules.is_empty() {
-            rows.push(SidebarRow::EmptyHint("暂无子模块"));
+            rows.push(SidebarRow::EmptyHint(t.sidebar_no_submodules));
         } else {
             for sm in submodules {
                 let initialized = !matches!(
@@ -303,7 +304,7 @@ fn build_sidebar_rows(
     let has_prunable = worktrees.iter().any(|w| w.is_prunable);
     rows.push(SidebarRow::SectionHeader {
         group_key: "section/worktrees",
-        title: "工作树",
+        title: t.sidebar_worktrees,
         count: worktrees.len(),
         is_collapsed: wt_collapsed,
         menu: SidebarSectionMenu::Worktrees { has_prunable },
@@ -311,7 +312,7 @@ fn build_sidebar_rows(
     });
     if !wt_collapsed {
         if worktrees.is_empty() {
-            rows.push(SidebarRow::EmptyHint("暂无工作树（右键标题可添加）"));
+            rows.push(SidebarRow::EmptyHint(t.sidebar_no_worktrees_hint));
         } else {
             for wt in worktrees {
                 let is_current = crate::git::cli::same_repo_path(repo_root, Path::new(&wt.path));
@@ -326,7 +327,7 @@ fn build_sidebar_rows(
                             .take(7)
                             .collect();
                         if short.is_empty() {
-                            format!("{} (分离头)", wt.name)
+                            crate::i18n::fmt1(t.sidebar_worktree_detached_fmt, &wt.name)
                         } else {
                             format!("{} ({short})", wt.name)
                         }
@@ -495,6 +496,7 @@ pub fn render_sidebar(
         active_view,
         selected_stash_index,
         &repo_root,
+        crate::i18n::s(),
     ));
     let row_count = sidebar_rows.len();
 
@@ -599,7 +601,7 @@ pub fn render_sidebar(
                                 .items_center()
                                 .gap(px(7.0))
                                 .child(Icon::new(IconName::FileDiff).size(px(14.0)))
-                                .child("本地更改"),
+                                .child(crate::i18n::s().sidebar_local_changes),
                         )
                         .when(changes_count > 0, |row| {
                             row.child(
@@ -640,7 +642,7 @@ pub fn render_sidebar(
                             });
                         })
                         .child(Icon::new(IconName::GitCommitHorizontal).size(px(14.0)))
-                        .child("全部提交"),
+                        .child(crate::i18n::s().sidebar_all_commits),
                 )
                 .child(
                     h_flex()
@@ -1300,12 +1302,13 @@ pub fn render_sidebar(
                                         let wt_is_current = *is_current;
                                         let wt_is_locked = *is_locked;
                                         let wt_is_prunable = *is_prunable;
+                                        let t = crate::i18n::s();
                                         let badge_info = if wt_is_prunable {
-                                            Some(("缺失", amber_bg, amber_fg))
+                                            Some((t.sidebar_badge_missing, amber_bg, amber_fg))
                                         } else if wt_is_locked {
-                                            Some(("锁定", amber_bg, amber_fg))
+                                            Some((t.sidebar_badge_locked, amber_bg, amber_fg))
                                         } else if wt_is_current {
-                                            Some(("当前", active_nav_bg, active_nav_fg))
+                                            Some((t.sidebar_badge_active, active_nav_bg, active_nav_fg))
                                         } else if wt_is_main {
                                             let bg = if is_dark {
                                                 rgba(0x37415188)
@@ -1317,7 +1320,7 @@ pub fn render_sidebar(
                                             } else {
                                                 rgb(0x4B5563)
                                             };
-                                            Some(("主", bg, fg_c))
+                                            Some((t.sidebar_badge_main, bg, fg_c))
                                         } else {
                                             None
                                         };
@@ -1462,6 +1465,7 @@ mod tests {
             MainViewMode::History,
             None,
             Path::new("D:\\Code\\Tine"),
+            crate::i18n::Language::ZhCn.strings(),
         );
 
         // 本地分支：Header + LocalFolder(feature, collapsed) + BranchLeaf(main)

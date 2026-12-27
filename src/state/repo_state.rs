@@ -179,6 +179,8 @@ pub struct RepoState {
     pub diff_drag_anchor: Option<(usize, usize)>,
     /// 当前是否处于鼠标拖拽选行中
     pub diff_drag_active: bool,
+    /// 当前鼠标悬停的 Diff 变更块索引（用于 Fork 风格悬浮块操作按钮）
+    pub hovered_diff_hunk: Option<usize>,
     /// 按仓库隔离的提交标题草稿
     pub commit_draft_subject: String,
     /// 按仓库隔离的提交正文草稿
@@ -311,6 +313,17 @@ pub struct RepoState {
     _banner_clear_task: Option<Task<()>>,
 }
 
+/// 计算下一个悬停变更块状态：离开事件仅在当前仍指向该块时清空，避免跨块移动时旧块的迟到离开事件误清新块
+fn next_hovered_diff_hunk(current: Option<usize>, hunk_idx: usize, hovered: bool) -> Option<usize> {
+    if hovered {
+        Some(hunk_idx)
+    } else if current == Some(hunk_idx) {
+        None
+    } else {
+        current
+    }
+}
+
 impl RepoState {
     pub fn new(repo_path: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut state = Self {
@@ -377,6 +390,7 @@ impl RepoState {
             selected_diff_lines: HashSet::new(),
             diff_drag_anchor: None,
             diff_drag_active: false,
+            hovered_diff_hunk: None,
             commit_draft_subject: String::new(),
             commit_draft_body: String::new(),
             pending_clear_commit_snapshot: None,
@@ -955,6 +969,7 @@ impl RepoState {
 
     fn load_commit_detail_internal(&mut self, oid: String, cx: &mut Context<Self>) {
         self.selected_commit = Some(oid.clone());
+        self.hovered_diff_hunk = None;
         self.is_loading_diff = true;
         self.selected_file_index = 0;
         if self.commit_tree_oid.as_deref() != Some(oid.as_str()) {
@@ -1949,7 +1964,7 @@ impl RepoState {
         let cur = self.diff_scroll_handle.offset();
         let desired_y = crate::ui::diff_view::minimal_scroll_offset_y(
             estimated_y,
-            19.0,
+            crate::ui::diff_view::DIFF_VIRTUAL_ROW_HEIGHT,
             viewport_h,
             (-f32::from(cur.y)).max(0.0),
             max_y,
@@ -2700,6 +2715,26 @@ impl RepoState {
         }
     }
 
+    pub fn set_hovered_diff_hunk(
+        &mut self,
+        hunk_idx: usize,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next = next_hovered_diff_hunk(self.hovered_diff_hunk, hunk_idx, hovered);
+        if self.hovered_diff_hunk != next {
+            self.hovered_diff_hunk = next;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_hovered_diff_hunk(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_diff_hunk.is_some() {
+            self.hovered_diff_hunk = None;
+            cx.notify();
+        }
+    }
+
     pub fn run_stage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
         let Some(diff) = self.selected_wt_diff.clone() else {
             return;
@@ -2707,6 +2742,7 @@ impl RepoState {
         match build_hunk_patch(&diff, hunk_idx, PatchMode::Forward) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, false)
                 });
@@ -2722,6 +2758,7 @@ impl RepoState {
         match build_hunk_patch(&diff, hunk_idx, PatchMode::Reverse) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("取消暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, true)
                 });
@@ -2737,6 +2774,7 @@ impl RepoState {
         match build_hunk_patch(&diff, hunk_idx, PatchMode::Reverse) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("丢弃变更块 #{}", hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, false, true)
                 });
@@ -2762,6 +2800,7 @@ impl RepoState {
         match build_lines_patch(&diff, &grouped, PatchMode::Forward) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("暂存选中的 {count} 行"), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, false)
                 });
@@ -2779,6 +2818,7 @@ impl RepoState {
         match build_lines_patch(&diff, &grouped, PatchMode::Reverse) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("取消暂存选中的 {count} 行"), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, true)
                 });
@@ -2796,6 +2836,7 @@ impl RepoState {
         match build_lines_patch(&diff, &grouped, PatchMode::Reverse) {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
+                self.hovered_diff_hunk = None;
                 self.run_git_action(format!("丢弃选中的 {count} 行"), cx, move |p| {
                     cli::apply_patch(&p, &patch, false, true)
                 });
@@ -2983,8 +3024,9 @@ impl RepoState {
         cx.notify();
     }
 
-    /// 切换被查看的 Diff 文件时，将虚拟列表的纵向位置与横向偏移一并归零
-    fn reset_diff_virtual_scroll(&self) {
+    /// 切换被查看的 Diff 文件时，将虚拟列表的纵向位置与横向偏移一并归零，并清除旧文件的悬停块索引
+    fn reset_diff_virtual_scroll(&mut self) {
+        self.hovered_diff_hunk = None;
         self.diff_virtual_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
         self.diff_horizontal_scroll_handle
@@ -4932,6 +4974,17 @@ mod tests {
             content: content.to_string(),
             is_group_start: true,
         }
+    }
+
+    #[test]
+    fn test_next_hovered_diff_hunk_ignores_stale_leave_events() {
+        let h = super::next_hovered_diff_hunk;
+        assert_eq!(h(None, 1, true), Some(1));
+        assert_eq!(h(Some(1), 2, true), Some(2));
+        // 鼠标从块 1 移到块 2：即使块 1 的 leave 晚于块 2 的 enter 到达，也不会误清块 2
+        assert_eq!(h(Some(2), 1, false), Some(2));
+        assert_eq!(h(Some(1), 1, false), None);
+        assert_eq!(h(None, 1, false), None);
     }
 
     #[test]

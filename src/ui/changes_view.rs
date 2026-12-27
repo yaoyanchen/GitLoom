@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{DiffViewMode, FileChangeKind, FileInspectorMode, WorkingTreeFile};
+use crate::i18n::{fmt1, fmt2, fmt3, s};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::diff_view::{
@@ -480,7 +481,7 @@ fn render_tree_section(
                                             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                                                 if event.click_count == 2 {
                                                     if staged {
-                                                        let lbl = format!("取消暂存 {rp_dbl}");
+                                                        let lbl = fmt1(s().changes_unstage_file_fmt, &rp_dbl);
                                                         repo_dbl.update(cx, |r, cx| {
                                                             r.run_unstage_paths(
                                                                 paths_dbl.clone(),
@@ -489,7 +490,7 @@ fn render_tree_section(
                                                             );
                                                         });
                                                     } else {
-                                                        let lbl = format!("暂存 {rp_dbl}");
+                                                        let lbl = fmt1(s().changes_stage_file_fmt, &rp_dbl);
                                                         repo_dbl.update(cx, |r, cx| {
                                                             r.run_stage_paths(
                                                                 paths_dbl.clone(),
@@ -565,7 +566,7 @@ fn render_tree_section(
                                                     .on_click(move |_, _, cx| {
                                                         cx.stop_propagation();
                                                         if staged {
-                                                            let lbl = format!("取消暂存 {rp_btn}");
+                                                            let lbl = fmt1(s().changes_unstage_file_fmt, &rp_btn);
                                                             repo_btn.update(cx, |r, cx| {
                                                                 r.run_unstage_paths(
                                                                     paths_btn.clone(),
@@ -574,7 +575,7 @@ fn render_tree_section(
                                                                 );
                                                             });
                                                         } else {
-                                                            let lbl = format!("暂存 {rp_btn}");
+                                                            let lbl = fmt1(s().changes_stage_file_fmt, &rp_btn);
                                                             repo_btn.update(cx, |r, cx| {
                                                                 r.run_stage_paths(
                                                                     paths_btn.clone(),
@@ -910,13 +911,13 @@ fn render_conflicted_section(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hdr_fg)
-                        .child(format!("合并冲突 ({count})")),
+                        .child(fmt1(s().changes_conflicts_header_fmt, count)),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(hdr_fg)
-                        .child("双击打开三方编辑器"),
+                        .child(s().changes_dblclick_merge_hint),
                 ),
         )
         .child(
@@ -1006,7 +1007,7 @@ fn render_conflicted_section(
                             Button::new(("wt-conflict-resolve", idx))
                                 .primary()
                                 .xsmall()
-                                .label("解决")
+                                .label(s().changes_resolve_btn)
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     open_merge_conflict_editor(
@@ -1038,7 +1039,7 @@ pub fn submit_commit_from_inputs(
         repo.update(cx, |r, cx| {
             r.show_feedback(
                 StatusBannerKind::Error,
-                "请先双击或点击「+」暂存至少一个文件后再提交",
+                s().changes_err_stage_first,
                 cx,
             );
         });
@@ -1050,7 +1051,7 @@ pub fn submit_commit_from_inputs(
         repo.update(cx, |r, cx| {
             r.show_feedback(
                 StatusBannerKind::Error,
-                "请填写提交标题（Commit Subject）",
+                s().changes_err_empty_subject,
                 cx,
             );
         });
@@ -1131,11 +1132,11 @@ pub fn render_changes_view(
     let unstaged_panel = render_tree_section(
         "wt-unstaged-tree",
         "wt-u",
-        format!("未暂存 ({unstaged_count})"),
+        fmt1(s().changes_unstaged_header_fmt, unstaged_count),
         unstaged_add,
         unstaged_del,
-        "全部暂存",
-        "工作区干净，暂无未暂存更改",
+        s().changes_stage_all,
+        s().changes_unstaged_empty,
         false,
         unstaged_rows,
         &wt_unstaged_scroll_handle,
@@ -1150,11 +1151,11 @@ pub fn render_changes_view(
     let staged_panel = render_tree_section(
         "wt-staged-tree",
         "wt-s",
-        format!("已暂存 ({staged_count})"),
+        fmt1(s().changes_staged_header_fmt, staged_count),
         staged_add,
         staged_del,
-        "全部取消",
-        "暂无已暂存文件（双击文件或按 Space 快速暂存）",
+        s().changes_unstage_all,
+        s().changes_staged_empty,
         true,
         staged_rows,
         &wt_staged_scroll_handle,
@@ -1248,7 +1249,7 @@ pub fn render_changes_view(
                         } else {
                             ButtonVariant::Ghost
                         })
-                        .label(if flat_mode { "列表" } else { "树状" })
+                        .label(if flat_mode { s().changes_view_flat } else { s().changes_view_tree })
                         .on_click(move |_, _, cx| {
                             repo_flat.update(cx, |r, cx| r.toggle_changes_flat_mode(cx));
                         }),
@@ -1294,7 +1295,7 @@ pub fn render_changes_view(
                             } else {
                                 rgb(0x1D4ED8)
                             })
-                            .child(format!("已选 {sel_count} 项")),
+                            .child(fmt1(s().changes_selected_count_fmt, sel_count)),
                     )
                     .child(
                         h_flex()
@@ -1307,9 +1308,9 @@ pub fn render_changes_view(
                                         .primary()
                                         .xsmall()
                                         .disabled(is_busy)
-                                        .label(format!("暂存 {unstaged_cnt}"))
+                                        .label(fmt1(s().changes_stage_n_fmt, unstaged_cnt))
                                         .on_click(move |_, _, cx| {
-                                            let lbl = format!("批量暂存 {unstaged_cnt} 个文件");
+                                            let lbl = fmt1(s().changes_batch_stage_fmt, unstaged_cnt);
                                             repo_stage.update(cx, |r, cx| {
                                                 r.run_stage_paths(paths.clone(), lbl, cx);
                                             });
@@ -1323,9 +1324,9 @@ pub fn render_changes_view(
                                         .outline()
                                         .xsmall()
                                         .disabled(is_busy)
-                                        .label(format!("取消暂存 {staged_cnt}"))
+                                        .label(fmt1(s().changes_unstage_n_fmt, staged_cnt))
                                         .on_click(move |_, _, cx| {
-                                            let lbl = format!("批量取消暂存 {staged_cnt} 个文件");
+                                            let lbl = fmt1(s().changes_batch_unstage_fmt, staged_cnt);
                                             repo_unstage.update(cx, |r, cx| {
                                                 r.run_unstage_paths(paths.clone(), lbl, cx);
                                             });
@@ -1339,9 +1340,9 @@ pub fn render_changes_view(
                                         .outline()
                                         .xsmall()
                                         .disabled(is_busy)
-                                        .label("储藏")
+                                        .label(s().toolbar_stash)
                                         .on_click(move |_, _, cx| {
-                                            let lbl = format!("储藏选中的 {all_cnt} 个文件");
+                                            let lbl = fmt1(s().changes_stash_selected_fmt, all_cnt);
                                             repo_stash.update(cx, |r, cx| {
                                                 r.run_stash_paths(paths.clone(), lbl, cx);
                                             });
@@ -1355,12 +1356,12 @@ pub fn render_changes_view(
                                         .ghost()
                                         .xsmall()
                                         .disabled(is_busy)
-                                        .label("丢弃")
+                                        .label(s().changes_discard_btn)
                                         .on_click(move |_, _, cx| {
                                             ov_discard.update(cx, |o, cx| {
                                                 o.open_confirm(
                                                     ConfirmModalKind::DiscardPaths {
-                                                        label: format!("选中的 {unstaged_cnt} 个文件"),
+                                                        label: fmt1(s().changes_discard_selected_fmt, unstaged_cnt),
                                                         items: items.clone(),
                                                     },
                                                     cx,
@@ -1427,9 +1428,9 @@ pub fn render_changes_view(
                                 .text_size(px(12.5))
                                 .text_color(theme.foreground)
                                 .child(match &selected_wt {
-                                    Some((path, true)) => format!("[已暂存] {path}"),
-                                    Some((path, false)) => format!("[未暂存] {path}"),
-                                    None => "单击文件查看 Diff，↑/↓ 切换、Space 快捷暂存".to_string(),
+                                    Some((path, true)) => fmt1(s().changes_badge_staged_fmt, path),
+                                    Some((path, false)) => fmt1(s().changes_badge_unstaged_fmt, path),
+                                    None => s().changes_select_file_hint.to_string(),
                                 }),
                         )
                         .child(
@@ -1445,7 +1446,7 @@ pub fn render_changes_view(
                                         Button::new("wt-file-history")
                                             .ghost()
                                             .small()
-                                            .label("历史")
+                                            .label(s().common_history)
                                             .on_click(move |_, _, cx| {
                                                 r_hist.update(cx, |r, cx| {
                                                     r.open_file_inspector(
@@ -1518,7 +1519,7 @@ pub fn render_changes_view(
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(fg)
-                                    .child(format!("合并冲突文件：{cpath}")),
+                                    .child(fmt1(s().changes_conflict_file_fmt, &cpath)),
                             )
                             .child(
                                 h_flex()
@@ -1528,7 +1529,7 @@ pub fn render_changes_view(
                                         Button::new("wt-open-3way-editor")
                                             .primary()
                                             .xsmall()
-                                            .label("三方合并编辑器")
+                                            .label(s().changes_open_3way_btn)
                                             .on_click(move |_, _, cx| {
                                                 open_merge_conflict_editor(
                                                     &ov_ed,
@@ -1542,7 +1543,7 @@ pub fn render_changes_view(
                                         Button::new("wt-quick-ours")
                                             .outline()
                                             .xsmall()
-                                            .label("采用当前")
+                                            .label(s().changes_use_ours)
                                             .on_click(move |_, _, cx| {
                                                 repo_ours.update(cx, |r, cx| {
                                                     r.run_resolve_conflict_ours(
@@ -1556,7 +1557,7 @@ pub fn render_changes_view(
                                         Button::new("wt-quick-theirs")
                                             .outline()
                                             .xsmall()
-                                            .label("采用传入")
+                                            .label(s().changes_use_theirs)
                                             .on_click(move |_, _, cx| {
                                                 repo_theirs.update(cx, |r, cx| {
                                                     r.run_resolve_conflict_theirs(
@@ -1604,9 +1605,9 @@ pub fn render_changes_view(
                                 .text_size(px(12.5))
                                 .text_color(theme.muted_foreground)
                                 .child(if selected_wt.is_some() {
-                                    "该文件暂无文本 Diff 内容（可能为空文件或不支持预览的二进制文件）"
+                                    s().changes_no_text_diff
                                 } else {
-                                    "单击左侧树中任意文件即可查看实时代码变更"
+                                    s().changes_click_tree_hint
                                 })
                                 .into_any_element(),
                         }),
@@ -1642,7 +1643,7 @@ pub fn render_changes_view(
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("最近提交消息（点击填入）"),
+                                    .child(s().changes_recent_messages),
                             )
                             .children(if recent_messages.is_empty() {
                                 vec![
@@ -1651,7 +1652,7 @@ pub fn render_changes_view(
                                         .py(px(4.0))
                                         .text_size(px(11.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("暂无历史提交记录")
+                                        .child(s().changes_no_commit_history)
                                         .into_any_element(),
                                 ]
                             } else {
@@ -1724,7 +1725,7 @@ pub fn render_changes_view(
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .label("历史")
+                                .label(s().common_history)
                                 .on_click(move |_, _, cx| {
                                     repo_hist_toggle
                                         .update(cx, |r, cx| r.toggle_commit_history_menu(cx));
@@ -1769,9 +1770,9 @@ pub fn render_changes_view(
                                             theme.muted_foreground
                                         })
                                         .child(if conflicted_count > 0 {
-                                            format!("冲突 {conflicted_count} · 已暂存 {total_staged_count}，未暂存 {total_unstaged_count}")
+                                            fmt3(s().changes_footer_conflicts_fmt, conflicted_count, total_staged_count, total_unstaged_count)
                                         } else {
-                                            format!("已暂存 {total_staged_count}，未暂存 {total_unstaged_count}")
+                                            fmt2(s().changes_footer_counts_fmt, total_staged_count, total_unstaged_count)
                                         }),
                                 )
                                 .when(has_head, |row| {
@@ -1818,7 +1819,7 @@ pub fn render_changes_view(
                                 .child(
                                     Checkbox::new("chk-commit-and-push")
                                         .checked(commit_and_push)
-                                        .label("提交并推送")
+                                        .label(s().changes_commit_and_push_opt)
                                         .on_click(move |checked, _, cx| {
                                             let next = *checked;
                                             repo_push_toggle.update(cx, |r, cx| {
@@ -1842,15 +1843,15 @@ pub fn render_changes_view(
                                         .primary()
                                         .small()
                                         .label(if is_busy {
-                                            "处理中...".to_string()
+                                            s().changes_processing.to_string()
                                         } else if amend_mode && commit_and_push {
-                                            format!("Amend 并推送 ({total_staged_count})")
+                                            fmt1(s().changes_amend_and_push_fmt, total_staged_count)
                                         } else if amend_mode {
-                                            format!("修改上次提交 ({total_staged_count})")
+                                            fmt1(s().changes_amend_fmt, total_staged_count)
                                         } else if commit_and_push {
-                                            format!("提交并推送 ({total_staged_count})")
+                                            fmt1(s().changes_commit_and_push_fmt, total_staged_count)
                                         } else {
-                                            format!("提交 ({total_staged_count})")
+                                            fmt1(s().changes_commit_fmt, total_staged_count)
                                         })
                                         .on_click(move |_, window, cx| {
                                             submit_commit_from_inputs(

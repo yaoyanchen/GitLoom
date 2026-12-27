@@ -3,6 +3,7 @@
 mod config;
 mod git;
 mod graph;
+mod i18n;
 mod state;
 mod ui;
 
@@ -36,6 +37,7 @@ fn main() {
     maybe_run_internal_git_editor();
 
     let config = AppConfig::load();
+    crate::i18n::set_language(config.language);
     let initial_theme = config.theme;
     let initial_width = config.window_width;
     let initial_height = config.window_height;
@@ -51,7 +53,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Tine — 轻量级 Git 客户端".into()),
+                    title: Some(crate::i18n::s().app_window_title.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

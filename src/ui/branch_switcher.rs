@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::{BranchInfo, CommitSummary};
+use crate::i18n::{fmt1, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::command_palette::fuzzy_match_score;
 use crate::ui::context_menu::{UiOverlayState, request_checkout_branch};
@@ -50,16 +51,16 @@ pub struct BranchSwitcherItem {
 }
 
 /// 格式化相对时间（用于快速分支列表右侧展示）
-pub fn format_relative_time(ts: i64, now_ts: i64) -> String {
+pub fn format_relative_time(t: &crate::i18n::Strings, ts: i64, now_ts: i64) -> String {
     let diff = now_ts.saturating_sub(ts);
     if diff < 60 {
-        "刚刚".to_string()
+        t.time_just_now.to_string()
     } else if diff < 3600 {
-        format!("{} 分钟前", diff / 60)
+        fmt1(t.time_mins_ago_fmt, diff / 60)
     } else if diff < 86_400 {
-        format!("{} 小时前", diff / 3600)
+        fmt1(t.time_hours_ago_fmt, diff / 3600)
     } else if diff < 86_400 * 30 {
-        format!("{} 天前", diff / 86_400)
+        fmt1(t.time_days_ago_fmt, diff / 86_400)
     } else {
         DateTime::from_timestamp(ts, 0)
             .map(|utc| {
@@ -282,7 +283,7 @@ pub fn render_branch_switcher_overlay(
                                     .text_center()
                                     .text_size(px(12.5))
                                     .text_color(theme.muted_foreground)
-                                    .child("未找到匹配的分支")
+                                    .child(s().switcher_no_matches)
                                     .into_any_element()
                             } else {
                                 uniform_list(
@@ -301,7 +302,7 @@ pub fn render_branch_switcher_overlay(
                                             let item_run = item.clone();
                                             let rel_time = item
                                                 .last_commit_time
-                                                .map(|ts| format_relative_time(ts, now_ts));
+                                                .map(|ts| format_relative_time(s(), ts, now_ts));
 
                                             rows.push(
                                                 div().w_full().h(px(44.0)).pb(px(2.0)).child(
@@ -390,7 +391,7 @@ pub fn render_branch_switcher_overlay(
                                                                                                 .text_size(px(10.5))
                                                                                                 .font_weight(FontWeight::MEDIUM)
                                                                                                 .text_color(head_badge_fg)
-                                                                                                .child("当前 HEAD"),
+                                                                                                .child(s().switcher_current_head),
                                                                                         )
                                                                                     },
                                                                                 )
@@ -406,7 +407,7 @@ pub fn render_branch_switcher_overlay(
                                                                                                 .bg(remote_badge_bg)
                                                                                                 .text_size(px(10.5))
                                                                                                 .text_color(theme.muted_foreground)
-                                                                                                .child("远端"),
+                                                                                                .child(s().switcher_remote_badge),
                                                                                         )
                                                                                     },
                                                                                 ),
@@ -508,8 +509,8 @@ pub fn render_branch_switcher_overlay(
                             .justify_between()
                             .text_size(px(11.0))
                             .text_color(theme.muted_foreground)
-                            .child("↑/↓ 选择 · Enter 检出分支 · Esc 关闭")
-                            .child("点击分支直接切换（脏工作区会自动提示）"),
+                            .child(s().switcher_kbd_hint)
+                            .child(s().switcher_click_hint),
                     ),
             )
             .into_any_element(),
@@ -551,12 +552,18 @@ mod tests {
 
     #[test]
     fn test_format_relative_time() {
+        use crate::i18n::Language;
+        let zh = Language::ZhCn.strings();
         let now = 1_700_000_000;
-        assert_eq!(format_relative_time(now + 120, now), "刚刚");
-        assert_eq!(format_relative_time(now - 20, now), "刚刚");
-        assert_eq!(format_relative_time(now - 300, now), "5 分钟前");
-        assert_eq!(format_relative_time(now - 7200, now), "2 小时前");
-        assert_eq!(format_relative_time(now - 86_400 * 3, now), "3 天前");
+        assert_eq!(format_relative_time(zh, now + 120, now), "刚刚");
+        assert_eq!(format_relative_time(zh, now - 20, now), "刚刚");
+        assert_eq!(format_relative_time(zh, now - 300, now), "5 分钟前");
+        assert_eq!(format_relative_time(zh, now - 7200, now), "2 小时前");
+        assert_eq!(format_relative_time(zh, now - 86_400 * 3, now), "3 天前");
+
+        let en = Language::EnUs.strings();
+        assert_eq!(format_relative_time(en, now - 20, now), en.time_just_now);
+        assert_eq!(format_relative_time(en, now - 300, now), "5 min ago");
     }
 
     #[test]

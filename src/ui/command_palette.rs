@@ -7,6 +7,7 @@ use crate::config::{AppConfig, AppThemeMode};
 use crate::git::cli::{open_dir_in_explorer, open_url_in_browser, preferred_remote_web_url};
 use crate::git::merge_lab::create_merge_conflict_lab;
 use crate::git::types::{DiffViewMode, MainViewMode};
+use crate::i18n::{Strings, fmt1, fmt2, s};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::StatusBannerKind;
 use crate::ui::context_menu::{InputModalKind, UiOverlayState};
@@ -146,22 +147,28 @@ pub fn fuzzy_match_score(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 /// 上下文行数展示标签（与 Diff 工具条的 3 行 / 10 行 / 全部档位保持一致）
-fn context_lines_label(ctx_lines: u32) -> String {
+fn context_lines_label(t: &Strings, ctx_lines: u32) -> String {
     match ctx_lines {
-        0..=5 => "3 行".to_string(),
-        6..=50 => "10 行".to_string(),
-        _ => "全部".to_string(),
+        0..=5 => t.palette_ctx_3.to_string(),
+        6..=50 => t.palette_ctx_10.to_string(),
+        _ => t.common_all.to_string(),
     }
 }
 
-fn merge_lab_palette_item() -> PaletteItem {
+fn merge_lab_palette_item(t: &Strings) -> PaletteItem {
     PaletteItem {
-        title: "生成三方合并冲突测试仓库".to_string(),
-        category: "测试",
+        title: t.palette_merge_lab.to_string(),
+        category: t.palette_cat_test,
         keywords: "merge lab conflict 三方合并 冲突 编辑器 测试 演示".to_string(),
         shortcut: None,
         action: PaletteAction::CreateMergeLab,
     }
+}
+
+/// 弹出最新储藏条目标题（模板中 stash@{0} 为 Git 原生语法字面量，仅替换 {count} 数量占位符）
+fn palette_pop_latest_stash_title(t: &Strings, stash_count: usize) -> String {
+    t.palette_pop_latest_stash_fmt
+        .replace("{count}", &stash_count.to_string())
 }
 
 /// 根据当前应用与仓库状态动态构建可执行命令列表
@@ -169,13 +176,15 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
     let app = app_state.read(cx);
     let active_repo = app.active_repo();
     let has_recently_closed = !app.recently_closed_repos.is_empty();
+    let t = crate::i18n::s();
     let theme_label = match app.theme {
-        AppThemeMode::Dark => "切换到浅色外观",
-        AppThemeMode::Light => "切换到深色外观",
+        AppThemeMode::System => t.palette_theme_system_to_dark,
+        AppThemeMode::Dark => t.palette_theme_dark_to_light,
+        AppThemeMode::Light => t.palette_theme_light_to_system,
     };
     let af_label = match app.auto_fetch_interval_minutes {
-        0 => "开启后台定时自动抓取（当前：关闭）".to_string(),
-        m => format!("切换后台定时自动抓取间隔（当前：每 {m} 分钟）"),
+        0 => s().palette_af_enable.to_string(),
+        m => fmt1(s().palette_af_cycle_fmt, m),
     };
 
     let mut items = Vec::new();
@@ -190,147 +199,147 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 preferred_remote_web_url(&r.remote_urls),
             )
         };
-        let ctx_label = context_lines_label(ctx_lines);
+        let ctx_label = context_lines_label(t, ctx_lines);
         items.extend([
             PaletteItem {
-                title: "抓取远端更新 (Fetch)".to_string(),
+                title: s().palette_fetch.to_string(),
                 category: "Git",
                 keywords: "fetch 抓取 同步 远端".to_string(),
                 shortcut: Some("Ctrl+Shift+F"),
                 action: PaletteAction::Fetch,
             },
             PaletteItem {
-                title: "拉取远端更新 (Pull)".to_string(),
+                title: s().palette_pull.to_string(),
                 category: "Git",
                 keywords: "pull 拉取 合并 变基".to_string(),
                 shortcut: Some("Ctrl+Shift+L"),
                 action: PaletteAction::Pull,
             },
             PaletteItem {
-                title: "推送本地提交 (Push)".to_string(),
+                title: s().palette_push.to_string(),
                 category: "Git",
                 keywords: "push 推送 上传".to_string(),
                 shortcut: Some("Ctrl+Shift+P"),
                 action: PaletteAction::Push,
             },
             PaletteItem {
-                title: "快速切换分支 (Switch Branch)".to_string(),
+                title: s().palette_switch_branch.to_string(),
                 category: "Git",
                 keywords: "switch checkout branch 切换分支 检出分支".to_string(),
                 shortcut: Some("Ctrl+B"),
                 action: PaletteAction::SwitchBranch,
             },
             PaletteItem {
-                title: "新建分支 (New Branch)".to_string(),
+                title: s().palette_new_branch.to_string(),
                 category: "Git",
                 keywords: "branch 新建分支 checkout".to_string(),
                 shortcut: Some("Ctrl+Shift+B"),
                 action: PaletteAction::NewBranch,
             },
             PaletteItem {
-                title: "新建标签 (New Tag)".to_string(),
+                title: s().palette_new_tag.to_string(),
                 category: "Git",
                 keywords: "tag 新建标签 release".to_string(),
                 shortcut: Some("Ctrl+Shift+G"),
                 action: PaletteAction::NewTag,
             },
             PaletteItem {
-                title: "储藏当前更改 (Stash)".to_string(),
+                title: s().palette_stash.to_string(),
                 category: "Git",
                 keywords: "stash 储藏 暂存工作区".to_string(),
                 shortcut: Some("Ctrl+Shift+S"),
                 action: PaletteAction::Stash,
             },
             PaletteItem {
-                title: "刷新当前仓库状态".to_string(),
+                title: s().palette_refresh.to_string(),
                 category: "Git",
                 keywords: "refresh reload 刷新".to_string(),
                 shortcut: Some("F5"),
                 action: PaletteAction::RefreshRepo,
             },
             PaletteItem {
-                title: "切换到「全部提交」视图".to_string(),
-                category: "视图",
+                title: s().palette_view_history.to_string(),
+                category: s().palette_cat_view,
                 keywords: "history commits 全部提交 历史".to_string(),
                 shortcut: Some("Ctrl+1"),
                 action: PaletteAction::ViewHistory,
             },
             PaletteItem {
-                title: "切换到「本地更改」视图".to_string(),
-                category: "视图",
+                title: s().palette_view_changes.to_string(),
+                category: s().palette_cat_view,
                 keywords: "changes status diff 本地更改 提交".to_string(),
                 shortcut: Some("Ctrl+2"),
                 action: PaletteAction::ViewChanges,
             },
             PaletteItem {
-                title: "切换到「储藏列表」视图".to_string(),
-                category: "视图",
+                title: s().palette_view_stash.to_string(),
+                category: s().palette_cat_view,
                 keywords: "stash list 储藏列表".to_string(),
                 shortcut: Some("Ctrl+3"),
                 action: PaletteAction::ViewStash,
             },
             PaletteItem {
-                title: "切换到「Reflog 救援记录」视图".to_string(),
-                category: "视图",
+                title: s().palette_view_reflog.to_string(),
+                category: s().palette_cat_view,
                 keywords: "reflog 救援 恢复 误操作".to_string(),
                 shortcut: None,
                 action: PaletteAction::ViewReflog,
             },
             PaletteItem {
-                title: "切换 Diff 合并 / 分栏视图".to_string(),
-                category: "视图",
+                title: s().palette_toggle_diff_mode.to_string(),
+                category: s().palette_cat_view,
                 keywords: "diff split unified 合并 分栏".to_string(),
                 shortcut: None,
                 action: PaletteAction::ToggleDiffMode,
             },
             PaletteItem {
-                title: "切换 Diff 自动分块（Fork 风格子块拆分）".to_string(),
-                category: "视图",
+                title: s().palette_toggle_auto_split.to_string(),
+                category: s().palette_cat_view,
                 keywords: "diff split hunk auto 自动分块 子块".to_string(),
                 shortcut: None,
                 action: PaletteAction::ToggleAutoSplitHunks,
             },
             PaletteItem {
                 title: if diff_wrap {
-                    "关闭 Diff 自动换行"
+                    s().palette_wrap_off
                 } else {
-                    "开启 Diff 自动换行"
+                    s().palette_wrap_on
                 }
                 .to_string(),
-                category: "视图",
+                category: s().palette_cat_view,
                 keywords: "diff wrap 换行 自动换行 折行".to_string(),
                 shortcut: None,
                 action: PaletteAction::ToggleDiffWrap,
             },
             PaletteItem {
                 title: if ignore_ws {
-                    "Diff 显示空白差异（当前：忽略空白）"
+                    s().palette_ws_show
                 } else {
-                    "Diff 忽略空白差异"
+                    s().palette_ws_ignore
                 }
                 .to_string(),
-                category: "视图",
+                category: s().palette_cat_view,
                 keywords: "diff whitespace 空白 缩进 忽略空白".to_string(),
                 shortcut: None,
                 action: PaletteAction::ToggleIgnoreWhitespace,
             },
             PaletteItem {
-                title: format!("切换 Diff 上下文行数（当前：{ctx_label}）"),
-                category: "视图",
+                title: fmt1(s().palette_ctx_cycle_fmt, &ctx_label),
+                category: s().palette_cat_view,
                 keywords: "diff context 上下文 行数 展开".to_string(),
                 shortcut: None,
                 action: PaletteAction::CycleContextLines,
             },
             PaletteItem {
-                title: "在终端中打开当前仓库".to_string(),
-                category: "工具",
+                title: s().palette_open_terminal.to_string(),
+                category: s().palette_cat_tools,
                 keywords: "terminal console powershell 终端".to_string(),
                 shortcut: None,
                 action: PaletteAction::OpenTerminal,
             },
             PaletteItem {
-                title: "在资源管理器中打开当前仓库目录".to_string(),
-                category: "工具",
+                title: s().palette_open_explorer.to_string(),
+                category: s().palette_cat_tools,
                 keywords: "explorer folder 目录 文件管理器".to_string(),
                 shortcut: None,
                 action: PaletteAction::OpenExplorer,
@@ -338,7 +347,7 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
         ]);
         if stash_count > 0 {
             items.push(PaletteItem {
-                title: format!("弹出最新一条储藏 (Pop stash@{{0}}，共 {stash_count} 条)"),
+                title: palette_pop_latest_stash_title(t, stash_count),
                 category: "Git",
                 keywords: "stash pop 弹出 恢复 最新储藏".to_string(),
                 shortcut: None,
@@ -347,15 +356,15 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
         }
         if let Some(url) = remote_web_url {
             items.push(PaletteItem {
-                title: "在浏览器中打开远程仓库".to_string(),
-                category: "工具",
+                title: s().palette_open_remote_browser.to_string(),
+                category: s().palette_cat_tools,
                 keywords: "remote browser web open 远端 浏览器 打开 仓库主页".to_string(),
                 shortcut: None,
                 action: PaletteAction::OpenRemoteInBrowser(url),
             });
         }
         items.push(PaletteItem {
-            title: "清理无效工作树记录 (git worktree prune)".to_string(),
+            title: s().palette_worktree_prune.to_string(),
             category: "Git",
             keywords: "worktree prune 清理 工作树 无效".to_string(),
             shortcut: None,
@@ -365,32 +374,32 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
 
     items.extend([
         PaletteItem {
-            title: "打开本地 Git 仓库…".to_string(),
-            category: "仓库",
+            title: s().palette_open_repo.to_string(),
+            category: s().palette_cat_repo,
             keywords: "open repo 打开仓库".to_string(),
             shortcut: Some("Ctrl+O"),
             action: PaletteAction::OpenRepo,
         },
         PaletteItem {
-            title: "克隆远程仓库 (git clone)…".to_string(),
-            category: "仓库",
+            title: s().palette_clone_repo.to_string(),
+            category: s().palette_cat_repo,
             keywords: "clone 克隆 远程仓库".to_string(),
             shortcut: None,
             action: PaletteAction::CloneRepo,
         },
         PaletteItem {
-            title: "初始化新的 Git 仓库 (git init)…".to_string(),
-            category: "仓库",
+            title: s().palette_init_repo.to_string(),
+            category: s().palette_cat_repo,
             keywords: "init 初始化 新建仓库".to_string(),
             shortcut: None,
             action: PaletteAction::InitRepo,
         },
     ]);
-    items.push(merge_lab_palette_item());
+    items.push(merge_lab_palette_item(t));
     if has_recently_closed {
         items.push(PaletteItem {
-            title: "重新打开最近关闭的仓库".to_string(),
-            category: "仓库",
+            title: s().palette_reopen_closed.to_string(),
+            category: s().palette_cat_repo,
             keywords: "reopen closed tab repo 重新打开 最近关闭 标签页".to_string(),
             shortcut: Some("Ctrl+Shift+T"),
             action: PaletteAction::ReopenClosedRepo,
@@ -405,11 +414,11 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
         let is_cur = idx == app.active_repo_index;
         items.push(PaletteItem {
             title: if is_cur {
-                format!("切换仓库：{name} ({branch}) [当前]")
+                fmt2(s().palette_switch_repo_cur_fmt, &name, &branch)
             } else {
-                format!("切换仓库：{name} ({branch})")
+                fmt2(s().palette_switch_repo_fmt, &name, &branch)
             },
-            category: "仓库",
+            category: s().palette_cat_repo,
             keywords: format!("switch repo 切换仓库 {name} {branch}"),
             shortcut: None,
             action: PaletteAction::SwitchRepo(idx),
@@ -419,49 +428,49 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
     items.extend([
         PaletteItem {
             title: theme_label.to_string(),
-            category: "设置",
+            category: s().palette_cat_settings,
             keywords: "theme dark light 外观 主题 深色 浅色".to_string(),
             shortcut: None,
             action: PaletteAction::ToggleTheme,
         },
         PaletteItem {
-            title: "切换工作区标签位置（左侧 / 顶部）".to_string(),
-            category: "设置",
+            title: s().palette_toggle_tab_pos.to_string(),
+            category: s().palette_cat_settings,
             keywords: "tab position sidebar layout 工作区 标签 左侧 顶部".to_string(),
             shortcut: None,
             action: PaletteAction::ToggleTabPosition,
         },
         PaletteItem {
             title: af_label,
-            category: "设置",
+            category: s().palette_cat_settings,
             keywords: "auto fetch 定时 自动抓取 间隔".to_string(),
             shortcut: None,
             action: PaletteAction::CycleAutoFetch,
         },
         PaletteItem {
-            title: "打开 / 收起 Git 命令活动日志".to_string(),
-            category: "工具",
+            title: s().palette_toggle_activity_log.to_string(),
+            category: s().palette_cat_tools,
             keywords: "activity log console output 活动日志 命令记录 输出".to_string(),
             shortcut: None,
             action: PaletteAction::ToggleActivityLog,
         },
         PaletteItem {
-            title: "打开偏好设置".to_string(),
-            category: "设置",
+            title: s().palette_open_settings.to_string(),
+            category: s().palette_cat_settings,
             keywords: "settings preferences config 偏好设置 配置".to_string(),
             shortcut: Some("Ctrl+,"),
             action: PaletteAction::OpenSettings,
         },
         PaletteItem {
-            title: "打开 Tine 配置目录".to_string(),
-            category: "设置",
+            title: s().palette_open_config_dir.to_string(),
+            category: s().palette_cat_settings,
             keywords: "config dir folder toml 配置 目录 设置".to_string(),
             shortcut: None,
             action: PaletteAction::OpenConfigDir,
         },
         PaletteItem {
-            title: "查看键盘快捷键速查表".to_string(),
-            category: "帮助",
+            title: s().palette_open_shortcuts.to_string(),
+            category: s().palette_cat_help,
             keywords: "shortcuts keybindings help 快捷键 帮助".to_string(),
             shortcut: Some("F1"),
             action: PaletteAction::ShowShortcuts,
@@ -594,7 +603,7 @@ pub fn execute_palette_action(
                     o.open_modal(
                         InputModalKind::NewBranch {
                             start_point: None,
-                            base_label: format!("基于当前分支 {cur} 创建新分支"),
+                            base_label: fmt1(s().create_branch_from_cur_fmt, &cur),
                         },
                         "",
                         modal_input,
@@ -615,7 +624,7 @@ pub fn execute_palette_action(
                     o.open_modal(
                         InputModalKind::NewTag {
                             target: None,
-                            base_label: format!("在当前分支 {cur} 最新提交上创建标签"),
+                            base_label: fmt1(s().create_tag_on_cur_fmt, &cur),
                         },
                         "",
                         modal_input,
@@ -628,7 +637,7 @@ pub fn execute_palette_action(
         PaletteAction::RefreshRepo => {
             if let Some(repo) = active_repo {
                 repo.update(cx, |r, cx| {
-                    r.show_feedback(StatusBannerKind::Info, "正在刷新仓库状态...", cx);
+                    r.show_feedback(StatusBannerKind::Info, s().feedback_refreshing_repo, cx);
                     r.reload(cx);
                 });
             }
@@ -703,7 +712,7 @@ pub fn execute_palette_action(
                 repo.update(cx, |r, cx| {
                     r.show_feedback(
                         StatusBannerKind::Info,
-                        "正在生成三方合并冲突测试仓库（不会影响当前仓库）...",
+                        s().palette_lab_creating,
                         cx,
                     );
                 });
@@ -715,7 +724,7 @@ pub fn execute_palette_action(
                 app_state_lab.update(cx, |state, cx| match result {
                     Ok(path) => {
                         if let Err(err) = state.open_repo(path, cx) {
-                            state.last_error = Some(format!("打开冲突测试仓库失败：{err:#}"));
+                            state.last_error = Some(fmt1(s().palette_lab_open_err_fmt, format_args!("{err:#}")));
                             cx.notify();
                             return;
                         }
@@ -725,14 +734,14 @@ pub fn execute_palette_action(
                                 r.reload(cx);
                                 r.show_feedback(
                                     StatusBannerKind::Info,
-                                    "测试仓库已就绪：点击上方红色横幅「打开冲突编辑器」，或双击任意冲突文件开始测试",
+                                    s().palette_lab_ready,
                                     cx,
                                 );
                             });
                         }
                     }
                     Err(err) => {
-                        state.last_error = Some(format!("生成冲突测试仓库失败：{err:#}"));
+                        state.last_error = Some(fmt1(s().palette_lab_create_err_fmt, format_args!("{err:#}")));
                         cx.notify();
                     }
                 });
@@ -755,9 +764,9 @@ pub fn execute_palette_action(
             let next = app_state.update(cx, |s, cx| s.cycle_auto_fetch_interval(cx));
             if let Some(repo) = active_repo {
                 let msg = if next == 0 {
-                    "已关闭后台定时自动抓取".to_string()
+                    s().feedback_af_disabled.to_string()
                 } else {
-                    format!("✓ 后台定时自动抓取已设为每 {next} 分钟")
+                    fmt1(s().feedback_af_set_fmt, next)
                 };
                 repo.update(cx, |r, cx| {
                     r.show_feedback(StatusBannerKind::Info, msg, cx);
@@ -783,7 +792,7 @@ pub fn execute_palette_action(
             if let Some(repo) = active_repo {
                 repo.update(cx, |r, cx| {
                     if r.stashes.is_empty() {
-                        r.show_feedback(StatusBannerKind::Info, "当前仓库没有可弹出的储藏", cx);
+                        r.show_feedback(StatusBannerKind::Info, s().palette_no_stash_to_pop, cx);
                     } else {
                         r.run_stash_pop(0, cx);
                     }
@@ -810,7 +819,7 @@ pub fn execute_palette_action(
         PaletteAction::OpenConfigDir => {
             let res = match AppConfig::config_dir() {
                 Some(dir) => open_dir_in_explorer(&dir, true),
-                None => Err(anyhow::anyhow!("无法定位 Tine 配置目录")),
+                None => Err(anyhow::anyhow!(s().palette_err_locate_config)),
             };
             if let Some(repo) = active_repo {
                 match res {
@@ -827,7 +836,7 @@ pub fn execute_palette_action(
                 }
             } else if let Err(err) = res {
                 app_state.update(cx, |s, cx| {
-                    s.last_error = Some(format!("打开配置目录失败：{err:#}"));
+                    s.last_error = Some(fmt1(crate::i18n::s().palette_err_open_config_fmt, format_args!("{err:#}")));
                     cx.notify();
                 });
             }
@@ -933,7 +942,7 @@ pub fn render_command_palette_overlay(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("↑↓ 选择 · Enter 执行 · Esc 关闭"),
+                                    .child(s().palette_kbd_hint),
                             ),
                     )
                     .child(if filtered.is_empty() {
@@ -945,7 +954,7 @@ pub fn render_command_palette_overlay(
                             .justify_center()
                             .text_size(px(12.5))
                             .text_color(theme.muted_foreground)
-                            .child("未找到匹配的命令")
+                            .child(s().palette_no_matches)
                             .into_any_element()
                     } else {
                         v_flex()
@@ -1023,7 +1032,7 @@ pub fn render_command_palette_overlay(
                                                         .text_size(px(10.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(recent_badge_fg)
-                                                        .child("最近"),
+                                                        .child(s().palette_badge_recent),
                                                 )
                                             })
                                             .child(
@@ -1063,12 +1072,14 @@ pub fn render_command_palette_overlay(
 mod tests {
     use super::{
         PaletteAction, PaletteItem, context_lines_label, filter_palette_items, fuzzy_match_score,
-        merge_lab_palette_item,
+        merge_lab_palette_item, palette_pop_latest_stash_title,
     };
+    use crate::i18n::Language;
 
     #[core::prelude::v1::test]
     fn test_merge_lab_palette_item_is_searchable() {
-        let item = merge_lab_palette_item();
+        let zh = Language::ZhCn.strings();
+        let item = merge_lab_palette_item(zh);
         assert_eq!(item.category, "测试");
         assert_eq!(item.action.command_id(), "create_merge_lab");
 
@@ -1089,8 +1100,20 @@ mod tests {
         assert_eq!(ordered.len(), 1);
         assert_eq!(ordered[0].action.command_id(), "create_merge_lab");
 
-        let by_keyword = filter_palette_items(vec![merge_lab_palette_item()], "merge lab", &[]);
+        let by_keyword = filter_palette_items(vec![merge_lab_palette_item(zh)], "merge lab", &[]);
         assert_eq!(by_keyword.len(), 1);
+    }
+
+    #[core::prelude::v1::test]
+    fn test_pop_latest_stash_title_keeps_git_stash_syntax_literal() {
+        assert_eq!(
+            palette_pop_latest_stash_title(Language::ZhCn.strings(), 3),
+            "弹出最新一条储藏 (Pop stash@{0}，共 3 条)"
+        );
+        assert_eq!(
+            palette_pop_latest_stash_title(Language::EnUs.strings(), 3),
+            "Pop Latest Stash (stash@{0}, 3 total)"
+        );
     }
 
     #[core::prelude::v1::test]
@@ -1103,9 +1126,14 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn test_context_lines_label_matches_cycle_values() {
-        assert_eq!(context_lines_label(3), "3 行");
-        assert_eq!(context_lines_label(10), "10 行");
-        assert_eq!(context_lines_label(100_000), "全部");
+        let zh = Language::ZhCn.strings();
+        assert_eq!(context_lines_label(zh, 3), "3 行");
+        assert_eq!(context_lines_label(zh, 10), "10 行");
+        assert_eq!(context_lines_label(zh, 100_000), "全部");
+
+        let en = Language::EnUs.strings();
+        assert_eq!(context_lines_label(en, 3), en.palette_ctx_3);
+        assert_eq!(context_lines_label(en, 100_000), en.common_all);
     }
 
     #[core::prelude::v1::test]

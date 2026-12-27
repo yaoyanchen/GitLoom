@@ -8,6 +8,7 @@ use gpui_kit::*;
 use crate::config::TabPosition;
 use crate::git::cli::{open_dir_in_explorer, preferred_commit_web_url, remote_url_to_web_url};
 use crate::git::types::{BranchInfo, CompareTarget, FileInspectorMode};
+use crate::i18n::{self, fmt1, fmt2};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use std::path::PathBuf;
@@ -178,8 +179,8 @@ pub enum CheckoutTarget {
 impl CheckoutTarget {
     pub fn display_label(&self) -> String {
         match self {
-            Self::Branch { name, .. } => format!("分支「{name}」"),
-            Self::Commit { short_oid, .. } => format!("提交 {short_oid}"),
+            Self::Branch { name, .. } => fmt1(i18n::s().ctx_target_branch_fmt, name),
+            Self::Commit { short_oid, .. } => fmt1(i18n::s().ctx_target_commit_fmt, short_oid),
         }
     }
 }
@@ -956,9 +957,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-branch-checkout",
                     if is_remote {
-                        "检出 (Checkout)..."
+                        i18n::s().ctx_checkout
                     } else {
-                        "检出分支 (Checkout)..."
+                        i18n::s().ctx_checkout_branch
                     },
                     None,
                     is_head,
@@ -982,7 +983,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-compare-head",
-                        format!("与当前分支 '{current_label}' 对比差异"),
+                        fmt1(i18n::s().ctx_compare_with_branch_fmt, &current_label),
                         None,
                         false,
                         false,
@@ -1012,7 +1013,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-ff",
-                        format!("快进到 '{upstream_ref}'"),
+                        fmt1(i18n::s().ctx_fast_forward_fmt, &upstream_ref),
                         None,
                         false,
                         false,
@@ -1037,9 +1038,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-branch-pull",
                     if is_remote {
-                        format!("拉取到 '{current_label}'...")
+                        fmt1(i18n::s().ctx_pull_into_fmt, &current_label)
                     } else {
-                        format!("拉取 '{upstream_ref}'...")
+                        fmt1(i18n::s().ctx_pull_ref_fmt, &upstream_ref)
                     },
                     if is_remote { Some("Ctrl+Shift+L") } else { None },
                     false,
@@ -1073,7 +1074,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-push",
-                        format!("推送到 '{remote_name}'..."),
+                        fmt1(i18n::s().ctx_push_to_remote_fmt, &remote_name),
                         None,
                         false,
                         false,
@@ -1103,7 +1104,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-merge",
-                    format!("合并到 '{current_label}'..."),
+                    fmt1(i18n::s().ctx_merge_into_fmt, &current_label),
                     None,
                     is_head || same_as_head,
                     false,
@@ -1121,7 +1122,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-rebase",
-                    format!("将 '{current_label}' 变基到 '{branch_name}'..."),
+                    fmt2(i18n::s().ctx_rebase_onto_fmt, &current_label, &branch_name),
                     None,
                     is_head || same_as_head,
                     false,
@@ -1144,7 +1145,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-interactive-rebase",
-                    format!("将 '{current_label}' 交互式变基到 '{branch_name}'..."),
+                    fmt2(i18n::s().ctx_interactive_rebase_onto_fmt, &current_label, &branch_name),
                     None,
                     is_head || same_as_head,
                     false,
@@ -1171,7 +1172,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-new",
-                    "新建分支...",
+                    i18n::s().ctx_new_branch_dots,
                     Some("Ctrl+Shift+B"),
                     false,
                     false,
@@ -1181,7 +1182,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewBranch {
                                     start_point: Some(bn7.clone()),
-                                    base_label: format!("基于分支 {bn7} 创建新分支"),
+                                    base_label: fmt1(i18n::s().ctx_new_branch_from_branch_fmt, &bn7),
                                 },
                                 "",
                                 &mi7,
@@ -1199,7 +1200,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-tag",
-                    "新建标签...",
+                    i18n::s().ctx_new_tag_dots,
                     Some("Ctrl+Shift+G"),
                     false,
                     false,
@@ -1209,7 +1210,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewTag {
                                     target: Some(bn8.clone()),
-                                    base_label: format!("在分支 {bn8} 上创建标签"),
+                                    base_label: fmt1(i18n::s().ctx_new_tag_on_branch_fmt, &bn8),
                                 },
                                 "",
                                 &mi8,
@@ -1230,7 +1231,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-rename",
-                        "重命名...",
+                        i18n::s().ctx_rename_dots,
                         Some("F2"),
                         false,
                         false,
@@ -1257,7 +1258,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-delete",
-                        "删除分支...",
+                        i18n::s().ctx_delete_branch_dots,
                         Some("Delete"),
                         is_head,
                         true,
@@ -1286,7 +1287,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-branch-delete-remote",
-                        "删除远端分支...",
+                        i18n::s().ctx_delete_remote_branch_dots,
                         Some("Delete"),
                         false,
                         true,
@@ -1315,7 +1316,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-branch-copy",
-                    "复制分支名",
+                    i18n::s().ctx_copy_branch_name,
                     Some("Ctrl+C"),
                     false,
                     false,
@@ -1326,7 +1327,7 @@ pub fn render_context_menu_overlay(
                         r11.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制分支名：{bn11}"),
+                                fmt1(i18n::s().ctx_copied_branch_name_fmt, &bn11),
                                 cx,
                             );
                         });
@@ -1356,7 +1357,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-pin-compare",
-                    format!("设为对比基准 ({short_oid})"),
+                    fmt1(i18n::s().ctx_pin_compare_base_fmt, &short_oid),
                     None,
                     false,
                     false,
@@ -1385,7 +1386,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-commit-compare-pinned",
-                            format!("与基准 {pin_label} 对比差异"),
+                            fmt1(i18n::s().ctx_compare_with_base_fmt, &pin_label),
                             None,
                             false,
                             false,
@@ -1417,7 +1418,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-compare-head",
-                    format!("与当前 {current_label} 对比差异"),
+                    fmt1(i18n::s().ctx_compare_with_cur_fmt, &current_label),
                     None,
                     false,
                     false,
@@ -1449,7 +1450,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-new-branch",
-                    "新建分支...",
+                    i18n::s().ctx_new_branch_dots,
                     Some("Ctrl+Shift+B"),
                     false,
                     false,
@@ -1459,7 +1460,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewBranch {
                                     start_point: Some(oid1.clone()),
-                                    base_label: format!("基于提交 {short1} 创建新分支"),
+                                    base_label: fmt1(i18n::s().ctx_new_branch_from_commit_fmt, &short1),
                                 },
                                 "",
                                 &mi1,
@@ -1482,7 +1483,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-new-tag",
-                    "新建标签...",
+                    i18n::s().ctx_new_tag_dots,
                     Some("Ctrl+Shift+G"),
                     false,
                     false,
@@ -1492,7 +1493,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewTag {
                                     target: Some(oid2.clone()),
-                                    base_label: format!("在提交 {short2} 上创建标签"),
+                                    base_label: fmt1(i18n::s().ctx_new_tag_on_commit_fmt, &short2),
                                 },
                                 "",
                                 &mi2,
@@ -1517,7 +1518,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-reset",
-                    format!("重置 '{current_label}' 到此处 (Mixed)..."),
+                    fmt1(i18n::s().ctx_reset_mixed_here_fmt, &current_label),
                     None,
                     false,
                     true,
@@ -1549,7 +1550,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-interactive-rebase",
-                    format!("交互式变基 (Interactive Rebase，含 {short_oid})..."),
+                    fmt1(i18n::s().ctx_interactive_rebase_commit_fmt, &short_oid),
                     None,
                     false,
                     false,
@@ -1565,9 +1566,9 @@ pub fn render_context_menu_overlay(
                             (r.repo_path.clone(), parent)
                         };
                         let onto_label = if first_parent.is_some() {
-                            format!("{short3i}^ (含 {short3i})")
+                            fmt1(i18n::s().ctx_rebase_onto_parent_fmt, &short3i)
                         } else {
-                            format!("根提交 (含 {short3i})")
+                            fmt1(i18n::s().ctx_rebase_onto_root_fmt, &short3i)
                         };
                         open_interactive_rebase_dialog(
                             o3i.clone(),
@@ -1587,7 +1588,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-checkout",
-                    "检出此提交 (Detached HEAD)",
+                    i18n::s().ctx_checkout_commit_detached,
                     None,
                     false,
                     false,
@@ -1605,7 +1606,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-cherry-pick",
-                    "遴选此提交 (Cherry-pick)",
+                    i18n::s().ctx_cherry_pick_commit,
                     None,
                     false,
                     false,
@@ -1623,7 +1624,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-revert",
-                    "撤销此提交 (Revert)",
+                    i18n::s().ctx_revert_commit,
                     None,
                     false,
                     false,
@@ -1648,7 +1649,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-copy-sha",
-                    "复制 Commit SHA",
+                    i18n::s().ctx_copy_commit_sha,
                     Some("Ctrl+C"),
                     false,
                     false,
@@ -1659,7 +1660,7 @@ pub fn render_context_menu_overlay(
                         r7.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制 SHA：{short7}"),
+                                fmt1(i18n::s().diff_copied_sha_fmt, &short7),
                                 cx,
                             );
                         });
@@ -1680,7 +1681,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-commit-copy-info",
-                    "复制提交信息",
+                    i18n::s().diff_copy_commit_msg,
                     Some("Ctrl+Shift+C"),
                     false,
                     false,
@@ -1691,7 +1692,7 @@ pub fn render_context_menu_overlay(
                         r8.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                "✓ 已复制完整提交信息到剪贴板",
+                                i18n::s().ctx_copied_commit_msg_clipboard,
                                 cx,
                             );
                         });
@@ -1706,7 +1707,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-commit-open-browser",
-                        "在浏览器中打开提交",
+                        i18n::s().ctx_open_commit_in_browser,
                         None,
                         false,
                         false,
@@ -1724,7 +1725,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-commit-copy-link",
-                        "复制提交链接",
+                        i18n::s().ctx_copy_commit_link,
                         None,
                         false,
                         false,
@@ -1735,7 +1736,7 @@ pub fn render_context_menu_overlay(
                             r_link.update(cx, |r, cx| {
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    "✓ 已复制提交链接到剪贴板",
+                                    i18n::s().diff_copied_link,
                                     cx,
                                 );
                             });
@@ -1754,7 +1755,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-hdr-new-branch",
-                    "新建分支...",
+                    i18n::s().ctx_new_branch_dots,
                     Some("Ctrl+Shift+B"),
                     false,
                     false,
@@ -1764,7 +1765,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewBranch {
                                     start_point: None,
-                                    base_label: "基于当前 HEAD 创建新分支".to_string(),
+                                    base_label: i18n::s().toolbar_new_branch_base.to_string(),
                                 },
                                 "",
                                 &mi1,
@@ -1783,13 +1784,13 @@ pub fn render_context_menu_overlay(
                     .py(px(3.0))
                     .text_size(px(11.5))
                     .text_color(theme.muted_foreground)
-                    .child("分支排序方式：")
+                    .child(i18n::s().ctx_sort_branches_label)
                     .into_any_element(),
             );
             for (id, label, ord) in [
-                ("ctx-bsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
-                ("ctx-bsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
-                ("ctx-bsort-recent", "按最近提交", SortOrder::Recent),
+                ("ctx-bsort-asc", i18n::s().ctx_sort_alpha_asc, SortOrder::AlphaAsc),
+                ("ctx-bsort-desc", i18n::s().ctx_sort_alpha_desc, SortOrder::AlphaDesc),
+                ("ctx-bsort-recent", i18n::s().ctx_sort_recent, SortOrder::Recent),
             ] {
                 let (r, o) = (repo.clone(), overlay.clone());
                 let prefix = if current_sort == ord { "✓ " } else { "   " };
@@ -1807,7 +1808,7 @@ pub fn render_context_menu_overlay(
                                 r.set_branch_sort(ord, cx);
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 分支已切换为「{label}」"),
+                                    fmt1(i18n::s().ctx_sorted_branches_fmt, label),
                                     cx,
                                 );
                             });
@@ -1829,7 +1830,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-hdr-add-remote",
-                    "添加远程仓库...",
+                    i18n::s().ctx_add_remote_dots,
                     None,
                     false,
                     false,
@@ -1852,7 +1853,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-hdr-fetch-all",
-                    "抓取全部远端 (Fetch All)",
+                    i18n::s().ctx_fetch_all_remotes,
                     None,
                     false,
                     false,
@@ -1871,13 +1872,13 @@ pub fn render_context_menu_overlay(
                     .py(px(3.0))
                     .text_size(px(11.5))
                     .text_color(theme.muted_foreground)
-                    .child("分支排序方式：")
+                    .child(i18n::s().ctx_sort_branches_label)
                     .into_any_element(),
             );
             for (id, label, ord) in [
-                ("ctx-rsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
-                ("ctx-rsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
-                ("ctx-rsort-recent", "按最近提交", SortOrder::Recent),
+                ("ctx-rsort-asc", i18n::s().ctx_sort_alpha_asc, SortOrder::AlphaAsc),
+                ("ctx-rsort-desc", i18n::s().ctx_sort_alpha_desc, SortOrder::AlphaDesc),
+                ("ctx-rsort-recent", i18n::s().ctx_sort_recent, SortOrder::Recent),
             ] {
                 let (r, o) = (repo.clone(), overlay.clone());
                 let prefix = if current_sort == ord { "✓ " } else { "   " };
@@ -1895,7 +1896,7 @@ pub fn render_context_menu_overlay(
                                 r.set_branch_sort(ord, cx);
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 分支已切换为「{label}」"),
+                                    fmt1(i18n::s().ctx_sorted_branches_fmt, label),
                                     cx,
                                 );
                             });
@@ -1922,7 +1923,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-remote-fetch",
-                    format!("抓取 '{remote_name}'..."),
+                    fmt1(i18n::s().ctx_fetch_remote_fmt, &remote_name),
                     Some("Ctrl+Shift+F"),
                     false,
                     false,
@@ -1954,7 +1955,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-remote-edit",
-                    format!("编辑 '{remote_name}'..."),
+                    fmt1(i18n::s().ctx_edit_remote_fmt, &remote_name),
                     None,
                     false,
                     false,
@@ -1978,7 +1979,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-remote-delete",
-                    format!("删除 '{remote_name}'..."),
+                    fmt1(i18n::s().ctx_delete_remote_fmt, &remote_name),
                     None,
                     false,
                     true,
@@ -2002,7 +2003,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-remote-open-browser",
-                        "在浏览器中查看",
+                        i18n::s().ctx_view_in_browser,
                         None,
                         false,
                         false,
@@ -2024,7 +2025,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-remote-add-new",
-                    "添加远程仓库...",
+                    i18n::s().ctx_add_remote_dots,
                     None,
                     false,
                     false,
@@ -2048,7 +2049,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-remote-copy-url",
-                    "复制远程地址",
+                    i18n::s().ctx_copy_remote_url,
                     None,
                     url.trim().is_empty(),
                     false,
@@ -2059,7 +2060,7 @@ pub fn render_context_menu_overlay(
                         r6.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制远程地址：{url6}"),
+                                fmt1(i18n::s().ctx_copied_remote_url_fmt, &url6),
                                 cx,
                             );
                         });
@@ -2077,7 +2078,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-hdr-new-tag",
-                    "新建标签...",
+                    i18n::s().ctx_new_tag_dots,
                     Some("Ctrl+Shift+G"),
                     false,
                     false,
@@ -2087,7 +2088,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewTag {
                                     target: None,
-                                    base_label: "在当前 HEAD 上创建标签".to_string(),
+                                    base_label: i18n::s().ctx_new_tag_on_head.to_string(),
                                 },
                                 "",
                                 &mi1,
@@ -2106,13 +2107,13 @@ pub fn render_context_menu_overlay(
                     .py(px(3.0))
                     .text_size(px(11.5))
                     .text_color(theme.muted_foreground)
-                    .child("标签排序方式：")
+                    .child(i18n::s().ctx_sort_tags_label)
                     .into_any_element(),
             );
             for (id, label, ord) in [
-                ("ctx-tsort-asc", "按字母升序 (A-Z)", SortOrder::AlphaAsc),
-                ("ctx-tsort-desc", "按字母降序 (Z-A)", SortOrder::AlphaDesc),
-                ("ctx-tsort-recent", "按最近提交", SortOrder::Recent),
+                ("ctx-tsort-asc", i18n::s().ctx_sort_alpha_asc, SortOrder::AlphaAsc),
+                ("ctx-tsort-desc", i18n::s().ctx_sort_alpha_desc, SortOrder::AlphaDesc),
+                ("ctx-tsort-recent", i18n::s().ctx_sort_recent, SortOrder::Recent),
             ] {
                 let (r, o) = (repo.clone(), overlay.clone());
                 let prefix = if current_sort == ord { "✓ " } else { "   " };
@@ -2130,7 +2131,7 @@ pub fn render_context_menu_overlay(
                                 r.set_tag_sort(ord, cx);
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 标签已切换为「{label}」"),
+                                    fmt1(i18n::s().ctx_sorted_tags_fmt, label),
                                     cx,
                                 );
                             });
@@ -2151,7 +2152,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tag-checkout",
-                    "检出此标签 (Detached HEAD)",
+                    i18n::s().ctx_checkout_tag_detached,
                     None,
                     false,
                     false,
@@ -2167,7 +2168,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tag-new-branch",
-                    "基于此标签新建分支...",
+                    i18n::s().ctx_new_branch_from_tag_dots,
                     None,
                     false,
                     false,
@@ -2177,7 +2178,7 @@ pub fn render_context_menu_overlay(
                             s.open_modal(
                                 InputModalKind::NewBranch {
                                     start_point: Some(tn2.clone()),
-                                    base_label: format!("基于标签 {tn2} 创建新分支"),
+                                    base_label: fmt1(i18n::s().ctx_new_branch_from_tag_fmt, &tn2),
                                 },
                                 "",
                                 &mi2,
@@ -2193,7 +2194,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tag-push",
-                    "推送标签到 'origin'",
+                    i18n::s().ctx_push_tag_origin,
                     None,
                     false,
                     false,
@@ -2212,7 +2213,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tag-delete",
-                    "删除本地标签...",
+                    i18n::s().ctx_delete_local_tag_dots,
                     Some("Delete"),
                     false,
                     true,
@@ -2234,7 +2235,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tag-copy",
-                    "复制标签名",
+                    i18n::s().ctx_copy_tag_name,
                     Some("Ctrl+C"),
                     false,
                     false,
@@ -2245,7 +2246,7 @@ pub fn render_context_menu_overlay(
                         r5.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制标签名：{tn5}"),
+                                fmt1(i18n::s().ctx_copied_tag_name_fmt, &tn5),
                                 cx,
                             );
                         });
@@ -2261,7 +2262,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-open-editor",
-                    "打开三方合并编辑器",
+                    i18n::s().ctx_open_3way_editor,
                     None,
                     false,
                     false,
@@ -2279,7 +2280,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-ours",
-                    "采用当前分支 (Ours) 并暂存",
+                    i18n::s().ctx_use_ours_and_stage,
                     None,
                     false,
                     false,
@@ -2296,7 +2297,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-theirs",
-                    "采用传入分支 (Theirs) 并暂存",
+                    i18n::s().ctx_use_theirs_and_stage,
                     None,
                     false,
                     false,
@@ -2315,7 +2316,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-delete",
-                    "删除冲突文件并暂存",
+                    i18n::s().ctx_delete_conflict_and_stage,
                     None,
                     false,
                     true,
@@ -2333,7 +2334,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-open-default",
-                    "用默认程序打开",
+                    i18n::s().ctx_open_default_app,
                     None,
                     false,
                     false,
@@ -2352,7 +2353,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-conflict-explorer",
-                    "在文件资源管理器中显示",
+                    i18n::s().ctx_reveal_in_file_explorer,
                     None,
                     false,
                     false,
@@ -2382,7 +2383,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-open",
-                    "打开文件",
+                    i18n::s().ctx_open_file,
                     None,
                     false,
                     false,
@@ -2400,7 +2401,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-explorer",
-                    "在文件资源管理器中显示",
+                    i18n::s().ctx_reveal_in_file_explorer,
                     None,
                     false,
                     false,
@@ -2420,7 +2421,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-history",
-                    "查看文件历史 (History)...",
+                    i18n::s().ctx_view_file_history_dots,
                     None,
                     false,
                     false,
@@ -2445,7 +2446,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-blame",
-                    "逐行追溯 (Blame)...",
+                    i18n::s().ctx_view_blame_dots,
                     None,
                     false,
                     false,
@@ -2470,7 +2471,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-cf-tree",
-                        "在文件树中显示",
+                        i18n::s().ctx_show_in_file_tree,
                         None,
                         false,
                         false,
@@ -2491,7 +2492,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-copy-rel",
-                    "复制相对路径",
+                    i18n::s().ctx_copy_rel_path,
                     None,
                     false,
                     false,
@@ -2502,7 +2503,7 @@ pub fn render_context_menu_overlay(
                         r_cp.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制路径：{p_cp}"),
+                                fmt1(i18n::s().feedback_copied_path_fmt, &p_cp),
                                 cx,
                             );
                         });
@@ -2520,7 +2521,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-cf-copy-full",
-                    "复制完整路径",
+                    i18n::s().ctx_copy_full_path,
                     None,
                     false,
                     false,
@@ -2531,7 +2532,7 @@ pub fn render_context_menu_overlay(
                         r_cf.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制完整路径：{full_path}"),
+                                fmt1(i18n::s().ctx_copied_full_path_fmt, &full_path),
                                 cx,
                             );
                         });
@@ -2553,9 +2554,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-cf-copy-content",
                     if is_deleted {
-                        "复制删除前文件内容"
+                        i18n::s().ctx_copy_deleted_file_content
                     } else {
-                        "复制文件内容"
+                        i18n::s().ctx_copy_file_content
                     },
                     None,
                     false,
@@ -2583,9 +2584,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-cf-save-as",
                     if is_deleted {
-                        "另存删除前版本..."
+                        i18n::s().ctx_save_deleted_as_dots
                     } else {
-                        "另存为..."
+                        i18n::s().ctx_save_as_dots
                     },
                     None,
                     false,
@@ -2636,7 +2637,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-open-default",
-                        "用默认程序打开",
+                        i18n::s().ctx_open_default_app,
                         None,
                         false,
                         false,
@@ -2657,7 +2658,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-explorer",
-                    "在文件资源管理器中显示",
+                    i18n::s().ctx_reveal_in_file_explorer,
                     None,
                     false,
                     false,
@@ -2675,7 +2676,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-file-history",
-                        "查看文件历史",
+                        i18n::s().ctx_view_file_history,
                         None,
                         false,
                         false,
@@ -2698,7 +2699,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-file-blame",
-                        "查看 Git Blame",
+                        i18n::s().ctx_view_git_blame,
                         None,
                         false,
                         false,
@@ -2730,30 +2731,30 @@ pub fn render_context_menu_overlay(
             );
             let stg_label = if staged {
                 if is_dir {
-                    format!("取消暂存此文件夹 ({file_count} 个文件)")
+                    fmt1(i18n::s().ctx_unstage_folder_fmt, file_count)
                 } else {
-                    "取消暂存".to_string()
+                    i18n::s().diff_hunk_unstage.to_string()
                 }
             } else if is_dir {
-                format!("暂存此文件夹 ({file_count} 个文件)")
+                fmt1(i18n::s().ctx_stage_folder_fmt, file_count)
             } else {
-                "暂存".to_string()
+                i18n::s().ctx_stage_short.to_string()
             };
             list.push(
                 menu_item(
                     "ctx-wt-toggle-stage",
                     stg_label,
-                    Some("双击"),
+                    Some(i18n::s().ctx_dblclick_shortcut),
                     target_paths.is_empty(),
                     false,
                     theme,
                     move |_, _, cx| {
                         o_stg.update(cx, |s, cx| s.close_menu(cx));
                         if staged {
-                            let lbl = format!("取消暂存 {rp_stg}");
+                            let lbl = fmt1(i18n::s().changes_unstage_file_fmt, &rp_stg);
                             r_stg.update(cx, |r, cx| r.run_unstage_paths(paths_stg.clone(), lbl, cx));
                         } else {
-                            let lbl = format!("暂存 {rp_stg}");
+                            let lbl = fmt1(i18n::s().changes_stage_file_fmt, &rp_stg);
                             r_stg.update(cx, |r, cx| r.run_stage_paths(paths_stg.clone(), lbl, cx));
                         }
                     },
@@ -2766,9 +2767,9 @@ pub fn render_context_menu_overlay(
                 let (o_dis, items_dis, rp_dis) =
                     (overlay.clone(), target_items.clone(), rel_path.clone());
                 let dis_label = if is_dir {
-                    format!("丢弃此文件夹更改 ({file_count} 个文件)...")
+                    fmt1(i18n::s().ctx_discard_folder_fmt, file_count)
                 } else {
-                    "丢弃更改...".to_string()
+                    i18n::s().ctx_discard_changes_dots.to_string()
                 };
                 list.push(
                     menu_item(
@@ -2810,7 +2811,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-stage-all",
-                    if staged { "全部取消暂存" } else { "全部暂存" },
+                    if staged { i18n::s().ctx_unstage_all_full } else { i18n::s().changes_stage_all },
                     None,
                     false,
                     false,
@@ -2840,9 +2841,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-wt-ignore-exact",
                     if is_dir {
-                        format!("忽略文件夹「{leaf_name}/」(.gitignore)")
+                        fmt1(i18n::s().ctx_ignore_folder_fmt, &leaf_name)
                     } else {
-                        format!("忽略文件「{leaf_name}」(.gitignore)")
+                        fmt1(i18n::s().ctx_ignore_file_fmt, &leaf_name)
                     },
                     None,
                     false,
@@ -2865,7 +2866,7 @@ pub fn render_context_menu_overlay(
                         list.push(
                             menu_item(
                                 "ctx-wt-ignore-ext",
-                                format!("忽略所有 {ext_pat} 文件 (.gitignore)"),
+                                fmt1(i18n::s().ctx_ignore_ext_fmt, &ext_pat),
                                 None,
                                 false,
                                 false,
@@ -2895,14 +2896,14 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-stash",
-                    format!("储藏 {file_count} 个文件 (Stash)..."),
+                    fmt1(i18n::s().ctx_stash_files_fmt, file_count),
                     None,
                     target_paths.is_empty(),
                     false,
                     theme,
                     move |_, _, cx| {
                         o_stash.update(cx, |s, cx| s.close_menu(cx));
-                        let lbl = format!("储藏 {rp_stash} ({file_count} 个文件)");
+                        let lbl = fmt2(i18n::s().ctx_stash_folder_lbl_fmt, &rp_stash, file_count);
                         r_stash.update(cx, |r, cx| r.run_stash_paths(paths_stash.clone(), lbl, cx));
                     },
                 )
@@ -2916,7 +2917,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-copy-rel",
-                    "复制相对路径",
+                    i18n::s().ctx_copy_rel_path,
                     Some("Ctrl+C"),
                     false,
                     false,
@@ -2927,7 +2928,7 @@ pub fn render_context_menu_overlay(
                         r_cp1.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制路径：{rp_cp1}"),
+                                fmt1(i18n::s().feedback_copied_path_fmt, &rp_cp1),
                                 cx,
                             );
                         });
@@ -2945,7 +2946,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-copy-full",
-                    "复制完整路径",
+                    i18n::s().ctx_copy_full_path,
                     Some("Ctrl+Shift+C"),
                     false,
                     false,
@@ -2956,7 +2957,7 @@ pub fn render_context_menu_overlay(
                         r_cp2.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制完整路径：{full_cp2}"),
+                                fmt1(i18n::s().ctx_copied_full_path_fmt, &full_cp2),
                                 cx,
                             );
                         });
@@ -2974,7 +2975,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-hdr-new",
-                    "保存储藏 (Save Stash)...",
+                    i18n::s().ctx_save_stash_dots,
                     None,
                     false,
                     false,
@@ -2993,7 +2994,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-stash-hdr-clear",
-                        format!("清空全部储藏 ({stash_count} 条)..."),
+                        fmt1(i18n::s().ctx_clear_all_stashes_fmt, stash_count),
                         None,
                         false,
                         true,
@@ -3023,7 +3024,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-apply",
-                    "应用 (Apply)",
+                    i18n::s().stash_apply_btn,
                     None,
                     false,
                     false,
@@ -3039,7 +3040,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-pop",
-                    "弹出 (Pop)",
+                    i18n::s().stash_pop_btn,
                     None,
                     false,
                     false,
@@ -3060,7 +3061,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-rename",
-                    "重命名...",
+                    i18n::s().ctx_rename_dots,
                     None,
                     false,
                     false,
@@ -3086,7 +3087,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-save-patch",
-                    "另存为补丁...",
+                    i18n::s().ctx_save_as_patch_dots,
                     None,
                     false,
                     false,
@@ -3114,7 +3115,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-stash-drop",
-                    "删除...",
+                    i18n::s().ctx_delete_dots,
                     Some("Delete"),
                     false,
                     true,
@@ -3142,7 +3143,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-hdr-update-all",
-                    "初始化并更新全部子模块 (Recursive)",
+                    i18n::s().ctx_submod_init_update_all,
                     None,
                     false,
                     false,
@@ -3158,7 +3159,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-hdr-sync",
-                    "同步子模块配置 (Sync)",
+                    i18n::s().ctx_submod_sync,
                     None,
                     false,
                     false,
@@ -3175,7 +3176,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-hdr-add",
-                    "添加子模块...",
+                    i18n::s().ctx_submod_add_dots,
                     None,
                     false,
                     false,
@@ -3205,8 +3206,8 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-open-tab",
-                    format!("在新标签页中打开「{name}」"),
-                    Some("双击"),
+                    fmt1(i18n::s().ctx_open_in_new_tab_fmt, &name),
+                    Some(i18n::s().ctx_dblclick_shortcut),
                     !initialized,
                     false,
                     theme,
@@ -3223,7 +3224,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-update",
-                    "初始化并更新此子模块",
+                    i18n::s().ctx_submod_init_update_one,
                     None,
                     false,
                     false,
@@ -3240,7 +3241,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-sm-explorer",
-                    "在文件资源管理器中显示",
+                    i18n::s().ctx_reveal_in_file_explorer,
                     None,
                     false,
                     false,
@@ -3257,7 +3258,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-sm-copy-url",
-                        "复制子模块地址",
+                        i18n::s().ctx_copy_submod_url,
                         None,
                         false,
                         false,
@@ -3268,7 +3269,7 @@ pub fn render_context_menu_overlay(
                             r_url.update(cx, |r, cx| {
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 已复制地址：{u}"),
+                                    fmt1(i18n::s().ctx_copied_url_fmt, &u),
                                     cx,
                                 );
                             });
@@ -3298,7 +3299,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-blame-jump",
-                        format!("跳转到提交 {short_oid}"),
+                        fmt1(i18n::s().ctx_jump_to_commit_fmt, &short_oid),
                         None,
                         false,
                         false,
@@ -3316,7 +3317,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-blame-prev",
-                            format!("穿透到此提交之前（Blame {prev_short}）"),
+                            fmt1(i18n::s().ctx_blame_parent_fmt, &prev_short),
                             None,
                             false,
                             false,
@@ -3350,7 +3351,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-blame-copy-sha",
-                        "复制完整 SHA",
+                        i18n::s().ctx_copy_full_sha,
                         None,
                         false,
                         false,
@@ -3361,7 +3362,7 @@ pub fn render_context_menu_overlay(
                             r_sha.update(cx, |r, cx| {
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 已复制 SHA：{short_cp}"),
+                                    fmt1(i18n::s().diff_copied_sha_fmt, &short_cp),
                                     cx,
                                 );
                             });
@@ -3376,7 +3377,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-blame-copy-author",
-                        format!("复制作者（{author}）"),
+                        fmt1(i18n::s().ctx_copy_author_fmt, &author),
                         None,
                         false,
                         false,
@@ -3387,7 +3388,7 @@ pub fn render_context_menu_overlay(
                             r_au.update(cx, |r, cx| {
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 已复制作者：{au_cp}"),
+                                    fmt1(i18n::s().ctx_copied_author_fmt, &au_cp),
                                     cx,
                                 );
                             });
@@ -3402,7 +3403,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-blame-copy-date",
-                        format!("复制日期（{date}）"),
+                        fmt1(i18n::s().ctx_copy_date_fmt, &date),
                         None,
                         false,
                         false,
@@ -3413,7 +3414,7 @@ pub fn render_context_menu_overlay(
                             r_dt.update(cx, |r, cx| {
                                 r.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 已复制日期：{dt_cp}"),
+                                    fmt1(i18n::s().ctx_copied_date_fmt, &dt_cp),
                                     cx,
                                 );
                             });
@@ -3428,7 +3429,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-blame-copy-line",
-                    "复制该行完整信息",
+                    i18n::s().ctx_copy_blame_line,
                     None,
                     false,
                     false,
@@ -3439,7 +3440,7 @@ pub fn render_context_menu_overlay(
                         r_all.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制第 {lineno} 行 Blame 信息"),
+                                fmt1(i18n::s().ctx_copied_blame_line_fmt, lineno),
                                 cx,
                             );
                         });
@@ -3463,15 +3464,15 @@ pub fn render_context_menu_overlay(
                 (s.tab_position, !s.recently_closed_repos.is_empty())
             };
             let close_after_label = match tab_pos {
-                TabPosition::Top => "关闭右侧标签页",
-                TabPosition::Left => "关闭下方标签页",
+                TabPosition::Top => i18n::s().ctx_close_tabs_right,
+                TabPosition::Left => i18n::s().ctx_close_tabs_below,
             };
 
             let (app_c, o_c) = (app_state.clone(), overlay.clone());
             list.push(
                 menu_item(
                     "ctx-tab-close",
-                    format!("关闭「{repo_name}」"),
+                    fmt1(i18n::s().ctx_close_repo_fmt, &repo_name),
                     Some("Ctrl+W"),
                     false,
                     false,
@@ -3488,7 +3489,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tab-close-others",
-                    "关闭其他标签页",
+                    i18n::s().ctx_close_other_tabs,
                     None,
                     total_count <= 1,
                     false,
@@ -3522,7 +3523,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tab-close-all",
-                    "关闭全部标签页",
+                    i18n::s().ctx_close_all_tabs,
                     None,
                     false,
                     true,
@@ -3541,7 +3542,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tab-copy-path",
-                    "复制仓库路径",
+                    i18n::s().ctx_copy_repo_path,
                     None,
                     false,
                     false,
@@ -3553,7 +3554,7 @@ pub fn render_context_menu_overlay(
                         r_cp.update(cx, |r, cx| {
                             r.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制路径：{path_text}"),
+                                fmt1(i18n::s().feedback_copied_path_fmt, &path_text),
                                 cx,
                             );
                         });
@@ -3566,7 +3567,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-tab-open-explorer",
-                    "在文件资源管理器中打开",
+                    i18n::s().ctx_open_in_file_explorer,
                     None,
                     false,
                     false,
@@ -3596,7 +3597,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-tab-reopen-closed",
-                        "重新打开最近关闭的仓库",
+                        i18n::s().palette_reopen_closed,
                         Some("Ctrl+Shift+T"),
                         false,
                         false,
@@ -3631,14 +3632,14 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-multi-stage",
-                        format!("暂存选中的 {cnt} 个未暂存文件"),
+                        fmt1(i18n::s().ctx_stage_selected_fmt, cnt),
                         None,
                         is_busy,
                         false,
                         theme,
                         move |_, _, cx| {
                             o.update(cx, |s, cx| s.close_menu(cx));
-                            let lbl = format!("批量暂存 {cnt} 个文件");
+                            let lbl = fmt1(i18n::s().changes_batch_stage_fmt, cnt);
                             r.update(cx, |s, cx| s.run_stage_paths(paths.clone(), lbl, cx));
                         },
                     )
@@ -3653,14 +3654,14 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-multi-unstage",
-                        format!("取消暂存选中的 {cnt} 个已暂存文件"),
+                        fmt1(i18n::s().ctx_unstage_selected_fmt, cnt),
                         None,
                         is_busy,
                         false,
                         theme,
                         move |_, _, cx| {
                             o.update(cx, |s, cx| s.close_menu(cx));
-                            let lbl = format!("批量取消暂存 {cnt} 个文件");
+                            let lbl = fmt1(i18n::s().changes_batch_unstage_fmt, cnt);
                             r.update(cx, |s, cx| s.run_unstage_paths(paths.clone(), lbl, cx));
                         },
                     )
@@ -3675,14 +3676,14 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-multi-stash",
-                        format!("储藏选中的 {cnt} 个文件"),
+                        fmt1(i18n::s().changes_stash_selected_fmt, cnt),
                         None,
                         is_busy,
                         false,
                         theme,
                         move |_, _, cx| {
                             o.update(cx, |s, cx| s.close_menu(cx));
-                            let lbl = format!("储藏选中的 {cnt} 个文件");
+                            let lbl = fmt1(i18n::s().changes_stash_selected_fmt, cnt);
                             r.update(cx, |s, cx| s.run_stash_paths(paths.clone(), lbl, cx));
                         },
                     )
@@ -3697,7 +3698,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-multi-discard",
-                        format!("丢弃选中的 {cnt} 个未暂存文件…"),
+                        fmt1(i18n::s().ctx_discard_selected_dots_fmt, cnt),
                         None,
                         is_busy,
                         true,
@@ -3706,7 +3707,7 @@ pub fn render_context_menu_overlay(
                             o.update(cx, |s, cx| {
                                 s.open_confirm(
                                     ConfirmModalKind::DiscardPaths {
-                                        label: format!("选中的 {cnt} 个文件"),
+                                        label: fmt1(i18n::s().changes_discard_selected_fmt, cnt),
                                         items: items.clone(),
                                     },
                                     cx,
@@ -3726,7 +3727,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-multi-copy-paths",
-                        format!("复制选中的 {cnt} 个文件路径"),
+                        fmt1(i18n::s().ctx_copy_selected_paths_fmt, cnt),
                         None,
                         false,
                         false,
@@ -3737,7 +3738,7 @@ pub fn render_context_menu_overlay(
                             r.update(cx, |s, cx| {
                                 s.show_feedback(
                                     StatusBannerKind::Success,
-                                    format!("✓ 已复制 {cnt} 个文件路径"),
+                                    fmt1(i18n::s().ctx_copied_selected_paths_fmt, cnt),
                                     cx,
                                 );
                             });
@@ -3751,7 +3752,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-multi-clear",
-                    format!("取消多选（当前已选 {total} 项）"),
+                    fmt1(i18n::s().ctx_clear_multi_select_fmt, total),
                     Some("Esc"),
                     false,
                     false,
@@ -3782,7 +3783,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-mc-compare",
-                        "对比这 2 个提交的差异",
+                        i18n::s().ctx_compare_two_commits,
                         None,
                         false,
                         false,
@@ -3803,7 +3804,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-mc-cherry-pick",
-                    format!("批量 Cherry-pick（{count} 个提交，按从旧到新）"),
+                    fmt1(i18n::s().ctx_batch_cherry_pick_menu_fmt, count),
                     None,
                     is_busy,
                     false,
@@ -3822,7 +3823,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-mc-revert",
-                    format!("批量 Revert 撤销（{count} 个提交，按从新到旧）"),
+                    fmt1(i18n::s().ctx_batch_revert_menu_fmt, count),
                     None,
                     is_busy,
                     false,
@@ -3843,7 +3844,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-mc-copy-shas",
-                    format!("复制 {count} 个提交短 SHA"),
+                    fmt1(i18n::s().ctx_copy_n_short_shas_fmt, count),
                     None,
                     false,
                     false,
@@ -3854,7 +3855,7 @@ pub fn render_context_menu_overlay(
                         r_sha.update(cx, |s, cx| {
                             s.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制 {count} 个提交 SHA"),
+                                fmt1(i18n::s().graph_copied_shas_fmt, count),
                                 cx,
                             );
                         });
@@ -3874,7 +3875,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-mc-copy-summaries",
-                    format!("复制 {count} 个提交摘要"),
+                    fmt1(i18n::s().ctx_copy_n_summaries_fmt, count),
                     None,
                     false,
                     false,
@@ -3885,7 +3886,7 @@ pub fn render_context_menu_overlay(
                         r_sum.update(cx, |s, cx| {
                             s.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("✓ 已复制 {count} 个提交摘要"),
+                                fmt1(i18n::s().ctx_copied_n_summaries_fmt, count),
                                 cx,
                             );
                         });
@@ -3899,7 +3900,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-mc-clear",
-                    "取消多选",
+                    i18n::s().graph_clear_selection,
                     Some("Esc"),
                     false,
                     false,
@@ -3926,7 +3927,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-hdr-add",
-                    "添加工作树（Worktree）…",
+                    i18n::s().ctx_add_worktree_dots,
                     None,
                     is_busy,
                     false,
@@ -3957,9 +3958,9 @@ pub fn render_context_menu_overlay(
                 menu_item(
                     "ctx-wt-hdr-prune",
                     if has_prunable {
-                        "清理失效工作树（发现缺失项）"
+                        i18n::s().ctx_prune_worktree_missing
                     } else {
-                        "清理失效工作树（Prune）"
+                        i18n::s().ctx_prune_worktree
                     },
                     None,
                     is_busy,
@@ -3991,7 +3992,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-open-tab",
-                        "在新标签页中打开",
+                        i18n::s().ctx_open_in_new_tab,
                         None,
                         false,
                         false,
@@ -4013,7 +4014,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-open-explorer",
-                        "在资源管理器中显示",
+                        i18n::s().diff_reveal_in_explorer,
                         None,
                         false,
                         false,
@@ -4038,7 +4039,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-open-terminal",
-                        "在终端中打开",
+                        i18n::s().ctx_open_in_terminal,
                         None,
                         false,
                         false,
@@ -4064,7 +4065,7 @@ pub fn render_context_menu_overlay(
             list.push(
                 menu_item(
                     "ctx-wt-copy-path",
-                    "复制工作树路径",
+                    i18n::s().ctx_copy_worktree_path,
                     None,
                     false,
                     false,
@@ -4073,7 +4074,7 @@ pub fn render_context_menu_overlay(
                         o_cp.update(cx, |s, cx| s.close_menu(cx));
                         cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
                         r_cp.update(cx, |s, cx| {
-                            s.show_feedback(StatusBannerKind::Success, "✓ 已复制工作树路径", cx);
+                            s.show_feedback(StatusBannerKind::Success, i18n::s().ctx_copied_worktree_path, cx);
                         });
                     },
                 )
@@ -4090,7 +4091,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-wt-unlock",
-                            "解锁工作树",
+                            i18n::s().ctx_unlock_worktree,
                             None,
                             is_busy,
                             false,
@@ -4112,7 +4113,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-wt-lock",
-                            "锁定工作树…",
+                            i18n::s().ctx_lock_worktree_dots,
                             None,
                             is_busy,
                             false,
@@ -4143,7 +4144,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-wt-remove",
-                            "移除工作树…",
+                            i18n::s().ctx_remove_worktree_dots,
                             None,
                             is_busy || is_locked,
                             true,
@@ -4169,7 +4170,7 @@ pub fn render_context_menu_overlay(
                     list.push(
                         menu_item(
                             "ctx-wt-remove-force",
-                            "强制移除工作树（忽略未提交更改）…",
+                            i18n::s().ctx_force_remove_worktree_dots,
                             None,
                             is_busy || is_locked,
                             true,
@@ -4198,7 +4199,7 @@ pub fn render_context_menu_overlay(
                 list.push(
                     menu_item(
                         "ctx-wt-prune-item",
-                        "清理失效工作树（Prune）",
+                        i18n::s().ctx_prune_worktree,
                         None,
                         false,
                         false,
@@ -4272,7 +4273,7 @@ pub fn submit_input_modal(
     let value = modal_input.read(cx).value().trim().to_string();
     if value.is_empty() && !matches!(modal, InputModalKind::LockWorktree { .. }) {
         repo.update(cx, |r, cx| {
-            r.show_feedback(StatusBannerKind::Error, "输入内容不能为空", cx);
+            r.show_feedback(StatusBannerKind::Error, i18n::s().modal_err_empty_input, cx);
         });
         return;
     }
@@ -4319,28 +4320,28 @@ pub fn render_input_modal_overlay(
 
     let (title, subtitle, confirm_label) = match &modal {
         InputModalKind::NewBranch { base_label, .. } => {
-            ("新建分支", base_label.clone(), "创建并检出")
+            (i18n::s().modal_new_branch_title, base_label.clone(), i18n::s().modal_create_and_checkout)
         }
-        InputModalKind::NewTag { base_label, .. } => ("新建标签", base_label.clone(), "创建标签"),
+        InputModalKind::NewTag { base_label, .. } => (i18n::s().modal_new_tag_title, base_label.clone(), i18n::s().modal_create_tag),
         InputModalKind::RenameBranch { old_name } => (
-            "重命名分支",
-            format!("将本地分支 {old_name} 重命名为："),
-            "确认重命名",
+            i18n::s().modal_rename_branch_title,
+            fmt1(i18n::s().modal_rename_branch_desc_fmt, old_name),
+            i18n::s().modal_confirm_rename,
         ),
         InputModalKind::RenameStash { name, .. } => (
-            "重命名储藏",
-            format!("为储藏 {name} 输入新的备注名称："),
-            "确认重命名",
+            i18n::s().modal_rename_stash_title,
+            fmt1(i18n::s().modal_rename_stash_desc_fmt, name),
+            i18n::s().modal_confirm_rename,
         ),
         InputModalKind::AddSubmodule => (
-            "添加子模块 (Submodule)",
-            "输入「仓库地址 [本地路径]」（空格分隔，路径可省略）".to_string(),
-            "添加子模块",
+            i18n::s().modal_add_submod_title,
+            i18n::s().modal_add_submod_desc.to_string(),
+            i18n::s().modal_add_submod_btn,
         ),
         InputModalKind::LockWorktree { name, .. } => (
-            "锁定工作树",
-            format!("锁定工作树「{name}」防止被误删或清理（锁定原因可选，留空直接确认）："),
-            "确认锁定",
+            i18n::s().modal_lock_wt_title,
+            fmt1(i18n::s().modal_lock_wt_desc_fmt, name),
+            i18n::s().modal_confirm_lock,
         ),
     };
 
@@ -4403,7 +4404,7 @@ pub fn render_input_modal_overlay(
                                 Button::new("modal-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(i18n::s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         overlay_cancel.update(cx, |s, cx| s.close_modal(cx));
                                     }),
@@ -4437,59 +4438,51 @@ pub fn render_confirm_modal_overlay(
     let (title, message, confirm_label) = match &confirm {
         ConfirmModalKind::DiscardFile { path, is_untracked } => (
             if *is_untracked {
-                "确认删除未跟踪文件"
+                i18n::s().confirm_del_untracked_title
             } else {
-                "确认丢弃文件更改"
+                i18n::s().confirm_discard_file_title
             },
             if *is_untracked {
-                format!("将永久删除未跟踪文件「{path}」，此操作不可撤销。")
+                fmt1(i18n::s().confirm_del_untracked_desc_fmt, path)
             } else {
-                format!("将丢弃「{path}」中所有未暂存的修改并还原至上次提交状态，此操作不可撤销。")
+                fmt1(i18n::s().confirm_discard_file_desc_fmt, path)
             },
-            if *is_untracked { "确认删除" } else { "确认丢弃" },
+            if *is_untracked { i18n::s().confirm_del_btn } else { i18n::s().confirm_discard_btn },
         ),
         ConfirmModalKind::DiscardPaths { label, items } => (
-            "确认丢弃文件夹更改",
-            format!(
-                "将丢弃「{label}」下的 {} 个文件修改（未跟踪文件将被永久删除），此操作不可撤销。",
-                items.len()
-            ),
-            "确认丢弃",
+            i18n::s().confirm_discard_folder_title,
+            fmt2(i18n::s().confirm_discard_folder_desc_fmt, label, items.len()),
+            i18n::s().confirm_discard_btn,
         ),
         ConfirmModalKind::DiscardHunk { hunk_idx, file_path } => (
-            "确认丢弃变更块",
-            format!(
-                "将丢弃「{file_path}」中的第 {} 个变更块（Hunk），此操作不可撤销。",
-                hunk_idx + 1
-            ),
-            "丢弃此块",
+            i18n::s().confirm_discard_hunk_title,
+            fmt2(i18n::s().confirm_discard_hunk_desc_fmt, file_path, hunk_idx + 1),
+            i18n::s().confirm_discard_hunk_btn,
         ),
         ConfirmModalKind::DiscardSelectedLines { count, file_path } => (
-            "确认丢弃选中行",
-            format!(
-                "将丢弃「{file_path}」中选中的 {count} 行更改，此操作不可撤销。"
-            ),
-            "丢弃选中行",
+            i18n::s().confirm_discard_lines_title,
+            fmt2(i18n::s().confirm_discard_lines_desc_fmt, file_path, count),
+            i18n::s().confirm_discard_lines_btn,
         ),
         ConfirmModalKind::DropStash { name, message, .. } => (
-            "确认删除储藏",
-            format!("确定永久删除储藏「{name}」（{message}）吗？此操作不可撤销。"),
-            "删除储藏",
+            i18n::s().confirm_del_stash_title,
+            fmt2(i18n::s().confirm_del_stash_desc_fmt, name, message),
+            i18n::s().confirm_del_stash_btn,
         ),
         ConfirmModalKind::ClearStashes { count } => (
-            "确认清空全部储藏",
-            format!("确定永久清空全部 {count} 条储藏记录吗？此操作不可撤销。"),
-            "全部清空",
+            i18n::s().confirm_clear_stashes_title,
+            fmt1(i18n::s().confirm_clear_stashes_desc_fmt, count),
+            i18n::s().confirm_clear_all_btn,
         ),
         ConfirmModalKind::DeleteBranch { branch_name } => (
-            "确认删除本地分支",
-            format!("确定删除本地分支「{branch_name}」吗？"),
-            "删除分支",
+            i18n::s().confirm_del_branch_title,
+            fmt1(i18n::s().confirm_del_branch_desc_fmt, branch_name),
+            i18n::s().confirm_del_branch_btn,
         ),
         ConfirmModalKind::ForceDeleteBranch { branch_name, .. } => (
-            "分支尚未完全合并",
-            format!("分支「{branch_name}」包含尚未合并到当前分支的提交。是否强制删除 (-D)？强制删除后可尝试在 Reflog 中找回。"),
-            "强制删除 (-D)",
+            i18n::s().confirm_force_del_branch_title,
+            fmt1(i18n::s().confirm_force_del_branch_desc_fmt, branch_name),
+            i18n::s().confirm_force_del_branch_btn,
         ),
         ConfirmModalKind::DirtyCheckout {
             target,
@@ -4498,60 +4491,54 @@ pub fn render_confirm_modal_overlay(
         } => {
             if *has_conflicts {
                 (
-                    "工作区存在未解决的合并冲突",
-                    format!(
-                        "当前工作区存在未解决的合并冲突（共 {changed_count} 个变更文件），无法自动储藏。请先解决冲突后再切换到{}。",
-                        target.display_label()
-                    ),
-                    "直接切换",
+                    i18n::s().confirm_dirty_conflict_title,
+                    fmt2(i18n::s().confirm_dirty_conflict_desc_fmt, changed_count, target.display_label()),
+                    i18n::s().confirm_switch_directly_btn,
                 )
             } else {
                 (
-                    "工作区存在未提交更改",
-                    format!(
-                        "当前工作区有 {changed_count} 个未提交的文件更改，直接切换到{}可能产生冲突。推荐先自动储藏再切换（切换后可在「储藏列表」恢复）。",
-                        target.display_label()
-                    ),
-                    "储藏并切换",
+                    i18n::s().confirm_dirty_checkout_title,
+                    fmt2(i18n::s().confirm_dirty_checkout_desc_fmt, changed_count, target.display_label()),
+                    i18n::s().confirm_stash_and_switch_btn,
                 )
             }
         }
         ConfirmModalKind::DeleteRemoteBranch { full_name, .. } => (
-            "确认删除远端分支",
-            format!("确定删除远端分支「{full_name}」吗？此操作将直接删除远程仓库上的分支。"),
-            "删除远端分支",
+            i18n::s().confirm_del_remote_branch_title,
+            fmt1(i18n::s().confirm_del_remote_branch_desc_fmt, full_name),
+            i18n::s().confirm_del_remote_branch_btn,
         ),
         ConfirmModalKind::DeleteRemote { name } => (
-            "确认删除远程仓库",
-            format!("确定移除本地配置的远程仓库「{name}」吗？（不会影响远端服务器上的数据）"),
-            "删除远端",
+            i18n::s().confirm_del_remote_title,
+            fmt1(i18n::s().confirm_del_remote_desc_fmt, name),
+            i18n::s().confirm_del_remote_btn,
         ),
         ConfirmModalKind::DeleteTag { tag_name } => (
-            "确认删除本地标签",
-            format!("确定删除本地标签「{tag_name}」吗？"),
-            "删除标签",
+            i18n::s().confirm_del_tag_title,
+            fmt1(i18n::s().confirm_del_tag_desc_fmt, tag_name),
+            i18n::s().confirm_del_tag_btn,
         ),
         ConfirmModalKind::ResetCommit {
             short_oid,
             branch_label,
             ..
         } => (
-            "确认重置当前分支",
-            format!("将分支「{branch_label}」重置（Mixed）到提交 {short_oid}，当前之后的提交将变为工作区未暂存更改。"),
-            "确认重置",
+            i18n::s().confirm_reset_branch_title,
+            fmt2(i18n::s().confirm_reset_branch_desc_fmt, branch_label, short_oid),
+            i18n::s().confirm_reset_btn,
         ),
         ConfirmModalKind::RemoveWorktree { name, path, force } => {
             if *force {
                 (
-                    "确认强制移除工作树",
-                    format!("强制移除工作树「{name}」（{path}）？该目录下所有未提交更改将被直接丢弃，无法恢复。"),
-                    "强制移除",
+                    i18n::s().confirm_force_rm_wt_title,
+                    fmt2(i18n::s().confirm_force_rm_wt_desc_fmt, name, path),
+                    i18n::s().confirm_force_rm_btn,
                 )
             } else {
                 (
-                    "确认移除工作树",
-                    format!("确定移除工作树「{name}」（{path}）吗？（关联分支本身不会被删除）"),
-                    "确认移除",
+                    i18n::s().confirm_rm_wt_title,
+                    fmt2(i18n::s().confirm_rm_wt_desc_fmt, name, path),
+                    i18n::s().confirm_rm_btn,
                 )
             }
         }
@@ -4636,7 +4623,7 @@ pub fn render_confirm_modal_overlay(
                                 Button::new("confirm-cancel")
                                     .ghost()
                                     .small()
-                                    .label("取消")
+                                    .label(i18n::s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         overlay_cancel.update(cx, |s, cx| s.close_confirm(cx));
                                     }),
@@ -4646,7 +4633,7 @@ pub fn render_confirm_modal_overlay(
                                     Button::new("confirm-dirty-direct")
                                         .outline()
                                         .small()
-                                        .label("直接切换")
+                                        .label(i18n::s().confirm_switch_directly_btn)
                                         .on_click(move |_, _, cx| {
                                             overlay_direct.update(cx, |s, cx| s.close_confirm(cx));
                                             match &target {
@@ -4685,7 +4672,7 @@ pub fn render_confirm_modal_overlay(
                                                 });
                                             }
                                             ConfirmModalKind::DiscardPaths { label, items } => {
-                                                let lbl = format!("丢弃 {label}");
+                                                let lbl = fmt1(i18n::s().confirm_discard_label_fmt, &label);
                                                 let its = items.clone();
                                                 repo_ok.update(cx, |r, cx| {
                                                     r.run_discard_paths(its, lbl, cx)

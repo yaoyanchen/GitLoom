@@ -4,6 +4,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::{clear_git_activity_logs, recent_git_activity_logs};
+use crate::i18n::{fmt1, s};
 use crate::ui::context_menu::UiOverlayState;
 
 /// 渲染底部可折叠的「Git 命令活动日志」抽屉
@@ -61,7 +62,7 @@ pub fn render_activity_log_drawer(
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child(format!("Git 活动日志 ({total_count})")),
+                                    .child(fmt1(s().log_title_fmt, total_count)),
                             )
                             .child(
                                 Button::new("activity-filter-all")
@@ -71,7 +72,7 @@ pub fn render_activity_log_drawer(
                                     } else {
                                         ButtonVariant::Ghost
                                     })
-                                    .label("全部")
+                                    .label(s().common_all)
                                     .on_click(move |_, _, cx| {
                                         ov_all.update(cx, |o, cx| {
                                             o.set_activity_log_only_errors(false, cx);
@@ -87,9 +88,9 @@ pub fn render_activity_log_drawer(
                                         ButtonVariant::Ghost
                                     })
                                     .label(if err_count > 0 {
-                                        format!("仅错误 ({err_count})")
+                                        fmt1(s().log_errors_only_count_fmt, err_count)
                                     } else {
-                                        "仅错误".to_string()
+                                        s().log_errors_only.to_string()
                                     })
                                     .on_click(move |_, _, cx| {
                                         ov_err.update(cx, |o, cx| {
@@ -106,7 +107,7 @@ pub fn render_activity_log_drawer(
                                 Button::new("activity-clear")
                                     .ghost()
                                     .xsmall()
-                                    .label("清空")
+                                    .label(s().common_clear)
                                     .on_click(move |_, _, cx| {
                                         clear_git_activity_logs();
                                         ov_clear.update(cx, |_, cx| cx.notify());
@@ -116,7 +117,7 @@ pub fn render_activity_log_drawer(
                                 Button::new("activity-close")
                                     .ghost()
                                     .xsmall()
-                                    .label("收起")
+                                    .label(s().common_collapse)
                                     .on_click(move |_, _, cx| {
                                         ov_close.update(cx, |o, cx| o.toggle_activity_log(cx));
                                     }),
@@ -139,9 +140,9 @@ pub fn render_activity_log_drawer(
                                 .text_size(px(11.5))
                                 .text_color(theme.muted_foreground)
                                 .child(if only_errors {
-                                    "当前没有失败的 Git 命令记录"
+                                    s().log_empty_errors
                                 } else {
-                                    "尚未执行 Git 写操作或网络命令（暂存、提交、抓取、推送等均会自动记录在此）"
+                                    s().log_empty_all
                                 }),
                         )
                     })
@@ -227,7 +228,7 @@ pub fn render_activity_log_drawer(
                                         status_color
                                     })
                                     .child(if one_line_output.is_empty() {
-                                        "完成".to_string()
+                                        s().done.to_string()
                                     } else {
                                         one_line_output
                                     }),
@@ -257,7 +258,7 @@ pub fn render_activity_log_drawer(
                                             copy_text.clone(),
                                         ));
                                     })
-                                    .child("复制"),
+                                    .child(s().common_copy),
                             )
                     })),
             )

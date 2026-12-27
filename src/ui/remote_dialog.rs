@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::cli::{detect_remote_protocol, test_remote_connection, toggle_remote_url_protocol};
+use crate::i18n::{fmt1, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::UiOverlayState;
 
@@ -144,11 +145,12 @@ pub fn trigger_remote_connection_test(
             dialog.test_status = match result {
                 Ok(branch_count) => {
                     if branch_count > 0 {
-                        RemoteTestStatus::Success(format!(
-                            "连接成功（检测到 {branch_count} 个远端分支）"
+                        RemoteTestStatus::Success(fmt1(
+                            s().remote_test_ok_branches_fmt,
+                            branch_count,
                         ))
                     } else {
-                        RemoteTestStatus::Success("连接成功（空仓库或尚无远端分支）".to_string())
+                        RemoteTestStatus::Success(s().remote_test_ok_empty.to_string())
                     }
                 }
                 Err(err) => {
@@ -156,7 +158,7 @@ pub fn trigger_remote_connection_test(
                         .to_string()
                         .lines()
                         .find(|l| !l.trim().is_empty())
-                        .unwrap_or("无法连接到远程仓库")
+                        .unwrap_or(s().remote_test_err_default)
                         .trim()
                         .to_string();
                     RemoteTestStatus::Error(first_line)
@@ -223,16 +225,16 @@ pub fn render_remote_dialog_overlay(
 
     let is_edit = dialog.is_edit();
     let title = if is_edit {
-        "编辑远程仓库"
+        s().remote_edit_title
     } else {
-        "新增远程仓库"
+        s().remote_add_title
     };
     let subtitle = if is_edit {
-        "修改远程仓库名称或地址，并可先测试连通性"
+        s().remote_edit_subtitle
     } else {
-        "添加一个新的远程仓库，支持在保存前测试连通性"
+        s().remote_add_subtitle
     };
-    let submit_label = if is_edit { "保存修改" } else { "添加远端" };
+    let submit_label = if is_edit { s().remote_save_changes } else { s().remote_add_submit };
     let can_submit = dialog.can_submit();
     let can_test = dialog.can_test();
     let current_protocol = detect_remote_protocol(&dialog.url);
@@ -263,7 +265,7 @@ pub fn render_remote_dialog_overlay(
                     .text_size(px(12.0))
                     .text_color(fg)
                     .child(Icon::new(IconName::RefreshCw).size(px(12.5)))
-                    .child("正在测试远程连接...")
+                    .child(s().remote_testing_banner)
                     .into_any_element(),
             )
         }
@@ -310,7 +312,7 @@ pub fn render_remote_dialog_overlay(
                     .gap(px(6.0))
                     .text_size(px(12.0))
                     .text_color(fg)
-                    .child(div().flex_1().min_w_0().child(format!("连接失败：{err}")))
+                    .child(div().flex_1().min_w_0().child(fmt1(s().remote_test_failed_fmt, err)))
                     .into_any_element(),
             )
         }
@@ -419,7 +421,7 @@ pub fn render_remote_dialog_overlay(
                                     .w_full()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(field_label("远端名称：", theme))
+                                    .child(field_label(s().remote_field_name, theme))
                                     .child(
                                         div()
                                             .flex_1()
@@ -432,7 +434,7 @@ pub fn render_remote_dialog_overlay(
                                     .w_full()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(field_label("仓库地址：", theme))
+                                    .child(field_label(s().remote_field_url, theme))
                                     .child(
                                         h_flex()
                                             .flex_1()
@@ -446,7 +448,7 @@ pub fn render_remote_dialog_overlay(
                                                     .child(Input::new(remote_url_input).small()),
                                             )
                                             .when_some(convertible, |row, (next_url, target_proto)| {
-                                                let cur_lbl = current_protocol.unwrap_or("协议");
+                                                let cur_lbl = current_protocol.unwrap_or(s().remote_protocol_fallback);
                                                 row.child(
                                                     Button::new("remote-dialog-toggle-proto")
                                                         .outline()
@@ -497,9 +499,9 @@ pub fn render_remote_dialog_overlay(
                                                                 dialog.test_status,
                                                                 RemoteTestStatus::Testing
                                                             ) {
-                                                                "正在测试连接..."
+                                                                s().remote_testing_btn
                                                             } else {
-                                                                "测试连接 (Test Connection)"
+                                                                s().remote_test_btn
                                                             })
                                                             .on_click(move |_, _, cx| {
                                                                 trigger_remote_connection_test(
@@ -525,7 +527,7 @@ pub fn render_remote_dialog_overlay(
                                 Button::new("remote-dialog-cancel")
                                     .outline()
                                     .small()
-                                    .label("取消")
+                                    .label(s().common_cancel)
                                     .on_click(move |_, _, cx| {
                                         ov_cancel.update(cx, |o, cx| o.close_remote(cx));
                                     }),

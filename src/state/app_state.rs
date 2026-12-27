@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-use crate::config::{AppConfig, AppThemeMode, TabPosition};
+use crate::config::{AppConfig, AppLanguage, AppThemeMode, TabPosition};
 use crate::git::reader::GitReader;
 use crate::git::types::DiffViewMode;
 use crate::state::repo_state::RepoState;
 
 pub struct AppState {
     pub theme: AppThemeMode,
+    pub language: AppLanguage,
     pub tab_position: TabPosition,
     pub open_repos: Vec<Entity<RepoState>>,
     pub active_repo_index: usize,
@@ -34,6 +35,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn from_config(config: AppConfig, cx: &mut Context<Self>) -> Self {
+        crate::i18n::set_language(config.language);
         let mut open_repos = Vec::new();
         let mut opened_paths: Vec<PathBuf> = Vec::new();
 
@@ -107,6 +109,7 @@ impl AppState {
 
         Self {
             theme: config.theme,
+            language: config.language,
             tab_position: config.tab_position,
             open_repos,
             active_repo_index,
@@ -313,8 +316,9 @@ impl AppState {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) -> AppThemeMode {
         self.theme = match self.theme {
+            AppThemeMode::System => AppThemeMode::Dark,
             AppThemeMode::Dark => AppThemeMode::Light,
-            AppThemeMode::Light => AppThemeMode::Dark,
+            AppThemeMode::Light => AppThemeMode::System,
         };
         self.persist_config();
         cx.notify();
@@ -348,6 +352,26 @@ impl AppState {
             self.theme = theme;
             self.persist_config();
             cx.notify();
+        }
+    }
+
+    pub fn set_language(&mut self, language: AppLanguage, cx: &mut Context<Self>) {
+        if self.language != language {
+            self.language = language;
+            crate::i18n::set_language(language);
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    /// 在「跟随系统」模式下若系统语言已变化则热刷新全局词表（不改动用户偏好、不写配置）
+    pub fn refresh_system_language(&mut self, cx: &mut Context<Self>) {
+        if self.language == AppLanguage::System {
+            let resolved = crate::i18n::resolve_language(self.language);
+            if crate::i18n::current_language() != resolved {
+                crate::i18n::set_language(self.language);
+                cx.notify();
+            }
         }
     }
 
@@ -469,6 +493,7 @@ impl AppState {
     fn persist_config(&self) {
         let mut cfg = AppConfig::load();
         cfg.theme = self.theme;
+        cfg.language = self.language;
         cfg.tab_position = self.tab_position;
         cfg.recent_paths = self.recent_paths.clone();
         cfg.open_repo_paths = Some(self.open_repo_paths.clone());

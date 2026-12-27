@@ -234,29 +234,29 @@ pub fn render_commit_graph(
                 .bg(theme.sidebar)
                 .text_size(px(12.0))
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(graph_width)).flex_none().child("图形"))
+                .child(div().w(px(graph_width)).flex_none().child(crate::i18n::s().graph_col_graph))
                 .child(
                     h_flex()
                         .flex_1()
                         .min_w_0()
                         .items_center()
                         .gap(px(6.0))
-                        .child(format!(
-                            "提交（{}{}）",
+                        .child(crate::i18n::fmt2(
+                            crate::i18n::s().graph_col_commits_fmt,
                             visible_count,
                             if visible_count != total_commits {
                                 format!(" / {total_commits}")
                             } else {
                                 String::new()
-                            }
+                            },
                         ))
                         .child(
                             Button::new("btn-branch-scope")
                                 .ghost()
                                 .xsmall()
                                 .label(match scope {
-                                    BranchScope::AllBranches => "全部分支",
-                                    BranchScope::CurrentBranch => "当前分支",
+                                    BranchScope::AllBranches => crate::i18n::s().graph_scope_all,
+                                    BranchScope::CurrentBranch => crate::i18n::s().graph_scope_current,
                                 })
                                 .on_click(move |_, _, cx| {
                                     repo_for_scope.update(cx, |r, cx| r.toggle_branch_scope(cx));
@@ -267,7 +267,7 @@ pub fn render_commit_graph(
                                 Button::new("btn-jump-head")
                                     .ghost()
                                     .xsmall()
-                                    .label("定位 HEAD")
+                                    .label(crate::i18n::s().graph_jump_head)
                                     .on_click(move |_, _, cx| {
                                         repo_for_head.update(cx, |r, cx| r.jump_to_head(cx));
                                     }),
@@ -307,7 +307,7 @@ pub fn render_commit_graph(
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .label("高级筛选")
+                                .label(crate::i18n::s().graph_filters)
                                 .on_click(move |_, _, cx| {
                                     repo_for_adv.update(cx, |r, cx| r.toggle_search_advanced_bar(cx));
                                 }),
@@ -317,13 +317,13 @@ pub fn render_commit_graph(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(0x3B82F6))
-                                    .child("检索中..."),
+                                    .child(crate::i18n::s().graph_searching),
                             )
                         }),
                 )
-                .child(div().w(px(145.0)).flex_none().child("作者"))
+                .child(div().w(px(145.0)).flex_none().child(crate::i18n::s().graph_col_author))
                 .child(div().w(px(74.0)).flex_none().child("SHA"))
-                .child(div().w(px(132.0)).flex_none().child("时间")),
+                .child(div().w(px(132.0)).flex_none().child(crate::i18n::s().graph_col_date)),
         )
         .when(adv_open, |container| {
             container.child(
@@ -359,7 +359,7 @@ pub fn render_commit_graph(
                             Button::new("btn-clear-adv-filters")
                                 .ghost()
                                 .xsmall()
-                                .label("清除筛选")
+                                .label(crate::i18n::s().graph_clear_filters)
                                 .on_click(move |_, window, cx| {
                                     clear_author_inp.update(cx, |i, cx| {
                                         i.set_value(String::new(), window, cx);
@@ -419,7 +419,7 @@ pub fn render_commit_graph(
                             } else {
                                 rgb(0x1D4ED8)
                             })
-                            .child(format!("已选 {sel_count} 个提交（Ctrl 多选 / Shift 区间选）")),
+                            .child(crate::i18n::fmt1(crate::i18n::s().graph_multi_selected_fmt, sel_count)),
                     )
                     .child(
                         h_flex()
@@ -430,7 +430,7 @@ pub fn render_commit_graph(
                                     Button::new("btn-multi-commit-compare")
                                         .primary()
                                         .xsmall()
-                                        .label("对比这 2 个提交")
+                                        .label(crate::i18n::s().graph_compare_two)
                                         .on_click(move |_, _, cx| {
                                             repo_cmp.update(cx, |r, cx| {
                                                 r.compare_selected_two_commits(cx);
@@ -443,7 +443,7 @@ pub fn render_commit_graph(
                                     .outline()
                                     .xsmall()
                                     .disabled(is_git_busy)
-                                    .label(format!("批量遴选 ({sel_count})"))
+                                    .label(crate::i18n::fmt1(crate::i18n::s().graph_batch_cherry_pick_fmt, sel_count))
                                     .on_click(move |_, _, cx| {
                                         repo_cp.update(cx, |r, cx| {
                                             r.run_cherry_pick_commits(
@@ -458,7 +458,7 @@ pub fn render_commit_graph(
                                     .outline()
                                     .xsmall()
                                     .disabled(is_git_busy)
-                                    .label(format!("批量撤销 ({sel_count})"))
+                                    .label(crate::i18n::fmt1(crate::i18n::s().graph_batch_revert_fmt, sel_count))
                                     .on_click(move |_, _, cx| {
                                         repo_rv.update(cx, |r, cx| {
                                             r.run_revert_commits(oids_newest_first.clone(), cx);
@@ -469,7 +469,7 @@ pub fn render_commit_graph(
                                 Button::new("btn-multi-commit-copy")
                                     .ghost()
                                     .xsmall()
-                                    .label("复制短 SHA")
+                                    .label(crate::i18n::s().graph_copy_short_sha)
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             short_list.clone(),
@@ -477,7 +477,7 @@ pub fn render_commit_graph(
                                         repo_copy.update(cx, |r, cx| {
                                             r.show_feedback(
                                                 crate::state::repo_state::StatusBannerKind::Success,
-                                                format!("✓ 已复制 {sel_count} 个提交 SHA"),
+                                                crate::i18n::fmt1(crate::i18n::s().graph_copied_shas_fmt, sel_count),
                                                 cx,
                                             );
                                         });
@@ -487,7 +487,7 @@ pub fn render_commit_graph(
                                 Button::new("btn-multi-commit-clear")
                                     .ghost()
                                     .xsmall()
-                                    .label("取消多选")
+                                    .label(crate::i18n::s().graph_clear_selection)
                                     .on_click(move |_, _, cx| {
                                         repo_clr.update(cx, |r, cx| {
                                             r.clear_commit_multi_selection(cx);
@@ -513,7 +513,7 @@ pub fn render_commit_graph(
                             div()
                                 .text_sm()
                                 .text_color(rgb(0xEF4444))
-                                .child("读取仓库失败"),
+                                .child(crate::i18n::s().graph_read_error),
                         )
                         .child(
                             div()
@@ -529,7 +529,7 @@ pub fn render_commit_graph(
                         .justify_center()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("正在加载提交历史与泳道…")
+                        .child(crate::i18n::s().graph_loading)
                         .into_any_element()
                 } else if visible_count == 0 {
                     let clear_author_empty = search_author_input.clone();
@@ -543,16 +543,16 @@ pub fn render_commit_graph(
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(if has_search {
-                            "没有匹配的提交记录"
+                            crate::i18n::s().graph_no_matching
                         } else {
-                            "当前仓库暂无提交记录"
+                            crate::i18n::s().graph_no_commits
                         })
                         .when(has_search, |col| {
                             col.child(
                                 Button::new("btn-clear-commit-search")
                                     .outline()
                                     .xsmall()
-                                    .label("清除搜索筛选")
+                                    .label(crate::i18n::s().graph_clear_search_filters)
                                     .on_click(move |_, window, cx| {
                                         clear_author_empty.update(cx, |inp, cx| {
                                             inp.set_value(String::new(), window, cx);

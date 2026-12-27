@@ -8,6 +8,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{fmt1, s};
 use crate::state::repo_state::RepoState;
 use crate::ui::context_menu::{ConfirmModalKind, InputModalKind, UiOverlayState};
 
@@ -101,13 +102,13 @@ pub fn render_reflog_view(
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(format!("Reflog · HEAD 移动记录 ({})", entries.len())),
+                                .child(fmt1(s().reflog_title_fmt, entries.len())),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(theme.muted_foreground)
-                                .child("误操作 reset / rebase 后可在此找回提交或创建恢复分支"),
+                                .child(s().reflog_subtitle),
                         ),
                 )
                 .child(
@@ -131,7 +132,7 @@ pub fn render_reflog_view(
                                 Button::new("reflog-jump-commit")
                                     .outline()
                                     .xsmall()
-                                    .label("查看提交")
+                                    .label(s().reflog_view_commit)
                                     .on_click(move |_, _, cx| {
                                         repo_jump.update(cx, |r, cx| {
                                             r.jump_to_oid(oid_jump.clone(), cx);
@@ -142,7 +143,7 @@ pub fn render_reflog_view(
                                 Button::new("reflog-new-branch")
                                     .primary()
                                     .xsmall()
-                                    .label("从此点新建分支")
+                                    .label(s().reflog_new_branch_here)
                                     .on_click(move |_, window, cx| {
                                         ov_branch.update(cx, |o, cx| {
                                             o.open_modal(
@@ -162,7 +163,7 @@ pub fn render_reflog_view(
                                 Button::new("reflog-reset-mixed")
                                     .outline()
                                     .xsmall()
-                                    .label("重置到此 (Mixed)")
+                                    .label(s().reflog_reset_mixed)
                                     .on_click(move |_, _, cx| {
                                         repo_mixed.update(cx, |r, cx| {
                                             r.run_reset_to_commit(
@@ -177,7 +178,7 @@ pub fn render_reflog_view(
                                 Button::new("reflog-reset-confirm")
                                     .danger()
                                     .xsmall()
-                                    .label(format!("重置到 {short_confirm}..."))
+                                    .label(fmt1(s().reflog_reset_to_fmt, &short_confirm))
                                     .on_click(move |_, _, cx| {
                                         ov_reset.update(cx, |o, cx| {
                                             o.open_confirm(
@@ -196,7 +197,7 @@ pub fn render_reflog_view(
                             Button::new("reflog-refresh")
                                 .ghost()
                                 .xsmall()
-                                .label("刷新")
+                                .label(s().toolbar_refresh)
                                 .on_click(move |_, _, cx| {
                                     repo_refresh.update(cx, |r, cx| r.load_reflog(cx));
                                 }),
@@ -217,12 +218,12 @@ pub fn render_reflog_view(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(76.0)).flex_none().child("索引"))
-                .child(div().w(px(66.0)).flex_none().child("提交"))
-                .child(div().w(px(96.0)).flex_none().child("操作类型"))
-                .child(div().flex_1().min_w_0().child("说明"))
-                .child(div().w(px(110.0)).flex_none().child("操作人"))
-                .child(div().w(px(125.0)).flex_none().text_right().child("时间")),
+                .child(div().w(px(76.0)).flex_none().child(s().reflog_col_index))
+                .child(div().w(px(66.0)).flex_none().child(s().reflog_col_commit))
+                .child(div().w(px(96.0)).flex_none().child(s().reflog_col_action))
+                .child(div().flex_1().min_w_0().child(s().reflog_col_message))
+                .child(div().w(px(110.0)).flex_none().child(s().reflog_col_actor))
+                .child(div().w(px(125.0)).flex_none().text_right().child(s().reflog_col_time)),
         )
         .child(if is_loading {
             div()
@@ -230,7 +231,7 @@ pub fn render_reflog_view(
                 .p(px(20.0))
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
-                .child("正在加载 Reflog...")
+                .child(s().reflog_loading)
                 .into_any_element()
         } else if entries.is_empty() {
             div()
@@ -238,7 +239,7 @@ pub fn render_reflog_view(
                 .p(px(20.0))
                 .text_size(px(12.5))
                 .text_color(theme.muted_foreground)
-                .child("当前仓库暂无 HEAD Reflog 记录")
+                .child(s().reflog_empty)
                 .into_any_element()
         } else {
             let entries_v = entries.clone();

@@ -2,11 +2,13 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::config::{AppConfig, AppThemeMode, TabPosition};
+use crate::config::{AppConfig, AppLanguage, AppThemeMode, TabPosition};
 use crate::git::types::DiffViewMode;
+use crate::i18n::{self, Language, detect_system_language, fmt1};
 use crate::state::app_state::AppState;
 use crate::ui::context_menu::UiOverlayState;
 use crate::ui::toolbar::apply_tine_theme;
+use crate::ui::win_theme::detect_system_dark_mode;
 
 /// 渲染「偏好设置」模态弹窗（Ctrl+,）
 pub fn render_settings_dialog_overlay(
@@ -18,9 +20,11 @@ pub fn render_settings_dialog_overlay(
         return None;
     }
 
+    let t = i18n::s();
     let theme = cx.theme();
     let app = app_state.read(cx);
     let cur_theme = app.theme;
+    let cur_lang = app.language;
     let cur_tab_pos = app.tab_position;
     let cur_auto_fetch = app.auto_fetch_interval_minutes;
     let cur_diff_mode = app.default_diff_mode;
@@ -29,13 +33,33 @@ pub fn render_settings_dialog_overlay(
     let cur_ignore_ws = app.default_ignore_whitespace;
     let config_path_text = AppConfig::config_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "默认配置目录".to_string());
+        .unwrap_or_else(|| t.settings_default_config_dir.to_string());
+
+    let theme_desc = if cur_theme == AppThemeMode::System {
+        let sys_name = if detect_system_dark_mode() {
+            t.dark
+        } else {
+            t.light
+        };
+        fmt1(t.settings_theme_desc_system, sys_name)
+    } else {
+        t.settings_theme_desc_fixed.to_string()
+    };
+
+    let lang_desc = if cur_lang == AppLanguage::System {
+        let sys_lang = detect_system_language().native_name();
+        fmt1(t.settings_language_desc_system, sys_lang)
+    } else {
+        t.settings_language_desc_fixed.to_string()
+    };
 
     let ov_bg = overlay.clone();
     let ov_close = overlay.clone();
 
+    let app_sys_theme = app_state.clone();
     let app_dark = app_state.clone();
     let app_light = app_state.clone();
+    let app_lang_sys = app_state.clone();
     let app_tab_left = app_state.clone();
     let app_tab_top = app_state.clone();
     let app_af_0 = app_state.clone();
@@ -47,6 +71,40 @@ pub fn render_settings_dialog_overlay(
     let app_auto_split = app_state.clone();
     let app_wrap = app_state.clone();
     let app_ws = app_state.clone();
+
+    // 语言切换按钮组：首项为「跟随系统」，其余由 Language::ALL 动态生成，方便后续扩展更多语种
+    let mut lang_buttons = h_flex().gap(px(4.0)).child(
+        Button::new("set-lang-system")
+            .xsmall()
+            .with_variant(if cur_lang == AppLanguage::System {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            })
+            .label(t.follow_system)
+            .on_click(move |_, window, cx| {
+                app_lang_sys.update(cx, |s, cx| s.set_language(AppLanguage::System, cx));
+                window.set_window_title(i18n::s().app_window_title);
+            }),
+    );
+    for (idx, &lang) in Language::ALL.iter().enumerate() {
+        let app_lang_btn = app_state.clone();
+        let target_pref = lang.to_app_language();
+        lang_buttons = lang_buttons.child(
+            Button::new(("set-lang", idx))
+                .xsmall()
+                .with_variant(if cur_lang == target_pref {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .label(lang.native_name())
+                .on_click(move |_, window, cx| {
+                    app_lang_btn.update(cx, |s, cx| s.set_language(target_pref, cx));
+                    window.set_window_title(i18n::s().app_window_title);
+                }),
+        );
+    }
 
     Some(
         div()
@@ -63,7 +121,7 @@ pub fn render_settings_dialog_overlay(
             .child(
                 v_flex()
                     .id("tine-settings-card")
-                    .w(px(500.0))
+                    .w(px(530.0))
                     .p(px(16.0))
                     .gap(px(14.0))
                     .rounded(px(10.0))
@@ -84,13 +142,13 @@ pub fn render_settings_dialog_overlay(
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("偏好设置"),
+                                    .child(t.settings_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(theme.muted_foreground)
-                                    .child("修改后立即生效并自动保存"),
+                                    .child(t.settings_auto_save_hint),
                             ),
                     )
                     // 外观与布局
@@ -102,14 +160,36 @@ pub fn render_settings_dialog_overlay(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("外观与工作区"),
+                                    .child(t.settings_section_appearance),
                             )
                             .child(
                                 setting_row(
-                                    "主题外观",
-                                    "深色与浅色模式同步适配 Windows 标题栏",
+                                    t.settings_theme_title,
+                                    theme_desc,
                                     h_flex()
                                         .gap(px(4.0))
+                                        .child(
+                                            Button::new("set-theme-system")
+                                                .xsmall()
+                                                .with_variant(
+                                                    if cur_theme == AppThemeMode::System {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    },
+                                                )
+                                                .label(t.follow_system)
+                                                .on_click(move |_, window, cx| {
+                                                    app_sys_theme.update(cx, |s, cx| {
+                                                        s.set_theme(AppThemeMode::System, cx)
+                                                    });
+                                                    apply_tine_theme(
+                                                        AppThemeMode::System,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
                                         .child(
                                             Button::new("set-theme-dark")
                                                 .xsmall()
@@ -118,7 +198,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("深色")
+                                                .label(t.dark)
                                                 .on_click(move |_, window, cx| {
                                                     app_dark.update(cx, |s, cx| {
                                                         s.set_theme(AppThemeMode::Dark, cx)
@@ -138,7 +218,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("浅色")
+                                                .label(t.light)
                                                 .on_click(move |_, window, cx| {
                                                     app_light.update(cx, |s, cx| {
                                                         s.set_theme(AppThemeMode::Light, cx)
@@ -154,10 +234,16 @@ pub fn render_settings_dialog_overlay(
                                     theme,
                                 ),
                             )
+                            .child(setting_row(
+                                t.settings_language_title,
+                                lang_desc,
+                                lang_buttons.into_any_element(),
+                                theme,
+                            ))
                             .child(
                                 setting_row(
-                                    "工作区标签位置",
-                                    "多仓库切换栏显示在窗口左侧或顶部",
+                                    t.settings_tab_pos_title,
+                                    t.settings_tab_pos_desc,
                                     h_flex()
                                         .gap(px(4.0))
                                         .child(
@@ -168,7 +254,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("左侧")
+                                                .label(t.settings_tab_left)
                                                 .on_click(move |_, _, cx| {
                                                     app_tab_left.update(cx, |s, cx| {
                                                         s.set_tab_position(TabPosition::Left, cx)
@@ -183,7 +269,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("顶部")
+                                                .label(t.settings_tab_top)
                                                 .on_click(move |_, _, cx| {
                                                     app_tab_top.update(cx, |s, cx| {
                                                         s.set_tab_position(TabPosition::Top, cx)
@@ -204,12 +290,12 @@ pub fn render_settings_dialog_overlay(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("后台同步"),
+                                    .child(t.settings_section_sync),
                             )
                             .child(
                                 setting_row(
-                                    "定时静默自动抓取",
-                                    "定期对所有已打开仓库静默执行 git fetch",
+                                    t.settings_auto_fetch_title,
+                                    t.settings_auto_fetch_desc,
                                     h_flex()
                                         .gap(px(4.0))
                                         .child(
@@ -220,7 +306,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("关闭")
+                                                .label(t.off)
                                                 .on_click(move |_, _, cx| {
                                                     app_af_0.update(cx, |s, cx| {
                                                         s.set_auto_fetch_interval(0, cx)
@@ -235,7 +321,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("5分钟")
+                                                .label(t.settings_af_5m)
                                                 .on_click(move |_, _, cx| {
                                                     app_af_5.update(cx, |s, cx| {
                                                         s.set_auto_fetch_interval(5, cx)
@@ -250,7 +336,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("15分钟")
+                                                .label(t.settings_af_15m)
                                                 .on_click(move |_, _, cx| {
                                                     app_af_15.update(cx, |s, cx| {
                                                         s.set_auto_fetch_interval(15, cx)
@@ -265,7 +351,7 @@ pub fn render_settings_dialog_overlay(
                                                 } else {
                                                     ButtonVariant::Secondary
                                                 })
-                                                .label("30分钟")
+                                                .label(t.settings_af_30m)
                                                 .on_click(move |_, _, cx| {
                                                     app_af_30.update(cx, |s, cx| {
                                                         s.set_auto_fetch_interval(30, cx)
@@ -286,12 +372,12 @@ pub fn render_settings_dialog_overlay(
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("Diff 对比默认选项"),
+                                    .child(t.settings_section_diff),
                             )
                             .child(
                                 setting_row(
-                                    "默认对比视图",
-                                    "打开仓库时默认采用的 Diff 排版方式",
+                                    t.settings_diff_mode_title,
+                                    t.settings_diff_mode_desc,
                                     h_flex()
                                         .gap(px(4.0))
                                         .child(
@@ -304,7 +390,7 @@ pub fn render_settings_dialog_overlay(
                                                         ButtonVariant::Secondary
                                                     },
                                                 )
-                                                .label("合并视图")
+                                                .label(t.settings_diff_unified)
                                                 .on_click(move |_, _, cx| {
                                                     app_diff_unified.update(cx, |s, cx| {
                                                         s.set_default_diff_prefs(
@@ -327,7 +413,7 @@ pub fn render_settings_dialog_overlay(
                                                         ButtonVariant::Secondary
                                                     },
                                                 )
-                                                .label("分栏视图")
+                                                .label(t.settings_diff_split)
                                                 .on_click(move |_, _, cx| {
                                                     app_diff_split.update(cx, |s, cx| {
                                                         s.set_default_diff_prefs(
@@ -346,8 +432,8 @@ pub fn render_settings_dialog_overlay(
                             )
                             .child(
                                 setting_row(
-                                    "默认开启自动分块",
-                                    "将同一 Hunk 内被未修改行隔开的变更拆分为独立子块",
+                                    t.settings_auto_split_title,
+                                    t.settings_auto_split_desc,
                                     Button::new("set-diff-autosplit")
                                         .xsmall()
                                         .with_variant(if cur_auto_split {
@@ -355,7 +441,7 @@ pub fn render_settings_dialog_overlay(
                                         } else {
                                             ButtonVariant::Secondary
                                         })
-                                        .label(if cur_auto_split { "已开启" } else { "已关闭" })
+                                        .label(if cur_auto_split { t.on } else { t.off })
                                         .on_click(move |_, _, cx| {
                                             app_auto_split.update(cx, |s, cx| {
                                                 s.set_default_diff_prefs(
@@ -373,8 +459,8 @@ pub fn render_settings_dialog_overlay(
                             )
                             .child(
                                 setting_row(
-                                    "默认开启长行换行",
-                                    "超长代码行在 Diff 区域内自动折行显示",
+                                    t.settings_wrap_title,
+                                    t.settings_wrap_desc,
                                     Button::new("set-diff-wrap")
                                         .xsmall()
                                         .with_variant(if cur_wrap {
@@ -382,7 +468,7 @@ pub fn render_settings_dialog_overlay(
                                         } else {
                                             ButtonVariant::Secondary
                                         })
-                                        .label(if cur_wrap { "已开启" } else { "已关闭" })
+                                        .label(if cur_wrap { t.on } else { t.off })
                                         .on_click(move |_, _, cx| {
                                             app_wrap.update(cx, |s, cx| {
                                                 s.set_default_diff_prefs(
@@ -400,8 +486,8 @@ pub fn render_settings_dialog_overlay(
                             )
                             .child(
                                 setting_row(
-                                    "默认忽略空白字符",
-                                    "对比代码时忽略缩进与空格变化",
+                                    t.settings_ignore_ws_title,
+                                    t.settings_ignore_ws_desc,
                                     Button::new("set-diff-ws")
                                         .xsmall()
                                         .with_variant(if cur_ignore_ws {
@@ -409,7 +495,7 @@ pub fn render_settings_dialog_overlay(
                                         } else {
                                             ButtonVariant::Secondary
                                         })
-                                        .label(if cur_ignore_ws { "已开启" } else { "已关闭" })
+                                        .label(if cur_ignore_ws { t.on } else { t.off })
                                         .on_click(move |_, _, cx| {
                                             app_ws.update(cx, |s, cx| {
                                                 s.set_default_diff_prefs(
@@ -442,13 +528,13 @@ pub fn render_settings_dialog_overlay(
                                     .truncate()
                                     .text_size(px(10.5))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("配置文件：{config_path_text}")),
+                                    .child(fmt1(t.settings_config_file_fmt, config_path_text)),
                             )
                             .child(
                                 Button::new("settings-close")
                                     .primary()
                                     .small()
-                                    .label("完成")
+                                    .label(t.done)
                                     .on_click(move |_, _, cx| {
                                         ov_close.update(cx, |o, cx| o.close_settings(cx));
                                     }),
@@ -461,7 +547,7 @@ pub fn render_settings_dialog_overlay(
 
 fn setting_row(
     title: &'static str,
-    desc: &'static str,
+    desc: impl Into<SharedString>,
     control: AnyElement,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
@@ -486,7 +572,7 @@ fn setting_row(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.muted_foreground)
-                        .child(desc),
+                        .child(desc.into()),
                 ),
         )
         .child(control)
