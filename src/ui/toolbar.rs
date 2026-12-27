@@ -251,6 +251,7 @@ pub fn render_toolbar(
     search_input: &Entity<InputState>,
     overlay: &Entity<UiOverlayState>,
     modal_input: &Entity<InputState>,
+    stash_msg_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
@@ -287,7 +288,9 @@ pub fn render_toolbar(
     let overlay_for_fetch = overlay.clone();
     let overlay_for_pull = overlay.clone();
     let overlay_for_push = overlay.clone();
+    let overlay_for_stash = overlay.clone();
     let modal_input_for_branch = modal_input.clone();
+    let stash_input_for_btn = stash_msg_input.clone();
     let has_active_repo = active_repo.is_some();
 
     v_flex()
@@ -387,6 +390,21 @@ pub fn render_toolbar(
                                             PushDialogState::new(branches, remotes, None, None),
                                             cx,
                                         );
+                                    });
+                                }
+                            },
+                        ))
+                        .child(toolbar_icon_btn(
+                            "btn-stash",
+                            IconName::Inbox,
+                            "储藏",
+                            false,
+                            None,
+                            cx,
+                            move |_, window, cx| {
+                                if has_active_repo {
+                                    overlay_for_stash.update(cx, |o, cx| {
+                                        o.open_stash_dialog(&stash_input_for_btn, window, cx);
                                     });
                                 }
                             },

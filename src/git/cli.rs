@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -40,6 +41,65 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
         };
         bail!("{detail}");
     }
+}
+
+/// 通过标准输入向 `git.exe` 传入数据（如 `git apply -` 补丁内容）
+pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动 git {} 失败，请确认本机已安装 git.exe", args.join(" ")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_data.as_bytes())
+            .with_context(|| format!("向 git {} 写入标准输入失败", args.join(" ")))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("等待 git {} 结束失败", args.join(" ")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if output.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("退出码 {:?}", output.status.code())
+        };
+        bail!("{detail}");
+    }
+}
+
+/// 应用 Unified Patch（支持按块/按行暂存、取消暂存与丢弃工作区变更）
+pub fn apply_patch(repo_path: &Path, patch: &str, cached: bool, reverse: bool) -> Result<String> {
+    let mut args = vec!["apply", "--unidiff-zero", "--whitespace=nowarn"];
+    if cached {
+        args.push("--cached");
+    }
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    run_git_with_stdin(repo_path, &args, patch)
 }
 
 fn fetch_args(remote: Option<&str>, fetch_all: bool) -> Vec<String> {
@@ -266,6 +326,92 @@ pub fn stash_paths(repo_path: &Path, paths: &[String]) -> Result<String> {
         args.push(p.as_str());
     }
     run_git(repo_path, &args)
+}
+
+pub fn stash_save(repo_path: &Path, message: Option<&str>, include_untracked: bool) -> Result<String> {
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("-u");
+    }
+    let trimmed = message.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(msg) = trimmed {
+        args.push("-m");
+        args.push(msg);
+    }
+    run_git(repo_path, &args)
+}
+
+pub fn stash_apply(repo_path: &Path, index: usize) -> Result<String> {
+    let target = format!("stash@{{{index}}}");
+    run_git(repo_path, &["stash", "apply", &target])
+}
+
+pub fn stash_pop(repo_path: &Path, index: usize) -> Result<String> {
+    let target = format!("stash@{{{index}}}");
+    run_git(repo_path, &["stash", "pop", &target])
+}
+
+pub fn stash_drop(repo_path: &Path, index: usize) -> Result<String> {
+    let target = format!("stash@{{{index}}}");
+    run_git(repo_path, &["stash", "drop", &target])
+}
+
+pub fn stash_clear(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["stash", "clear"])
+}
+
+pub fn stash_rename(repo_path: &Path, index: usize, new_message: &str) -> Result<String> {
+    let new_message = new_message.trim();
+    if new_message.is_empty() {
+        bail!("储藏备注不能为空");
+    }
+    let target = format!("stash@{{{index}}}");
+    let oid = run_git(repo_path, &["rev-parse", &target])?;
+    let oid = oid.trim();
+    if oid.is_empty() {
+        bail!("找不到储藏 {target}");
+    }
+    run_git(repo_path, &["stash", "drop", &target])?;
+    run_git(repo_path, &["stash", "store", "-m", new_message, oid])?;
+    Ok(format!("已将储藏重命名为「{new_message}」"))
+}
+
+pub fn stash_show_patch(repo_path: &Path, index: usize) -> Result<String> {
+    let target = format!("stash@{{{index}}}");
+    match run_git(
+        repo_path,
+        &["stash", "show", "-p", "--include-untracked", &target],
+    ) {
+        Ok(out) => Ok(out),
+        Err(_) => run_git(repo_path, &["stash", "show", "-p", &target]),
+    }
+}
+
+pub fn submodule_update_all(repo_path: &Path, recursive: bool) -> Result<String> {
+    if recursive {
+        run_git(repo_path, &["submodule", "update", "--init", "--recursive"])
+    } else {
+        run_git(repo_path, &["submodule", "update", "--init"])
+    }
+}
+
+pub fn submodule_update_one(repo_path: &Path, path: &str) -> Result<String> {
+    run_git(repo_path, &["submodule", "update", "--init", "--", path])
+}
+
+pub fn submodule_sync(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["submodule", "sync", "--recursive"])
+}
+
+pub fn submodule_add(repo_path: &Path, url: &str, path: Option<&str>) -> Result<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("子模块仓库地址不能为空");
+    }
+    match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => run_git(repo_path, &["submodule", "add", url, p]),
+        None => run_git(repo_path, &["submodule", "add", url]),
+    }
 }
 
 pub fn add_to_gitignore(repo_path: &Path, pattern: &str) -> Result<String> {

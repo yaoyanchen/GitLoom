@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use git2::{
-    BranchType, Delta, DiffFindOptions, DiffOptions, Oid, Repository, Sort, Status, StatusOptions,
+    BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, Sort, Status,
+    StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
 };
 
 use crate::git::types::{
     BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffHunk, DiffLine, FileChangeKind,
-    RefBadge, TagInfo, WorkingTreeFile, WorkingTreeStatus,
+    FilePreviewContent, RefBadge, StashEntry, SubmoduleInfo, SubmoduleStatusKind, TagInfo,
+    TreeEntryItem, WorkingTreeFile, WorkingTreeStatus,
 };
 
 /// 基于 git2 (libgit2) 的只读仓库访问器
@@ -362,7 +364,14 @@ impl GitReader {
                             });
                         }
                     }
-                    hunks.push(DiffHunk { header, lines });
+                    hunks.push(DiffHunk {
+                        header,
+                        old_start: hunk.old_start(),
+                        old_lines: hunk.old_lines(),
+                        new_start: hunk.new_start(),
+                        new_lines: hunk.new_lines(),
+                        lines,
+                    });
                 }
             }
 
@@ -491,6 +500,10 @@ impl GitReader {
                                 deletions: 0,
                                 hunks: vec![DiffHunk {
                                     header: format!("@@ -0,0 +1,{additions} @@ (新文件)"),
+                                    old_start: 0,
+                                    old_lines: 0,
+                                    new_start: 1,
+                                    new_lines: additions as u32,
                                     lines,
                                 }],
                             }));
@@ -501,6 +514,195 @@ impl GitReader {
         }
 
         Ok(None)
+    }
+
+    /// 读取仓库全部储藏（Stash）列表（按 stash@{0}, stash@{1}... 顺序）
+    pub fn load_stashes(&mut self) -> Result<Vec<StashEntry>> {
+        let mut raw: Vec<(usize, String, Oid)> = Vec::new();
+        self.repo.stash_foreach(|index, message, oid| {
+            raw.push((index, message.to_string(), *oid));
+            true
+        })?;
+
+        let mut entries = Vec::with_capacity(raw.len());
+        for (index, message, oid) in raw {
+            let timestamp = self
+                .repo
+                .find_commit(oid)
+                .map(|c| c.time().seconds())
+                .unwrap_or(0);
+            entries.push(StashEntry {
+                index,
+                name: format!("stash@{{{index}}}"),
+                oid: oid.to_string(),
+                message,
+                timestamp,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// 读取单条 Stash 的详情与完整文件 Diff（同时包含 `-u` 储藏的未跟踪文件）
+    pub fn load_stash_detail(&self, oid_hex: &str) -> Result<CommitDetail> {
+        let mut detail = self.load_commit_detail(oid_hex)?;
+        let oid = Oid::from_str(oid_hex)?;
+        let commit = self.repo.find_commit(oid)?;
+        // git stash push -u 会在第 3 个父提交（index 2）保存未跟踪文件树
+        if commit.parent_count() >= 3 {
+            if let Ok(untracked_commit) = commit.parent(2) {
+                if let Ok(untracked_tree) = untracked_commit.tree() {
+                    let mut diff_opts = DiffOptions::new();
+                    diff_opts.context_lines(3);
+                    if let Ok(untracked_diff) = self.repo.diff_tree_to_tree(
+                        None,
+                        Some(&untracked_tree),
+                        Some(&mut diff_opts),
+                    ) {
+                        if let Ok(mut extra_files) = Self::collect_diff_files(&untracked_diff) {
+                            for f in &mut extra_files {
+                                f.kind = FileChangeKind::Untracked;
+                            }
+                            detail.files.extend(extra_files);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(detail)
+    }
+
+    /// 读取指定提交快照下的完整文件树路径列表（最多 50,000 条）
+    pub fn load_commit_tree(&self, oid_hex: &str) -> Result<Vec<TreeEntryItem>> {
+        const MAX_TREE_ENTRIES: usize = 50_000;
+        let oid = Oid::from_str(oid_hex)
+            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let mut items = Vec::new();
+
+        tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+            if items.len() >= MAX_TREE_ENTRIES {
+                return TreeWalkResult::Abort;
+            }
+            if entry.kind() == Some(ObjectType::Blob) {
+                if let Some(name) = entry.name() {
+                    let path = if root.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{root}{name}")
+                    };
+                    items.push(TreeEntryItem {
+                        path,
+                        oid: entry.id().to_string(),
+                    });
+                }
+            }
+            TreeWalkResult::Ok
+        })?;
+
+        Ok(items)
+    }
+
+    /// 读取指定提交中单个文件的内容预览（自动检测二进制并限制大文件预览大小）
+    pub fn load_blob_preview(
+        &self,
+        commit_oid: &str,
+        file_path: &str,
+    ) -> Result<FilePreviewContent> {
+        const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+        let oid = Oid::from_str(commit_oid)
+            .with_context(|| format!("无效的 Commit Hash: {commit_oid}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let entry = tree
+            .get_path(Path::new(file_path))
+            .with_context(|| format!("提交中找不到文件: {file_path}"))?;
+        let obj = entry.to_object(&self.repo)?;
+        let Some(blob) = obj.as_blob() else {
+            return Ok(FilePreviewContent {
+                path: file_path.to_string(),
+                content: None,
+                is_binary: true,
+                size: 0,
+                truncated: false,
+            });
+        };
+
+        let bytes = blob.content();
+        let size = bytes.len() as u64;
+        let check_len = bytes.len().min(8192);
+        if bytes[..check_len].contains(&0) {
+            return Ok(FilePreviewContent {
+                path: file_path.to_string(),
+                content: None,
+                is_binary: true,
+                size,
+                truncated: false,
+            });
+        }
+
+        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+        let slice = if truncated {
+            &bytes[..MAX_PREVIEW_BYTES]
+        } else {
+            bytes
+        };
+        let text = String::from_utf8_lossy(slice).into_owned();
+        Ok(FilePreviewContent {
+            path: file_path.to_string(),
+            content: Some(text),
+            is_binary: false,
+            size,
+            truncated,
+        })
+    }
+
+    /// 读取仓库中所有已配置的子模块（Submodules）及其当前状态
+    pub fn load_submodules(&self) -> Result<Vec<SubmoduleInfo>> {
+        let Ok(submodules) = self.repo.submodules() else {
+            return Ok(Vec::new());
+        };
+        let mut list = Vec::with_capacity(submodules.len());
+        for sm in submodules {
+            let name = sm.name().unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let path = sm.path().to_string_lossy().replace('\\', "/");
+            let url = sm.url().map(ToOwned::to_owned);
+            let head_oid = sm.head_id().map(|id| id.to_string());
+            let workdir_oid = sm.workdir_id().map(|id| id.to_string());
+            let status = match self.repo.submodule_status(&name, SubmoduleIgnore::Unspecified) {
+                Ok(st) => {
+                    if st.contains(SubmoduleStatus::WD_UNINITIALIZED) {
+                        SubmoduleStatusKind::Uninitialized
+                    } else if !st.contains(SubmoduleStatus::IN_WD) {
+                        SubmoduleStatusKind::Missing
+                    } else if st.intersects(
+                        SubmoduleStatus::WD_INDEX_MODIFIED
+                            | SubmoduleStatus::WD_WD_MODIFIED
+                            | SubmoduleStatus::WD_UNTRACKED,
+                    ) {
+                        SubmoduleStatusKind::Modified
+                    } else if st.contains(SubmoduleStatus::WD_MODIFIED) {
+                        SubmoduleStatusKind::OutOfSync
+                    } else {
+                        SubmoduleStatusKind::Clean
+                    }
+                }
+                Err(_) => SubmoduleStatusKind::Uninitialized,
+            };
+            list.push(SubmoduleInfo {
+                name,
+                path,
+                url,
+                head_oid,
+                workdir_oid,
+                status,
+            });
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
     }
 }
 
@@ -638,6 +840,74 @@ mod tests {
         assert_eq!(status.unstaged.len(), 1);
         assert_eq!(status.unstaged[0].path, "notes.md");
         assert_eq!(status.unstaged[0].kind, Some(FileChangeKind::Untracked));
+
+        // Commit tree & blob preview
+        let tree_items = reader.load_commit_tree(&c2_oid.to_string()).unwrap();
+        assert_eq!(tree_items.len(), 1);
+        assert_eq!(tree_items[0].path, "hello.txt");
+        let preview = reader
+            .load_blob_preview(&c2_oid.to_string(), "hello.txt")
+            .unwrap();
+        assert!(!preview.is_binary);
+        assert_eq!(preview.content.as_deref(), Some("line1\nline2\n"));
+
+        // Submodules (empty by default)
+        assert!(reader.load_submodules().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stash_save_list_detail_rename_patch_and_drop() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("stash_e2e");
+        cli::run_git(&dir, &["init"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        fs::write(dir.join("base.txt"), "v1\n").unwrap();
+        cli::run_git(&dir, &["add", "base.txt"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "init"]).unwrap();
+
+        // 修改已跟踪文件并新增未跟踪文件
+        fs::write(dir.join("base.txt"), "v1\nv2\n").unwrap();
+        fs::write(dir.join("new_file.txt"), "hello untracked\n").unwrap();
+
+        cli::stash_save(&dir, Some("临时保存"), true).unwrap();
+
+        let mut reader = GitReader::open(&dir).unwrap();
+        let stashes = reader.load_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].index, 0);
+        assert!(stashes[0].message.contains("临时保存"));
+
+        // 详情中应包含已跟踪改动与未跟踪新文件
+        let detail = reader.load_stash_detail(&stashes[0].oid).unwrap();
+        assert!(detail.files.iter().any(|f| f.path == "base.txt"));
+        assert!(detail.files.iter().any(|f| f.path == "new_file.txt"));
+
+        // 导出补丁文本
+        let patch_text = cli::stash_show_patch(&dir, 0).unwrap();
+        assert!(patch_text.contains("base.txt"));
+        assert!(patch_text.contains("+v2"));
+
+        // 重命名储藏
+        cli::stash_rename(&dir, 0, "重命名后的储藏").unwrap();
+        let renamed = reader.load_stashes().unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert!(renamed[0].message.contains("重命名后的储藏"));
+
+        // 应用并删除储藏
+        cli::stash_apply(&dir, 0).unwrap();
+        let restored = fs::read_to_string(dir.join("base.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(restored, "v1\nv2\n");
+        assert!(dir.join("new_file.txt").exists());
+
+        cli::stash_drop(&dir, 0).unwrap();
+        assert!(reader.load_stashes().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

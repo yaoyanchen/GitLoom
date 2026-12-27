@@ -8,6 +8,7 @@ pub mod pull_dialog;
 pub mod push_dialog;
 pub mod rebase_dialog;
 pub mod sidebar;
+pub mod stash_view;
 pub mod toolbar;
 pub mod win_theme;
 pub mod workspace;

@@ -12,7 +12,10 @@ use gpui_kit::*;
 use crate::git::types::{DiffViewMode, FileChangeKind, WorkingTreeFile};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
-use crate::ui::diff_view::{file_kind_badge, render_split_diff, render_unified_diff};
+use crate::ui::diff_view::{
+    InteractiveDiffCtx, file_kind_badge, render_split_diff_interactive,
+    render_unified_diff_interactive,
+};
 
 /// 嵌套目录树节点（文件夹优先按字母排序，文件随后按字母排序）
 #[derive(Default)]
@@ -511,6 +514,8 @@ pub fn render_changes_view(
     let collapsed = state.collapsed_groups.clone();
     let selected_wt = state.selected_wt_file.clone();
     let wt_diff = state.selected_wt_diff.clone();
+    let selected_diff_lines = state.selected_diff_lines.clone();
+    let selected_line_count = selected_diff_lines.len();
     let diff_mode = state.diff_mode;
     let is_busy = state.is_busy;
 
@@ -525,6 +530,9 @@ pub fn render_changes_view(
     let body_for_commit = commit_body_input.clone();
     let repo_unified = repo.clone();
     let repo_split = repo.clone();
+    let repo_stage_lines = repo.clone();
+    let repo_clear_lines = repo.clone();
+    let overlay_discard_lines = overlay.clone();
 
     let unstaged_panel = render_tree_section(
         "wt-unstaged-tree",
@@ -602,7 +610,73 @@ pub fn render_changes_view(
                         )
                         .child(
                             h_flex()
+                                .items_center()
                                 .gap(px(4.0))
+                                .when(selected_line_count > 0 && selected_wt.is_some(), |bar| {
+                                    let (sel_path, sel_staged) = selected_wt.clone().unwrap();
+                                    let path_for_discard = sel_path.clone();
+                                    bar.child(
+                                        div()
+                                            .pr(px(4.0))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(0x3B82F6))
+                                            .child(format!("已选 {selected_line_count} 行")),
+                                    )
+                                    .child(
+                                        Button::new("wt-stage-sel-lines")
+                                            .primary()
+                                            .xsmall()
+                                            .label(if sel_staged {
+                                                "取消暂存选中行"
+                                            } else {
+                                                "暂存选中行"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                if sel_staged {
+                                                    repo_stage_lines.update(cx, |r, cx| {
+                                                        r.run_unstage_selected_lines(cx)
+                                                    });
+                                                } else {
+                                                    repo_stage_lines.update(cx, |r, cx| {
+                                                        r.run_stage_selected_lines(cx)
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .when(!sel_staged, |row| {
+                                        row.child(
+                                            Button::new("wt-discard-sel-lines")
+                                                .danger()
+                                                .xsmall()
+                                                .label("丢弃选中行")
+                                                .on_click(move |_, _, cx| {
+                                                    overlay_discard_lines.update(cx, |o, cx| {
+                                                        o.open_confirm(
+                                                            ConfirmModalKind::DiscardSelectedLines {
+                                                                count: selected_line_count,
+                                                                file_path: path_for_discard.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("wt-clear-sel-lines")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("清除")
+                                            .on_click(move |_, _, cx| {
+                                                repo_clear_lines.update(cx, |r, cx| {
+                                                    r.clear_selected_diff_lines(cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme.border),
+                                    )
+                                })
                                 .child(
                                     Button::new("wt-diff-unified")
                                         .xsmall()
@@ -640,12 +714,24 @@ pub fn render_changes_view(
                         .flex_1()
                         .w_full()
                         .min_h_0()
-                        .child(match wt_diff.as_ref() {
-                            Some(file) => match diff_mode {
-                                DiffViewMode::Unified => render_unified_diff(file, cx),
-                                DiffViewMode::SideBySide => render_split_diff(file, cx),
-                            },
-                            None => v_flex()
+                        .child(match (wt_diff.as_ref(), selected_wt.as_ref()) {
+                            (Some(file), Some((_, is_staged))) => {
+                                let interactive = InteractiveDiffCtx {
+                                    staged: *is_staged,
+                                    selected_lines: &selected_diff_lines,
+                                    repo,
+                                    overlay,
+                                };
+                                match diff_mode {
+                                    DiffViewMode::Unified => {
+                                        render_unified_diff_interactive(file, interactive, cx)
+                                    }
+                                    DiffViewMode::SideBySide => {
+                                        render_split_diff_interactive(file, interactive, cx)
+                                    }
+                                }
+                            }
+                            _ => v_flex()
                                 .size_full()
                                 .items_center()
                                 .justify_center()

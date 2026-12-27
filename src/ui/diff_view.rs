@@ -1,14 +1,21 @@
+use std::collections::{BTreeMap, HashSet};
+
 use chrono::{DateTime, Local};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::git::types::{CommitDetail, DiffFile, DiffLine, DiffViewMode, FileChangeKind, RefBadge};
+use crate::git::types::{
+    CommitDetail, DiffFile, DiffLine, DiffViewMode, FileChangeKind, FilePreviewContent, RefBadge,
+    TreeEntryItem,
+};
 use crate::state::repo_state::{DetailTab, RepoState, StatusBannerKind};
 use crate::ui::avatar::render_author_avatar;
 use crate::ui::commit_graph::render_ref_badge;
+use crate::ui::context_menu::{ConfirmModalKind, UiOverlayState};
 
 fn format_full_timestamp(ts: i64) -> String {
     DateTime::from_timestamp(ts, 0)
@@ -370,7 +377,104 @@ fn render_details_tab(
         .into_any_element()
 }
 
+/// 本地更改 Diff 的按块/按行交互上下文
+pub(crate) struct InteractiveDiffCtx<'a> {
+    pub staged: bool,
+    pub selected_lines: &'a HashSet<(usize, usize)>,
+    pub repo: &'a Entity<RepoState>,
+    pub overlay: &'a Entity<UiOverlayState>,
+}
+
 pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
+    render_unified_diff_impl(file, None, cx)
+}
+
+pub(crate) fn render_unified_diff_interactive(
+    file: &DiffFile,
+    interactive: InteractiveDiffCtx<'_>,
+    cx: &App,
+) -> AnyElement {
+    render_unified_diff_impl(file, Some(interactive), cx)
+}
+
+fn render_hunk_header(
+    hunk_idx: usize,
+    header: String,
+    file_path: &str,
+    hunk_bg: Rgba,
+    interactive: Option<&InteractiveDiffCtx<'_>>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut bar = h_flex()
+        .w_full()
+        .px(px(10.0))
+        .py(px(3.0))
+        .gap(px(8.0))
+        .items_center()
+        .justify_between()
+        .bg(hunk_bg)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(theme.muted_foreground)
+                .child(header),
+        );
+
+    if let Some(ctx) = interactive {
+        let staged = ctx.staged;
+        let repo_stage = ctx.repo.clone();
+        let overlay_discard = ctx.overlay.clone();
+        let path_for_discard = file_path.to_string();
+        bar = bar.child(
+            h_flex()
+                .flex_none()
+                .gap(px(4.0))
+                .when(!staged, |row| {
+                    row.child(
+                        Button::new(("hunk-discard", hunk_idx))
+                            .ghost()
+                            .xsmall()
+                            .label("丢弃块")
+                            .on_click(move |_, _, cx| {
+                                overlay_discard.update(cx, |o, cx| {
+                                    o.open_confirm(
+                                        ConfirmModalKind::DiscardHunk {
+                                            hunk_idx,
+                                            file_path: path_for_discard.clone(),
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    Button::new(("hunk-stage-toggle", hunk_idx))
+                        .outline()
+                        .xsmall()
+                        .label(if staged { "取消暂存块" } else { "暂存块" })
+                        .on_click(move |_, _, cx| {
+                            if staged {
+                                repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
+                            } else {
+                                repo_stage.update(cx, |r, cx| r.run_stage_hunk(hunk_idx, cx));
+                            }
+                        }),
+                ),
+        );
+    }
+
+    bar.into_any_element()
+}
+
+fn render_unified_diff_impl(
+    file: &DiffFile,
+    interactive: Option<InteractiveDiffCtx<'_>>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let mono = theme.mono_font_family.clone();
     let is_dark = theme.is_dark();
@@ -384,6 +488,11 @@ pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
         rgba(0x991B1B55)
     } else {
         rgba(0xFEE2E2FF)
+    };
+    let sel_bg = if is_dark {
+        rgba(0x1D4ED866)
+    } else {
+        rgba(0xBFDBFEFF)
     };
     let hunk_bg = if is_dark {
         rgba(0x1E3A5F66)
@@ -408,32 +517,76 @@ pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
         .overflow_y_scrollbar()
         .font_family(mono)
         .text_size(px(13.0))
-        .children(file.hunks.iter().map(|hunk| {
+        .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
             v_flex()
                 .w_full()
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(3.0))
-                        .bg(hunk_bg)
-                        .text_color(theme.muted_foreground)
-                        .child(hunk.header.clone()),
-                )
-                .children(hunk.lines.iter().map(|line| {
-                    let bg = match line.origin {
-                        '+' => Some(add_bg),
-                        '-' => Some(del_bg),
-                        _ => None,
+                .child(render_hunk_header(
+                    hunk_idx,
+                    hunk.header.clone(),
+                    &file.path,
+                    hunk_bg,
+                    interactive.as_ref(),
+                    cx,
+                ))
+                .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
+                    let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
+                    let is_selected = interactive
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.selected_lines.contains(&(hunk_idx, line_idx)));
+                    let bg = if is_selected {
+                        Some(sel_bg)
+                    } else {
+                        match line.origin {
+                            '+' => Some(add_bg),
+                            '-' => Some(del_bg),
+                            _ => None,
+                        }
                     };
                     let old_no = line.old_lineno.map(|n| n.to_string()).unwrap_or_default();
                     let new_no = line.new_lineno.map(|n| n.to_string()).unwrap_or_default();
+                    let repo_toggle = interactive.as_ref().map(|ctx| ctx.repo.clone());
 
                     h_flex()
+                        .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
                         .w_full()
                         .px(px(6.0))
                         .py(px(1.0))
                         .when_some(bg, |el, color| el.bg(color))
+                        .when(is_selected, |el| {
+                            el.border_l_2().border_color(rgb(0x3B82F6))
+                        })
+                        .when(is_selectable, |el| {
+                            el.cursor_pointer().on_click(move |_, _, cx| {
+                                if let Some(repo) = &repo_toggle {
+                                    repo.update(cx, |r, cx| {
+                                        r.toggle_diff_line(hunk_idx, line_idx, cx)
+                                    });
+                                }
+                            })
+                        })
+                        .when(interactive.is_some(), |el| {
+                            el.child(
+                                div()
+                                    .w(px(18.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(if is_selected {
+                                        rgb(0x3B82F6).into()
+                                    } else {
+                                        theme.muted_foreground.opacity(0.45)
+                                    })
+                                    .child(if !is_selectable {
+                                        ""
+                                    } else if is_selected {
+                                        "☑"
+                                    } else {
+                                        "☐"
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .w(px(44.0))
@@ -476,6 +629,22 @@ pub(crate) fn render_unified_diff(file: &DiffFile, cx: &App) -> AnyElement {
 }
 
 pub(crate) fn render_split_diff(file: &DiffFile, cx: &App) -> AnyElement {
+    render_split_diff_impl(file, None, cx)
+}
+
+pub(crate) fn render_split_diff_interactive(
+    file: &DiffFile,
+    interactive: InteractiveDiffCtx<'_>,
+    cx: &App,
+) -> AnyElement {
+    render_split_diff_impl(file, Some(interactive), cx)
+}
+
+fn render_split_diff_impl(
+    file: &DiffFile,
+    interactive: Option<InteractiveDiffCtx<'_>>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let mono = theme.mono_font_family.clone();
     let is_dark = theme.is_dark();
@@ -514,19 +683,18 @@ pub(crate) fn render_split_diff(file: &DiffFile, cx: &App) -> AnyElement {
         .overflow_y_scrollbar()
         .font_family(mono)
         .text_size(px(13.0))
-        .children(file.hunks.iter().map(|hunk| {
+        .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
             let split_rows = build_split_rows(&hunk.lines);
             v_flex()
                 .w_full()
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(3.0))
-                        .bg(hunk_bg)
-                        .text_color(theme.muted_foreground)
-                        .child(hunk.header.clone()),
-                )
+                .child(render_hunk_header(
+                    hunk_idx,
+                    hunk.header.clone(),
+                    &file.path,
+                    hunk_bg,
+                    interactive.as_ref(),
+                    cx,
+                ))
                 .children(split_rows.into_iter().map(|row| {
                     let left_bg = match row.left {
                         Some(l) if l.origin == '-' => Some(del_bg),
@@ -616,6 +784,390 @@ pub(crate) fn render_split_diff(file: &DiffFile, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Default)]
+struct CommitTreeDir {
+    dirs: BTreeMap<String, CommitTreeDir>,
+    files: Vec<(String, String)>,
+}
+
+impl CommitTreeDir {
+    fn insert(&mut self, full_path: &str) {
+        let normalized = full_path.replace('\\', "/");
+        let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut cur = self;
+        for dir in &parts[..parts.len() - 1] {
+            cur = cur.dirs.entry((*dir).to_string()).or_default();
+        }
+        let leaf = (*parts.last().unwrap()).to_string();
+        cur.files.push((leaf, normalized));
+    }
+}
+
+enum FlatCommitTreeRow {
+    Dir {
+        name: String,
+        rel_path: String,
+        depth: usize,
+        is_collapsed: bool,
+    },
+    File {
+        leaf_name: String,
+        full_path: String,
+        depth: usize,
+    },
+}
+
+fn flatten_commit_tree(
+    node: &CommitTreeDir,
+    prefix: &str,
+    depth: usize,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<FlatCommitTreeRow>,
+) {
+    for (dir_name, child) in &node.dirs {
+        let rel_path = if prefix.is_empty() {
+            dir_name.clone()
+        } else {
+            format!("{prefix}/{dir_name}")
+        };
+        let group_key = format!("tree/{rel_path}");
+        let is_collapsed = collapsed.contains(&group_key);
+        out.push(FlatCommitTreeRow::Dir {
+            name: dir_name.clone(),
+            rel_path: rel_path.clone(),
+            depth,
+            is_collapsed,
+        });
+        if !is_collapsed {
+            flatten_commit_tree(child, &rel_path, depth + 1, collapsed, out);
+        }
+    }
+    let mut files = node.files.clone();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (leaf_name, full_path) in files {
+        out.push(FlatCommitTreeRow::File {
+            leaf_name,
+            full_path,
+            depth,
+        });
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn render_file_tree_tab(
+    entries: &[TreeEntryItem],
+    collapsed: &HashSet<String>,
+    selected_file: &Option<String>,
+    preview: Option<&FilePreviewContent>,
+    is_loading_tree: bool,
+    is_loading_preview: bool,
+    repo: &Entity<RepoState>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let folder_color = if is_dark {
+        rgb(0xEAB308)
+    } else {
+        rgb(0xD97706)
+    };
+    let active_bg = if is_dark {
+        rgba(0x1E3A8A88)
+    } else {
+        rgba(0xDBEAFEFF)
+    };
+
+    let mut root = CommitTreeDir::default();
+    for item in entries {
+        root.insert(&item.path);
+    }
+    let mut flat_rows = Vec::new();
+    flatten_commit_tree(&root, "", 0, collapsed, &mut flat_rows);
+
+    h_flex()
+        .size_full()
+        .child(
+            // 左侧提交文件树
+            v_flex()
+                .id("commit-tree-scroll")
+                .w(px(280.0))
+                .h_full()
+                .flex_none()
+                .overflow_y_scrollbar()
+                .border_r_1()
+                .border_color(theme.border)
+                .p(px(6.0))
+                .gap(px(1.0))
+                .child(if is_loading_tree {
+                    div()
+                        .p(px(10.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.muted_foreground)
+                        .child("正在加载提交文件树...")
+                        .into_any_element()
+                } else if flat_rows.is_empty() {
+                    div()
+                        .p(px(10.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.muted_foreground)
+                        .child("该提交快照中没有文件")
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .gap(px(1.0))
+                        .children(flat_rows.into_iter().enumerate().map(|(idx, row)| match row {
+                            FlatCommitTreeRow::Dir {
+                                name,
+                                rel_path,
+                                depth,
+                                is_collapsed,
+                            } => {
+                                let indent = px((depth as f32) * 14.0 + 4.0);
+                                let group_key = format!("tree/{rel_path}");
+                                let repo_toggle = repo.clone();
+                                h_flex()
+                                    .id(("commit-tree-dir", idx))
+                                    .w_full()
+                                    .pl(indent)
+                                    .pr(px(6.0))
+                                    .py(px(3.5))
+                                    .gap(px(5.0))
+                                    .rounded(px(4.0))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(theme.secondary))
+                                    .on_click(move |_, _, cx| {
+                                        repo_toggle.update(cx, |r, cx| {
+                                            r.toggle_group(group_key.clone(), cx);
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(if is_collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        Icon::new(if is_collapsed {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .size(px(13.5))
+                                        .text_color(folder_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.foreground)
+                                            .child(name),
+                                    )
+                                    .into_any_element()
+                            }
+                            FlatCommitTreeRow::File {
+                                leaf_name,
+                                full_path,
+                                depth,
+                            } => {
+                                let indent = px((depth as f32) * 14.0 + 20.0);
+                                let is_sel = selected_file.as_deref() == Some(full_path.as_str());
+                                let repo_sel = repo.clone();
+                                h_flex()
+                                    .id(("commit-tree-file", idx))
+                                    .w_full()
+                                    .pl(indent)
+                                    .pr(px(6.0))
+                                    .py(px(3.5))
+                                    .gap(px(5.0))
+                                    .rounded(px(4.0))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .when(is_sel, |el| el.bg(active_bg))
+                                    .when(!is_sel, |el| {
+                                        el.hover(|h| h.bg(theme.secondary.opacity(0.7)))
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        repo_sel.update(cx, |r, cx| {
+                                            r.select_tree_file(full_path.clone(), cx);
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(IconName::File)
+                                            .size(px(12.5))
+                                            .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.foreground)
+                                            .child(leaf_name),
+                                    )
+                                    .into_any_element()
+                            }
+                        }))
+                        .into_any_element()
+                }),
+        )
+        .child(
+            // 右侧文件内容预览
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .child(match preview {
+                    Some(p) => {
+                        let path_copy = p.path.clone();
+                        let repo_copy = repo.clone();
+                        let size_text = format_byte_size(p.size);
+                        v_flex()
+                            .size_full()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.title_bar)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(12.0))
+                                            .text_color(theme.foreground)
+                                            .child(p.path.clone()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if p.truncated {
+                                                        format!("{size_text}（已截断预览前 256 KB）")
+                                                    } else {
+                                                        size_text
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("tree-copy-path")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("复制路径")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                path_copy.clone(),
+                                                            ),
+                                                        );
+                                                        repo_copy.update(cx, |r, cx| {
+                                                            r.show_feedback(
+                                                                StatusBannerKind::Success,
+                                                                format!("✓ 已复制路径：{path_copy}"),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(if p.is_binary {
+                                v_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("二进制文件（{}），暂不支持文本预览", format_byte_size(p.size)))
+                                    .into_any_element()
+                            } else {
+                                let text = p.content.as_deref().unwrap_or("");
+                                let lines: Vec<(usize, String)> = text
+                                    .lines()
+                                    .take(3000)
+                                    .enumerate()
+                                    .map(|(i, l)| (i + 1, l.to_string()))
+                                    .collect();
+                                v_flex()
+                                    .id("commit-tree-preview-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(12.5))
+                                    .py(px(6.0))
+                                    .children(lines.into_iter().map(|(lineno, content)| {
+                                        h_flex()
+                                            .w_full()
+                                            .px(px(8.0))
+                                            .py(px(1.0))
+                                            .child(
+                                                div()
+                                                    .w(px(48.0))
+                                                    .flex_none()
+                                                    .pr(px(10.0))
+                                                    .text_right()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(lineno.to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_color(theme.foreground)
+                                                    .child(content),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            })
+                            .into_any_element()
+                    }
+                    None => v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(if is_loading_preview {
+                            "正在读取文件内容..."
+                        } else {
+                            "点击左侧文件树中的任意文件即可预览该提交时的完整内容"
+                        })
+                        .into_any_element(),
+                }),
+        )
+        .into_any_element()
+}
+
 pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement {
     let state = repo.read(cx);
     let detail_tab = state.detail_tab;
@@ -624,11 +1176,18 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
     let selected_file_idx = state.selected_file_index;
     let detail = state.selected_diff.clone();
     let refs = state.selected_commit_refs();
+    let tree_entries = state.commit_tree_entries.clone();
+    let collapsed = state.collapsed_groups.clone();
+    let selected_tree_file = state.selected_tree_file.clone();
+    let selected_tree_preview = state.selected_tree_preview.clone();
+    let is_loading_tree = state.is_loading_tree;
+    let is_loading_tree_preview = state.is_loading_tree_preview;
     let theme = cx.theme();
     let is_dark = theme.is_dark();
 
     let repo_tab_details = repo.clone();
     let repo_tab_changes = repo.clone();
+    let repo_tab_tree = repo.clone();
     let repo_unified = repo.clone();
     let repo_split = repo.clone();
 
@@ -637,7 +1196,7 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
         .size_full()
         .bg(theme.background)
         .child(
-            // 底部面板标签栏：提交详情 | 文件变更  +  Unified / Side-by-Side 切换
+            // 底部面板标签栏：提交详情 | 文件变更 | 文件树  +  Unified / Side-by-Side 切换
             h_flex()
                 .w_full()
                 .h(px(36.0))
@@ -703,6 +1262,35 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                 .child(match &detail {
                                     Some(d) => format!("文件变更 ({})", d.files.len()),
                                     None => "文件变更".to_string(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("tab-commit-file-tree")
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .px(px(4.0))
+                                .text_size(px(13.0))
+                                .cursor_pointer()
+                                .when(detail_tab == DetailTab::FileTree, |el| {
+                                    el.font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x2563EB))
+                                        .border_b_2()
+                                        .border_color(rgb(0x2563EB))
+                                })
+                                .when(detail_tab != DetailTab::FileTree, |el| {
+                                    el.text_color(theme.muted_foreground)
+                                        .hover(|h| h.text_color(theme.foreground))
+                                })
+                                .on_click(move |_, _, cx| {
+                                    repo_tab_tree
+                                        .update(cx, |r, cx| r.set_detail_tab(DetailTab::FileTree, cx));
+                                })
+                                .child(if !tree_entries.is_empty() {
+                                    format!("文件树 ({})", tree_entries.len())
+                                } else {
+                                    "文件树".to_string()
                                 }),
                         ),
                 )
@@ -846,6 +1434,16 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                         },
                     ))
                     .into_any_element(),
+                DetailTab::FileTree => render_file_tree_tab(
+                    &tree_entries,
+                    &collapsed,
+                    &selected_tree_file,
+                    selected_tree_preview.as_ref(),
+                    is_loading_tree,
+                    is_loading_tree_preview,
+                    repo,
+                    cx,
+                ),
             },
         }))
 }

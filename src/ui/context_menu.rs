@@ -6,11 +6,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::BranchInfo;
+use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use crate::ui::fetch_dialog::FetchDialogState;
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
+use crate::ui::stash_view::StashDialogState;
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuKind {
@@ -52,6 +54,25 @@ pub enum ContextMenuKind {
         staged: bool,
         items: Vec<(String, bool)>,
     },
+    StashesHeader {
+        position: Point<Pixels>,
+    },
+    StashItem {
+        position: Point<Pixels>,
+        index: usize,
+        name: String,
+        message: String,
+    },
+    SubmodulesHeader {
+        position: Point<Pixels>,
+    },
+    SubmoduleItem {
+        position: Point<Pixels>,
+        name: String,
+        path: String,
+        url: Option<String>,
+        initialized: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +89,11 @@ pub enum InputModalKind {
         old_name: String,
     },
     AddRemote,
+    RenameStash {
+        index: usize,
+        name: String,
+    },
+    AddSubmodule,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +105,22 @@ pub enum ConfirmModalKind {
     DiscardPaths {
         label: String,
         items: Vec<(String, bool)>,
+    },
+    DiscardHunk {
+        hunk_idx: usize,
+        file_path: String,
+    },
+    DiscardSelectedLines {
+        count: usize,
+        file_path: String,
+    },
+    DropStash {
+        index: usize,
+        name: String,
+        message: String,
+    },
+    ClearStashes {
+        count: usize,
     },
     DeleteBranch {
         branch_name: String,
@@ -108,6 +150,7 @@ pub struct UiOverlayState {
     pub pull: Option<PullDialogState>,
     pub push: Option<PushDialogState>,
     pub rebase: Option<RebaseDialogState>,
+    pub stash: Option<StashDialogState>,
 }
 
 impl UiOverlayState {
@@ -119,6 +162,7 @@ impl UiOverlayState {
             || self.pull.is_some()
             || self.push.is_some()
             || self.rebase.is_some()
+            || self.stash.is_some()
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -147,6 +191,7 @@ impl UiOverlayState {
         self.pull = None;
         self.push = None;
         self.rebase = None;
+        self.stash = None;
         self.modal = Some(modal);
         modal_input.update(cx, |input, cx| {
             input.set_value(initial_value.to_string(), window, cx);
@@ -169,6 +214,7 @@ impl UiOverlayState {
         self.pull = None;
         self.push = None;
         self.rebase = None;
+        self.stash = None;
         self.confirm = Some(confirm);
         cx.notify();
     }
@@ -241,6 +287,7 @@ impl UiOverlayState {
         self.fetch = None;
         self.pull = None;
         self.push = None;
+        self.stash = None;
         self.rebase = Some(rebase);
         cx.notify();
     }
@@ -248,6 +295,34 @@ impl UiOverlayState {
     pub fn close_rebase(&mut self, cx: &mut Context<Self>) {
         if self.rebase.is_some() {
             self.rebase = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_stash_dialog(
+        &mut self,
+        stash_msg_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
+        self.push = None;
+        self.rebase = None;
+        self.stash = Some(StashDialogState::default());
+        stash_msg_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_stash(&mut self, cx: &mut Context<Self>) {
+        if self.stash.is_some() {
+            self.stash = None;
             cx.notify();
         }
     }
@@ -261,6 +336,7 @@ impl UiOverlayState {
             self.pull = None;
             self.push = None;
             self.rebase = None;
+            self.stash = None;
             cx.notify();
         }
     }
@@ -351,8 +427,10 @@ fn resolve_branch_upstream_ref(
 /// 渲染浮动右键菜单（点击菜单外区域自动关闭，并自动夹紧在视口内避免裁切）
 pub fn render_context_menu_overlay(
     overlay: &Entity<UiOverlayState>,
+    app_state: &Entity<AppState>,
     repo: &Entity<RepoState>,
     modal_input: &Entity<InputState>,
+    stash_msg_input: &Entity<InputState>,
     viewport: Size<Pixels>,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -1634,6 +1712,318 @@ pub fn render_context_menu_overlay(
 
             (position, list)
         }
+        ContextMenuKind::StashesHeader { position } => {
+            let stash_count = repo.read(cx).stashes.len();
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (o1, si1) = (overlay.clone(), stash_msg_input.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-hdr-new",
+                    "保存储藏 (Save Stash)...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_stash_dialog(&si1, window, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            if stash_count > 0 {
+                list.push(menu_divider(theme).into_any_element());
+                let o2 = overlay.clone();
+                list.push(
+                    menu_item(
+                        "ctx-stash-hdr-clear",
+                        format!("清空全部储藏 ({stash_count} 条)..."),
+                        None,
+                        false,
+                        true,
+                        theme,
+                        move |_, _, cx| {
+                            o2.update(cx, |s, cx| {
+                                s.open_confirm(
+                                    ConfirmModalKind::ClearStashes { count: stash_count },
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
+        ContextMenuKind::StashItem {
+            position,
+            index,
+            name,
+            message,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (r1, o1) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-apply",
+                    "应用 (Apply)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o1.update(cx, |s, cx| s.close_menu(cx));
+                        r1.update(cx, |r, cx| r.run_stash_apply(index, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r2, o2) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-pop",
+                    "弹出 (Pop)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o2.update(cx, |s, cx| s.close_menu(cx));
+                        r2.update(cx, |r, cx| r.run_stash_pop(index, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            let initial_msg = message
+                .split_once(": ")
+                .map(|(_, rest)| rest.to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| message.clone());
+            let (o_ren, mi_ren, n_ren) = (overlay.clone(), modal_input.clone(), name.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-rename",
+                    "重命名...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o_ren.update(cx, |s, cx| {
+                            s.open_modal(
+                                InputModalKind::RenameStash {
+                                    index,
+                                    name: n_ren.clone(),
+                                },
+                                &initial_msg,
+                                &mi_ren,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r_patch, o_patch) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-save-patch",
+                    "另存为补丁...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_patch.update(cx, |s, cx| s.close_menu(cx));
+                        let repo_dir = r_patch.read(cx).repo_path.clone();
+                        let suggested = format!("stash-{index}.patch");
+                        let receiver = cx.prompt_for_new_path(&repo_dir, Some(&suggested));
+                        let repo_handle = r_patch.clone();
+                        cx.spawn(async move |cx| {
+                            if let Ok(Ok(Some(dest))) = receiver.await {
+                                let _ = repo_handle.update(cx, |r, cx| {
+                                    r.run_stash_save_patch(index, dest, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            let (o3, n3, m3) = (overlay.clone(), name.clone(), message.clone());
+            list.push(
+                menu_item(
+                    "ctx-stash-drop",
+                    "删除...",
+                    Some("Delete"),
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o3.update(cx, |s, cx| {
+                            s.open_confirm(
+                                ConfirmModalKind::DropStash {
+                                    index,
+                                    name: n3.clone(),
+                                    message: m3.clone(),
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::SubmodulesHeader { position } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (r1, o1) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-sm-hdr-update-all",
+                    "初始化并更新全部子模块 (Recursive)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o1.update(cx, |s, cx| s.close_menu(cx));
+                        r1.update(cx, |r, cx| r.run_submodule_update_all(true, cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r2, o2) = (repo.clone(), overlay.clone());
+            list.push(
+                menu_item(
+                    "ctx-sm-hdr-sync",
+                    "同步子模块配置 (Sync)",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o2.update(cx, |s, cx| s.close_menu(cx));
+                        r2.update(cx, |r, cx| r.run_submodule_sync(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            let (o3, mi3) = (overlay.clone(), modal_input.clone());
+            list.push(
+                menu_item(
+                    "ctx-sm-hdr-add",
+                    "添加子模块...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o3.update(cx, |s, cx| {
+                            s.open_modal(InputModalKind::AddSubmodule, "", &mi3, window, cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::SubmoduleItem {
+            position,
+            name,
+            path,
+            url,
+            initialized,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let repo_root = repo.read(cx).repo_path.clone();
+            let full_sub_path = repo_root.join(path.replace('/', "\\"));
+
+            let (app_open, o_open, sp_open) = (app_state.clone(), overlay.clone(), full_sub_path);
+            list.push(
+                menu_item(
+                    "ctx-sm-open-tab",
+                    format!("在新标签页中打开「{name}」"),
+                    Some("双击"),
+                    !initialized,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_open.update(cx, |s, cx| s.close_menu(cx));
+                        app_open.update(cx, |s, cx| {
+                            let _ = s.open_repo(sp_open.clone(), cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let (r_upd, o_upd, p_upd) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-sm-update",
+                    "初始化并更新此子模块",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_upd.update(cx, |s, cx| s.close_menu(cx));
+                        r_upd.update(cx, |r, cx| r.run_submodule_update_one(p_upd.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+            let (r_exp, o_exp, p_exp) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-sm-explorer",
+                    "在文件资源管理器中显示",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_exp.update(cx, |s, cx| s.close_menu(cx));
+                        r_exp.update(cx, |r, cx| r.run_reveal_in_explorer(p_exp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            if let Some(u) = url {
+                let (r_url, o_url) = (repo.clone(), overlay.clone());
+                list.push(
+                    menu_item(
+                        "ctx-sm-copy-url",
+                        "复制子模块地址",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_url.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+                            r_url.update(cx, |r, cx| {
+                                r.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 已复制地址：{u}"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
     };
 
     // 按窗口实际视口尺寸夹紧坐标，避免右键靠近右侧/底部边缘时菜单被裁切
@@ -1693,7 +2083,7 @@ pub fn submit_input_modal(
     let value = modal_input.read(cx).value().trim().to_string();
     if value.is_empty() {
         repo.update(cx, |r, cx| {
-            r.show_feedback(StatusBannerKind::Error, "名称不能为空", cx);
+            r.show_feedback(StatusBannerKind::Error, "输入内容不能为空", cx);
         });
         return;
     }
@@ -1714,10 +2104,23 @@ pub fn submit_input_modal(
             let r_url = parts.next().unwrap_or("").trim().to_string();
             repo.update(cx, |r, cx| r.run_add_remote(r_name, r_url, cx));
         }
+        InputModalKind::RenameStash { index, .. } => {
+            repo.update(cx, |r, cx| r.run_stash_rename(index, value, cx));
+        }
+        InputModalKind::AddSubmodule => {
+            let mut parts = value.splitn(2, char::is_whitespace);
+            let url = parts.next().unwrap_or("").trim().to_string();
+            let sub_path = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            repo.update(cx, |r, cx| r.run_submodule_add(url, sub_path, cx));
+        }
     }
 }
 
-/// 渲染居中轻量输入弹窗（新建分支 / 新建标签 / 重命名分支 / 添加远端）
+/// 渲染居中轻量输入弹窗（新建分支 / 新建标签 / 重命名分支 / 添加远端 / 储藏 / 子模块）
 pub fn render_input_modal_overlay(
     overlay: &Entity<UiOverlayState>,
     repo: &Entity<RepoState>,
@@ -1741,6 +2144,16 @@ pub fn render_input_modal_overlay(
             "添加远程仓库",
             "输入「名称 地址」（空格分隔，例如：upstream git@github.com:user/repo.git）".to_string(),
             "添加远端",
+        ),
+        InputModalKind::RenameStash { name, .. } => (
+            "重命名储藏",
+            format!("为储藏 {name} 输入新的备注名称："),
+            "确认重命名",
+        ),
+        InputModalKind::AddSubmodule => (
+            "添加子模块 (Submodule)",
+            "输入「仓库地址 [本地路径]」（空格分隔，路径可省略）".to_string(),
+            "添加子模块",
         ),
     };
 
@@ -1854,6 +2267,31 @@ pub fn render_confirm_modal_overlay(
             ),
             "确认丢弃",
         ),
+        ConfirmModalKind::DiscardHunk { hunk_idx, file_path } => (
+            "确认丢弃变更块",
+            format!(
+                "将丢弃「{file_path}」中的第 {} 个变更块（Hunk），此操作不可撤销。",
+                hunk_idx + 1
+            ),
+            "丢弃此块",
+        ),
+        ConfirmModalKind::DiscardSelectedLines { count, file_path } => (
+            "确认丢弃选中行",
+            format!(
+                "将丢弃「{file_path}」中选中的 {count} 行更改，此操作不可撤销。"
+            ),
+            "丢弃选中行",
+        ),
+        ConfirmModalKind::DropStash { name, message, .. } => (
+            "确认删除储藏",
+            format!("确定永久删除储藏「{name}」（{message}）吗？此操作不可撤销。"),
+            "删除储藏",
+        ),
+        ConfirmModalKind::ClearStashes { count } => (
+            "确认清空全部储藏",
+            format!("确定永久清空全部 {count} 条储藏记录吗？此操作不可撤销。"),
+            "全部清空",
+        ),
         ConfirmModalKind::DeleteBranch { branch_name } => (
             "确认删除本地分支",
             format!("确定删除本地分支「{branch_name}」吗？"),
@@ -1965,6 +2403,28 @@ pub fn render_confirm_modal_overlay(
                                                 let its = items.clone();
                                                 repo_ok.update(cx, |r, cx| {
                                                     r.run_discard_paths(its, lbl, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DiscardHunk { hunk_idx, .. } => {
+                                                let hi = *hunk_idx;
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_discard_hunk(hi, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DiscardSelectedLines { .. } => {
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_discard_selected_lines(cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DropStash { index, .. } => {
+                                                let idx = *index;
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_stash_drop(idx, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::ClearStashes { .. } => {
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_stash_clear(cx)
                                                 });
                                             }
                                             ConfirmModalKind::DeleteBranch { branch_name } => {

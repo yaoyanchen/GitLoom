@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,10 +6,11 @@ use gpui_kit::*;
 
 use crate::config::AppConfig;
 use crate::git::cli;
+use crate::git::patch::{PatchMode, build_hunk_patch, build_lines_patch};
 use crate::git::reader::GitReader;
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffViewMode, MainViewMode, TagInfo,
-    WorkingTreeStatus,
+    BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffViewMode, FilePreviewContent,
+    MainViewMode, StashEntry, SubmoduleInfo, TagInfo, TreeEntryItem, WorkingTreeStatus,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -29,6 +30,7 @@ pub enum DetailTab {
     #[default]
     Details,
     Changes,
+    FileTree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +59,8 @@ struct RepoSnapshot {
     branches: Vec<BranchInfo>,
     tags: Vec<TagInfo>,
     remotes: Vec<String>,
+    stashes: Vec<StashEntry>,
+    submodules: Vec<SubmoduleInfo>,
     commits: Vec<CommitSummary>,
     graph_rows: Vec<GraphRow>,
     head_oid: Option<String>,
@@ -102,6 +106,8 @@ pub struct RepoState {
     pub branches: Vec<BranchInfo>,
     pub tags: Vec<TagInfo>,
     pub remotes: Vec<String>,
+    pub stashes: Vec<StashEntry>,
+    pub submodules: Vec<SubmoduleInfo>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
     pub head_oid: Option<String>,
@@ -114,9 +120,21 @@ pub struct RepoState {
     pub selected_commit: Option<String>,
     pub selected_diff: Option<CommitDetail>,
     pub selected_file_index: usize,
+    pub commit_tree_entries: Vec<TreeEntryItem>,
+    pub commit_tree_oid: Option<String>,
+    pub selected_tree_file: Option<String>,
+    pub selected_tree_preview: Option<FilePreviewContent>,
+    pub is_loading_tree: bool,
+    pub is_loading_tree_preview: bool,
+    pub selected_stash_index: Option<usize>,
+    pub selected_stash_detail: Option<CommitDetail>,
+    pub selected_stash_file_index: usize,
+    pub is_loading_stash: bool,
     pub working_tree: WorkingTreeStatus,
     pub selected_wt_file: Option<(String, bool)>,
     pub selected_wt_diff: Option<DiffFile>,
+    /// 本地更改 Diff 中按行选中的集合，元素为 `(hunk_idx, line_idx)`
+    pub selected_diff_lines: HashSet<(usize, usize)>,
     pub is_loading: bool,
     pub is_loading_diff: bool,
     pub is_busy: bool,
@@ -127,6 +145,9 @@ pub struct RepoState {
     pub list_scroll_handle: UniformListScrollHandle,
     _load_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
+    _tree_task: Option<Task<()>>,
+    _tree_preview_task: Option<Task<()>>,
+    _stash_detail_task: Option<Task<()>>,
     _wt_diff_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
     _avatar_task: Option<Task<()>>,
@@ -147,6 +168,8 @@ impl RepoState {
             branches: Vec::new(),
             tags: Vec::new(),
             remotes: Vec::new(),
+            stashes: Vec::new(),
+            submodules: Vec::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
             head_oid: None,
@@ -159,9 +182,20 @@ impl RepoState {
             selected_commit: None,
             selected_diff: None,
             selected_file_index: 0,
+            commit_tree_entries: Vec::new(),
+            commit_tree_oid: None,
+            selected_tree_file: None,
+            selected_tree_preview: None,
+            is_loading_tree: false,
+            is_loading_tree_preview: false,
+            selected_stash_index: None,
+            selected_stash_detail: None,
+            selected_stash_file_index: 0,
+            is_loading_stash: false,
             working_tree: WorkingTreeStatus::default(),
             selected_wt_file: None,
             selected_wt_diff: None,
+            selected_diff_lines: HashSet::new(),
             is_loading: false,
             is_loading_diff: false,
             is_busy: false,
@@ -172,6 +206,9 @@ impl RepoState {
             list_scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
             _diff_task: None,
+            _tree_task: None,
+            _tree_preview_task: None,
+            _stash_detail_task: None,
             _wt_diff_task: None,
             _action_task: None,
             _avatar_task: None,
@@ -286,10 +323,12 @@ impl RepoState {
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result: anyhow::Result<RepoSnapshot> = bg
                 .spawn(async move {
-                    let reader = GitReader::open(&path)?;
+                    let mut reader = GitReader::open(&path)?;
                     let branches = reader.load_branches()?;
                     let tags = reader.load_tags()?;
                     let remotes = reader.load_remotes()?;
+                    let stashes = reader.load_stashes().unwrap_or_default();
+                    let submodules = reader.load_submodules().unwrap_or_default();
                     let branch_ref = match scope {
                         BranchScope::AllBranches => None,
                         BranchScope::CurrentBranch => Some("HEAD"),
@@ -313,6 +352,8 @@ impl RepoState {
                         branches,
                         tags,
                         remotes,
+                        stashes,
+                        submodules,
                         commits,
                         graph_rows,
                         head_oid,
@@ -330,12 +371,15 @@ impl RepoState {
                         state.branches = snapshot.branches;
                         state.tags = snapshot.tags;
                         state.remotes = snapshot.remotes;
+                        state.stashes = snapshot.stashes;
+                        state.submodules = snapshot.submodules;
                         state.commits = snapshot.commits;
                         state.graph_rows = snapshot.graph_rows;
                         state.head_oid = snapshot.head_oid;
                         state.head_ancestors = snapshot.head_ancestors;
                         state.is_rebasing = snapshot.is_rebasing;
                         state.working_tree = snapshot.working_tree;
+                        state.selected_diff_lines.clear();
                         state.last_error = None;
                         state.recompute_filtered_indices();
 
@@ -381,6 +425,21 @@ impl RepoState {
                             } else {
                                 state.selected_wt_file = None;
                                 state.selected_wt_diff = None;
+                            }
+                        }
+
+                        // 同步刷新当前选中的 Stash 详情
+                        if let Some(stash_idx) = state.selected_stash_index {
+                            if state.stashes.iter().any(|s| s.index == stash_idx) {
+                                state.load_stash_detail_for(stash_idx, cx);
+                            } else if let Some(first) = state.stashes.first().map(|s| s.index) {
+                                state.load_stash_detail_for(first, cx);
+                            } else {
+                                state.selected_stash_index = None;
+                                state.selected_stash_detail = None;
+                                if state.active_view == MainViewMode::Stash {
+                                    state.active_view = MainViewMode::History;
+                                }
                             }
                         }
                     }
@@ -429,6 +488,12 @@ impl RepoState {
         self.selected_commit = Some(oid.clone());
         self.is_loading_diff = true;
         self.selected_file_index = 0;
+        if self.commit_tree_oid.as_deref() != Some(oid.as_str()) {
+            self.commit_tree_entries.clear();
+            self.commit_tree_oid = None;
+            self.selected_tree_file = None;
+            self.selected_tree_preview = None;
+        }
         cx.notify();
 
         let path = self.repo_path.clone();
@@ -460,6 +525,10 @@ impl RepoState {
                 cx.notify();
             });
         }));
+
+        if self.detail_tab == DetailTab::FileTree {
+            self.ensure_commit_tree_loaded(cx);
+        }
     }
 
     /// 键盘上下方向键切换选中提交并自动滚动到可见区
@@ -499,6 +568,7 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         self.selected_wt_file = Some((file_path.clone(), staged));
+        self.selected_diff_lines.clear();
         cx.notify();
 
         let repo_path = self.repo_path.clone();
@@ -884,8 +954,368 @@ impl RepoState {
     pub fn set_detail_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
         if self.detail_tab != tab {
             self.detail_tab = tab;
+            if tab == DetailTab::FileTree {
+                self.ensure_commit_tree_loaded(cx);
+            }
             cx.notify();
         }
+    }
+
+    /// 按需异步加载当前选中提交的完整文件树
+    pub fn ensure_commit_tree_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(oid) = self.selected_commit.clone() else {
+            return;
+        };
+        if self.commit_tree_oid.as_deref() == Some(oid.as_str()) && !self.is_loading_tree {
+            return;
+        }
+        self.is_loading_tree = true;
+        self.commit_tree_oid = Some(oid.clone());
+        self.commit_tree_entries.clear();
+        self.selected_tree_file = None;
+        self.selected_tree_preview = None;
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let target_oid = oid.clone();
+        let bg = cx.background_executor().clone();
+        self._tree_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_commit_tree(&target_oid)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_commit.as_deref() != Some(oid.as_str()) {
+                    return;
+                }
+                state.is_loading_tree = false;
+                match result {
+                    Ok(entries) => {
+                        state.commit_tree_entries = entries;
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载提交文件树失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 选中文件树中的某个文件并异步加载其内容预览
+    pub fn select_tree_file(&mut self, file_path: String, cx: &mut Context<Self>) {
+        let Some(commit_oid) = self.selected_commit.clone() else {
+            return;
+        };
+        self.selected_tree_file = Some(file_path.clone());
+        self.is_loading_tree_preview = true;
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let target_oid = commit_oid.clone();
+        let target_path = file_path.clone();
+        let bg = cx.background_executor().clone();
+        self._tree_preview_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_blob_preview(&target_oid, &target_path)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_commit.as_deref() != Some(commit_oid.as_str())
+                    || state.selected_tree_file.as_deref() != Some(file_path.as_str())
+                {
+                    return;
+                }
+                state.is_loading_tree_preview = false;
+                match result {
+                    Ok(preview) => state.selected_tree_preview = Some(preview),
+                    Err(err) => {
+                        state.selected_tree_preview = None;
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("读取文件内容失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    // ================= 按行 / 按块暂存 =================
+
+    pub fn toggle_diff_line(&mut self, hunk_idx: usize, line_idx: usize, cx: &mut Context<Self>) {
+        let key = (hunk_idx, line_idx);
+        if !self.selected_diff_lines.remove(&key) {
+            self.selected_diff_lines.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_selected_diff_lines(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_diff_lines.is_empty() {
+            self.selected_diff_lines.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn run_stage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        match build_hunk_patch(&diff, hunk_idx, PatchMode::Forward) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
+                    cli::apply_patch(&p, &patch, true, false)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    pub fn run_unstage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        match build_hunk_patch(&diff, hunk_idx, PatchMode::Reverse) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("取消暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
+                    cli::apply_patch(&p, &patch, true, true)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    pub fn run_discard_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        match build_hunk_patch(&diff, hunk_idx, PatchMode::Reverse) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("丢弃变更块 #{}", hunk_idx + 1), cx, move |p| {
+                    cli::apply_patch(&p, &patch, false, true)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    fn grouped_selected_lines(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut map: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &(h, l) in &self.selected_diff_lines {
+            map.entry(h).or_default().insert(l);
+        }
+        map
+    }
+
+    pub fn run_stage_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        let count = self.selected_diff_lines.len();
+        let grouped = self.grouped_selected_lines();
+        match build_lines_patch(&diff, &grouped, PatchMode::Forward) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("暂存选中的 {count} 行"), cx, move |p| {
+                    cli::apply_patch(&p, &patch, true, false)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    pub fn run_unstage_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        let count = self.selected_diff_lines.len();
+        let grouped = self.grouped_selected_lines();
+        match build_lines_patch(&diff, &grouped, PatchMode::Reverse) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("取消暂存选中的 {count} 行"), cx, move |p| {
+                    cli::apply_patch(&p, &patch, true, true)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    pub fn run_discard_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(diff) = self.selected_wt_diff.clone() else {
+            return;
+        };
+        let count = self.selected_diff_lines.len();
+        let grouped = self.grouped_selected_lines();
+        match build_lines_patch(&diff, &grouped, PatchMode::Reverse) {
+            Ok(patch) => {
+                self.selected_diff_lines.clear();
+                self.run_git_action(format!("丢弃选中的 {count} 行"), cx, move |p| {
+                    cli::apply_patch(&p, &patch, false, true)
+                });
+            }
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+        }
+    }
+
+    // ================= Stash 管理 =================
+
+    pub fn select_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.active_view = MainViewMode::Stash;
+        self.load_stash_detail_for(index, cx);
+    }
+
+    fn load_stash_detail_for(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_stash_index = Some(index);
+        self.selected_stash_file_index = 0;
+        let Some(oid) = self
+            .stashes
+            .iter()
+            .find(|s| s.index == index)
+            .map(|s| s.oid.clone())
+        else {
+            self.selected_stash_detail = None;
+            cx.notify();
+            return;
+        };
+
+        self.is_loading_stash = true;
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let bg = cx.background_executor().clone();
+        self._stash_detail_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_stash_detail(&oid)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_stash_index != Some(index) {
+                    return;
+                }
+                state.is_loading_stash = false;
+                match result {
+                    Ok(detail) => {
+                        state.selected_stash_detail = Some(detail);
+                        state.selected_stash_file_index = 0;
+                    }
+                    Err(err) => {
+                        state.selected_stash_detail = None;
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载储藏详情失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn select_stash_file(&mut self, file_index: usize, cx: &mut Context<Self>) {
+        if self.selected_stash_file_index != file_index {
+            self.selected_stash_file_index = file_index;
+            cx.notify();
+        }
+    }
+
+    pub fn run_stash_save(
+        &mut self,
+        message: Option<String>,
+        include_untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_git_action("创建储藏 (Stash)", cx, move |p| {
+            cli::stash_save(&p, message.as_deref(), include_untracked)
+        });
+    }
+
+    pub fn run_stash_apply(&mut self, index: usize, cx: &mut Context<Self>) {
+        let label = format!("应用储藏 stash@{{{index}}}");
+        self.run_git_action(label, cx, move |p| cli::stash_apply(&p, index));
+    }
+
+    pub fn run_stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let label = format!("弹出储藏 stash@{{{index}}}");
+        self.run_git_action(label, cx, move |p| cli::stash_pop(&p, index));
+    }
+
+    pub fn run_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
+        let label = format!("删除储藏 stash@{{{index}}}");
+        self.run_git_action(label, cx, move |p| cli::stash_drop(&p, index));
+    }
+
+    pub fn run_stash_clear(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("清空全部储藏", cx, |p| cli::stash_clear(&p));
+    }
+
+    pub fn run_stash_rename(
+        &mut self,
+        index: usize,
+        new_message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("重命名储藏 stash@{{{index}}}");
+        self.run_git_action(label, cx, move |p| {
+            cli::stash_rename(&p, index, &new_message)
+        });
+    }
+
+    pub fn run_stash_save_patch(
+        &mut self,
+        index: usize,
+        dest_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("导出储藏补丁 stash@{{{index}}}");
+        self.run_git_action(label, cx, move |p| {
+            let patch = cli::stash_show_patch(&p, index)?;
+            std::fs::write(&dest_path, patch).map_err(|e| {
+                anyhow::anyhow!("写入补丁文件失败 ({}): {e}", dest_path.display())
+            })?;
+            Ok(format!("已保存到 {}", dest_path.display()))
+        });
+    }
+
+    // ================= Submodules 管理 =================
+
+    pub fn run_submodule_update_all(&mut self, recursive: bool, cx: &mut Context<Self>) {
+        self.run_git_action("初始化并更新子模块", cx, move |p| {
+            cli::submodule_update_all(&p, recursive)
+        });
+    }
+
+    pub fn run_submodule_update_one(&mut self, path: String, cx: &mut Context<Self>) {
+        let label = format!("更新子模块 {path}");
+        self.run_git_action(label, cx, move |p| cli::submodule_update_one(&p, &path));
+    }
+
+    pub fn run_submodule_sync(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("同步子模块配置 (Sync)", cx, |p| cli::submodule_sync(&p));
+    }
+
+    pub fn run_submodule_add(&mut self, url: String, path: Option<String>, cx: &mut Context<Self>) {
+        let label = format!("添加子模块 {url}");
+        self.run_git_action(label, cx, move |p| {
+            cli::submodule_add(&p, &url, path.as_deref())
+        });
     }
 
     pub fn open_file_diff(&mut self, index: usize, cx: &mut Context<Self>) {

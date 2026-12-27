@@ -21,6 +21,7 @@ use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::render_push_dialog_overlay;
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
+use crate::ui::stash_view::{render_stash_dialog_overlay, render_stash_view, submit_stash_dialog};
 use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
 
 pub struct WorkspaceView {
@@ -32,6 +33,7 @@ pub struct WorkspaceView {
     commit_subject_input: Entity<InputState>,
     commit_body_input: Entity<InputState>,
     rebase_msg_input: Entity<InputState>,
+    stash_msg_input: Entity<InputState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
     _app_subscription: Subscription,
@@ -40,6 +42,7 @@ pub struct WorkspaceView {
     _branch_filter_subscription: Subscription,
     _modal_input_subscription: Subscription,
     _rebase_msg_subscription: Subscription,
+    _stash_msg_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
 
@@ -57,6 +60,8 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("详细描述（可选）..."));
         let rebase_msg_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
+        let stash_msg_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("储藏备注（可选）..."));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
             let active = app_state.read(cx).active_repo();
@@ -107,6 +112,14 @@ impl WorkspaceView {
             }
         });
 
+        let stash_msg_sub = cx.subscribe(&stash_msg_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                if let Some(repo) = this.app_state.read(cx).active_repo() {
+                    submit_stash_dialog(&this.overlay, &repo, &input, cx);
+                }
+            }
+        });
+
         let initial_repo = app_state.read(cx).active_repo();
         let mut view = Self {
             app_state,
@@ -117,6 +130,7 @@ impl WorkspaceView {
             commit_subject_input,
             commit_body_input,
             rebase_msg_input,
+            stash_msg_input,
             observed_repo: None,
             last_synced_repo_id: None,
             _app_subscription: app_sub,
@@ -125,6 +139,7 @@ impl WorkspaceView {
             _branch_filter_subscription: branch_sub,
             _modal_input_subscription: modal_sub,
             _rebase_msg_subscription: rebase_msg_sub,
+            _stash_msg_subscription: stash_msg_sub,
             _repo_subscription: None,
         };
         view.sync_repo_observer(initial_repo, cx);
@@ -186,7 +201,15 @@ impl Render for WorkspaceView {
         let viewport = window.viewport_size();
 
         let context_menu_el = active_repo.as_ref().and_then(|repo| {
-            render_context_menu_overlay(&self.overlay, repo, &self.modal_input, viewport, cx)
+            render_context_menu_overlay(
+                &self.overlay,
+                &self.app_state,
+                repo,
+                &self.modal_input,
+                &self.stash_msg_input,
+                viewport,
+                cx,
+            )
         });
         let modal_el = active_repo.as_ref().and_then(|repo| {
             render_input_modal_overlay(&self.overlay, repo, &self.modal_input, cx)
@@ -206,6 +229,9 @@ impl Render for WorkspaceView {
         let rebase_el = active_repo.as_ref().and_then(|repo| {
             render_rebase_dialog_overlay(&self.overlay, repo, &self.rebase_msg_input, cx)
         });
+        let stash_el = active_repo.as_ref().and_then(|repo| {
+            render_stash_dialog_overlay(&self.overlay, repo, &self.stash_msg_input, cx)
+        });
 
         let overlay_kb = self.overlay.clone();
         let repo_kb = active_repo.clone();
@@ -215,6 +241,7 @@ impl Render for WorkspaceView {
         let subj_input_kb = self.commit_subject_input.clone();
         let body_input_kb = self.commit_body_input.clone();
         let rebase_msg_input_kb = self.rebase_msg_input.clone();
+        let stash_msg_input_kb = self.stash_msg_input.clone();
 
         v_flex()
             .id("tine-workspace")
@@ -303,6 +330,10 @@ impl Render for WorkspaceView {
                     || rebase_msg_input_kb
                         .read(cx)
                         .focus_handle(cx)
+                        .is_focused(window)
+                    || stash_msg_input_kb
+                        .read(cx)
+                        .focus_handle(cx)
                         .is_focused(window);
                 if !any_input_focused && repo.read(cx).active_view == MainViewMode::History {
                     if key == "up" {
@@ -317,6 +348,7 @@ impl Render for WorkspaceView {
                 &self.search_input,
                 &self.overlay,
                 &self.modal_input,
+                &self.stash_msg_input,
                 cx,
             ))
             .when_some(app_error, |el, err| {
@@ -506,6 +538,9 @@ impl Render for WorkspaceView {
                                     cx,
                                 )
                                 .into_any_element(),
+                                MainViewMode::Stash => {
+                                    render_stash_view(&repo, &self.overlay, cx).into_any_element()
+                                }
                             };
 
                             h_resizable("tine-main-split")
@@ -514,6 +549,7 @@ impl Render for WorkspaceView {
                                         .size(px(230.0))
                                         .size_range(px(180.0)..px(420.0))
                                         .child(render_sidebar(
+                                            &self.app_state,
                                             &repo,
                                             &self.branch_filter_input,
                                             &self.overlay,
@@ -559,5 +595,6 @@ impl Render for WorkspaceView {
             .when_some(pull_el, |root, pull| root.child(pull))
             .when_some(push_el, |root, push| root.child(push))
             .when_some(rebase_el, |root, rebase| root.child(rebase))
+            .when_some(stash_el, |root, stash| root.child(stash))
     }
 }
