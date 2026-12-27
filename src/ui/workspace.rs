@@ -7,9 +7,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::TabPosition;
+use crate::git::cli::git_activity_log_counts;
 use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
+use crate::ui::activity_log::render_activity_log_drawer;
 use crate::ui::changes_view::{render_changes_view, submit_commit_from_inputs};
 use crate::ui::clone_dialog::{render_clone_dialog_overlay, submit_clone_dialog};
 use crate::ui::command_palette::{
@@ -31,6 +33,7 @@ use crate::ui::push_dialog::{PushDialogState, render_push_dialog_overlay};
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
 use crate::ui::reflog_view::render_reflog_view;
 use crate::ui::remote_dialog::{render_remote_dialog_overlay, submit_remote_dialog};
+use crate::ui::settings_dialog::render_settings_dialog_overlay;
 use crate::ui::shortcuts_dialog::render_shortcuts_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::stash_view::{render_stash_dialog_overlay, render_stash_view, submit_stash_dialog};
@@ -502,6 +505,11 @@ impl Render for WorkspaceView {
             });
         }
 
+        let viewport = window.viewport_size();
+        let vp_w: f32 = viewport.width.into();
+        let vp_h: f32 = viewport.height.into();
+        self.app_state.update(cx, |s, _| s.update_window_size(vp_w, vp_h));
+
         let theme = cx.theme();
         let is_dark = theme.is_dark();
         let app_error = self.app_state.read(cx).last_error.clone();
@@ -529,7 +537,6 @@ impl Render for WorkspaceView {
         let repo_for_banner_dismiss = active_repo.clone();
         let repo_for_op_bar = active_repo.clone();
         let overlay_for_op_bar = self.overlay.clone();
-        let viewport = window.viewport_size();
 
         let context_menu_el = active_repo.as_ref().and_then(|repo| {
             render_context_menu_overlay(
@@ -594,6 +601,8 @@ impl Render for WorkspaceView {
             &self.clone_name_input,
             cx,
         );
+        let activity_log_el = render_activity_log_drawer(&self.overlay, cx);
+        let settings_el = render_settings_dialog_overlay(&self.overlay, &self.app_state, cx);
         let shortcuts_el = render_shortcuts_dialog_overlay(&self.overlay, cx);
 
         let app_kb = self.app_state.clone();
@@ -777,6 +786,10 @@ impl Render for WorkspaceView {
                             });
                         }
                     }
+                    return;
+                }
+                if ctrl && !mods.shift && key == "," {
+                    overlay_kb.update(cx, |o, cx| o.toggle_settings(cx));
                     return;
                 }
                 if key == "f1" || (ctrl && !mods.shift && key == "/") {
@@ -1488,6 +1501,7 @@ impl Render for WorkspaceView {
                             .into_any_element(),
                     })),
             )
+            .when_some(activity_log_el, |root, drawer| root.child(drawer))
             .when_some(status_bar_el, |root, bar| root.child(bar))
             .when_some(context_menu_el, |root, menu| root.child(menu))
             .when_some(modal_el, |root, modal| root.child(modal))
@@ -1501,6 +1515,7 @@ impl Render for WorkspaceView {
             .when_some(merge_editor_el, |root, me| root.child(me))
             .when_some(clone_dialog_el, |root, cd| root.child(cd))
             .when_some(command_palette_el, |root, cp| root.child(cp))
+            .when_some(settings_el, |root, st| root.child(st))
             .when_some(shortcuts_el, |root, sc| root.child(sc))
     }
 }
@@ -1532,9 +1547,13 @@ fn render_status_bar(
     let repo_for_changes = repo.clone();
     let app_for_af = app_state.clone();
     let repo_for_af = repo.clone();
+    let overlay_for_activity = overlay.clone();
     let overlay_for_palette = overlay.clone();
     let palette_inp_btn = palette_input.clone();
+    let overlay_for_settings = overlay.clone();
     let overlay_for_shortcuts = overlay.clone();
+    let (log_total, log_errs) = git_activity_log_counts();
+    let activity_open = overlay.read(cx).show_activity_log;
 
     h_flex()
         .id("tine-status-bar")
@@ -1630,6 +1649,29 @@ fn render_status_bar(
                 )
                 .child(
                     div()
+                        .id("status-bar-activity-log")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .when(activity_open, |d| d.bg(theme.secondary).text_color(theme.foreground))
+                        .when(log_errs > 0 && !activity_open, |d| {
+                            d.text_color(rgb(0xEF4444))
+                        })
+                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                        .on_click(move |_, _, cx| {
+                            overlay_for_activity.update(cx, |o, cx| o.toggle_activity_log(cx));
+                        })
+                        .child(if log_errs > 0 {
+                            format!("日志 ({log_total} · {log_errs}错)")
+                        } else if log_total > 0 {
+                            format!("日志 ({log_total})")
+                        } else {
+                            "活动日志".to_string()
+                        }),
+                )
+                .child(
+                    div()
                         .id("status-bar-palette")
                         .px(px(6.0))
                         .py(px(1.0))
@@ -1642,6 +1684,19 @@ fn render_status_bar(
                             });
                         })
                         .child("命令面板 (Ctrl+K)"),
+                )
+                .child(
+                    div()
+                        .id("status-bar-settings")
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                        .on_click(move |_, _, cx| {
+                            overlay_for_settings.update(cx, |o, cx| o.toggle_settings(cx));
+                        })
+                        .child("设置 (Ctrl+,)"),
                 )
                 .child(
                     div()

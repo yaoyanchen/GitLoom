@@ -1023,6 +1023,30 @@ impl RepoState {
         self.reload_active_diffs(cx);
     }
 
+    /// 应用全局默认 Diff 偏好（用于新建仓库初始化或偏好设置修改后同步）
+    pub fn apply_default_diff_prefs(
+        &mut self,
+        mode: DiffViewMode,
+        auto_split_hunks: bool,
+        wrap_lines: bool,
+        ignore_whitespace: bool,
+        reload: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_mode = mode;
+        self.diff_wrap_lines = wrap_lines;
+        let opts_changed = self.diff_options.auto_split_hunks != auto_split_hunks
+            || self.diff_options.ignore_whitespace != ignore_whitespace;
+        self.diff_options.auto_split_hunks = auto_split_hunks;
+        self.diff_options.ignore_whitespace = ignore_whitespace;
+        if reload && opts_changed {
+            self.clear_selected_diff_lines(cx);
+            self.reload_active_diffs(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn reload_active_diffs(&mut self, cx: &mut Context<Self>) {
         if let Some(oid) = self.selected_commit.clone() {
             self.select_commit(oid, cx);

@@ -1,8 +1,13 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use chrono::Local;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -10,8 +15,97 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
+
+/// 单条 Git 命令执行活动日志
+#[derive(Clone, Debug)]
+pub struct GitCommandLogEntry {
+    pub id: u64,
+    pub timestamp: String,
+    pub repo_name: String,
+    pub command: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    pub output: String,
+}
+
+static ACTIVITY_LOGS: OnceLock<Mutex<VecDeque<GitCommandLogEntry>>> = OnceLock::new();
+static ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn record_git_activity(
+    repo_path: Option<&Path>,
+    command: String,
+    duration_ms: u64,
+    success: bool,
+    output: &str,
+) {
+    let repo_name = repo_path
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "全局".to_string());
+    let entry = GitCommandLogEntry {
+        id: ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed),
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        repo_name,
+        command,
+        duration_ms,
+        success,
+        output: truncate_chars(output.trim(), 600),
+    };
+    let buf = ACTIVITY_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)));
+    if let Ok(mut guard) = buf.lock() {
+        if guard.len() >= MAX_ACTIVITY_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(entry);
+    }
+}
+
+/// 读取最近的 Git 命令活动日志（按时间倒序，最新在前）
+pub fn recent_git_activity_logs() -> Vec<GitCommandLogEntry> {
+    let buf = ACTIVITY_LOGS.get_or_init(|| Mutex::new(VecDeque::new()));
+    buf.lock()
+        .map(|g| g.iter().rev().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// 返回活动日志的（总数, 失败数）
+pub fn git_activity_log_counts() -> (usize, usize) {
+    let buf = ACTIVITY_LOGS.get_or_init(|| Mutex::new(VecDeque::new()));
+    buf.lock()
+        .map(|g| {
+            let total = g.len();
+            let errs = g.iter().filter(|e| !e.success).count();
+            (total, errs)
+        })
+        .unwrap_or((0, 0))
+}
+
+/// 清空内存中的 Git 活动日志
+pub fn clear_git_activity_logs() {
+    let buf = ACTIVITY_LOGS.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut guard) = buf.lock() {
+        guard.clear();
+    }
+}
+
 /// 统一调用本机 `git.exe`（Windows 下附加 CREATE_NO_WINDOW 避免黑框闪烁，强制关闭路径八进制转义）
 pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
+    let started = Instant::now();
+    let cmd_str = format!("git {}", args.join(" "));
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .arg("-c")
@@ -22,15 +116,23 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" ")))?;
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            let msg = format!("执行 {cmd_str} 失败：{err}");
+            record_git_activity(Some(repo_path), cmd_str, started.elapsed().as_millis() as u64, false, &msg);
+            return Err(err).with_context(|| format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" ")));
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if output.status.success() {
-        Ok(if stdout.is_empty() { stderr } else { stdout })
+        let text = if stdout.is_empty() { stderr } else { stdout };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, true, &text);
+        Ok(text)
     } else {
         let detail = if !stderr.is_empty() {
             stderr
@@ -39,12 +141,15 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
         } else {
             format!("退出码 {:?}", output.status.code())
         };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
     }
 }
 
 /// 通过标准输入向 `git.exe` 传入数据（如 `git apply -` 补丁内容）
 pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> Result<String> {
+    let started = Instant::now();
+    let cmd_str = format!("git {}", args.join(" "));
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .arg("-c")
@@ -74,9 +179,12 @@ pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> 
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if output.status.success() {
-        Ok(if stdout.is_empty() { stderr } else { stdout })
+        let text = if stdout.is_empty() { stderr } else { stdout };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, true, &text);
+        Ok(text)
     } else {
         let detail = if !stderr.is_empty() {
             stderr
@@ -85,6 +193,7 @@ pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> 
         } else {
             format!("退出码 {:?}", output.status.code())
         };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
     }
 }
@@ -762,6 +871,8 @@ fn build_rebase_todo_script(entries: &[RebaseTodoEntry], msg_dir: &Path) -> Resu
 }
 
 fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<String> {
+    let started = Instant::now();
+    let cmd_str = format!("git {}", args.join(" "));
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_path)
         .arg("-c")
@@ -781,9 +892,12 @@ fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) ->
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if output.status.success() {
-        Ok(if stdout.is_empty() { stderr } else { stdout })
+        let text = if stdout.is_empty() { stderr } else { stdout };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, true, &text);
+        Ok(text)
     } else {
         let detail = if !stderr.is_empty() {
             stderr
@@ -792,6 +906,7 @@ fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) ->
         } else {
             format!("退出码 {:?}", output.status.code())
         };
+        record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
     }
 }
@@ -1199,6 +1314,8 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
             .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
     }
 
+    let started = Instant::now();
+    let cmd_str = format!("git clone {url} {}", dest_dir.display());
     let mut cmd = Command::new("git");
     cmd.arg("-c")
         .arg("core.quotepath=false")
@@ -1216,9 +1333,12 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if output.status.success() {
-        Ok(if stdout.is_empty() { stderr } else { stdout })
+        let text = if stdout.is_empty() { stderr } else { stdout };
+        record_git_activity(Some(dest_dir), cmd_str, elapsed_ms, true, &text);
+        Ok(text)
     } else {
         let detail = if !stderr.is_empty() {
             stderr
@@ -1227,6 +1347,7 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
         } else {
             format!("退出码 {:?}", output.status.code())
         };
+        record_git_activity(Some(dest_dir), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
     }
 }
@@ -1253,6 +1374,21 @@ mod tests {
         assert_eq!(infer_repo_name_from_url("ssh://host/org/tine.git"), "tine");
         assert_eq!(infer_repo_name_from_url("D:\\Code\\demo-repo\\"), "demo-repo");
         assert_eq!(infer_repo_name_from_url("   "), "");
+    }
+
+    #[test]
+    fn test_git_activity_log_recording() {
+        super::record_git_activity(
+            Some(Path::new("D:\\Code\\Tine")),
+            "git status --short".to_string(),
+            12,
+            true,
+            "M src/main.rs",
+        );
+        let logs = super::recent_git_activity_logs();
+        assert!(logs
+            .iter()
+            .any(|e| e.repo_name == "Tine" && e.command == "git status --short" && e.success));
     }
 
     #[test]

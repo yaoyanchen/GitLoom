@@ -5,6 +5,7 @@ use gpui_kit::*;
 
 use crate::config::{AppConfig, AppThemeMode, TabPosition};
 use crate::git::reader::GitReader;
+use crate::git::types::DiffViewMode;
 use crate::state::repo_state::RepoState;
 
 pub struct AppState {
@@ -15,6 +16,10 @@ pub struct AppState {
     pub active_repo_path: Option<PathBuf>,
     pub recent_paths: Vec<PathBuf>,
     pub auto_fetch_interval_minutes: u64,
+    pub default_diff_mode: DiffViewMode,
+    pub default_auto_split_hunks: bool,
+    pub default_diff_wrap_lines: bool,
+    pub default_ignore_whitespace: bool,
     pub last_error: Option<String>,
     window_width: f32,
     window_height: f32,
@@ -27,11 +32,20 @@ impl AppState {
         let mut opened_paths: Vec<PathBuf> = Vec::new();
 
         // 优先恢复最近打开过的有效 Git 仓库（最多恢复 8 个标签页）
+        let d_mode = config.default_diff_mode;
+        let d_split = config.default_auto_split_hunks;
+        let d_wrap = config.default_diff_wrap_lines;
+        let d_ws = config.default_ignore_whitespace;
+
         for path in config.recent_paths.iter().take(8) {
             if path.exists() && GitReader::open(path).is_ok() && !opened_paths.contains(path) {
                 let path = path.clone();
                 opened_paths.push(path.clone());
-                open_repos.push(cx.new(|cx| RepoState::new(path, cx)));
+                open_repos.push(cx.new(|cx| {
+                    let mut r = RepoState::new(path, cx);
+                    r.apply_default_diff_prefs(d_mode, d_split, d_wrap, d_ws, false, cx);
+                    r
+                }));
             }
         }
 
@@ -43,7 +57,11 @@ impl AppState {
             {
                 opened_paths.push(last_active.clone());
                 let p = last_active.clone();
-                open_repos.push(cx.new(|cx| RepoState::new(p, cx)));
+                open_repos.push(cx.new(|cx| {
+                    let mut r = RepoState::new(p, cx);
+                    r.apply_default_diff_prefs(d_mode, d_split, d_wrap, d_ws, false, cx);
+                    r
+                }));
             }
         }
 
@@ -54,7 +72,11 @@ impl AppState {
         {
             let repo_path = reader.repo_path().to_path_buf();
             opened_paths.push(repo_path.clone());
-            open_repos.push(cx.new(|cx| RepoState::new(repo_path, cx)));
+            open_repos.push(cx.new(|cx| {
+                let mut r = RepoState::new(repo_path, cx);
+                r.apply_default_diff_prefs(d_mode, d_split, d_wrap, d_ws, false, cx);
+                r
+            }));
         }
 
         let active_repo_index = config
@@ -95,6 +117,10 @@ impl AppState {
             active_repo_path,
             recent_paths: config.recent_paths,
             auto_fetch_interval_minutes: config.auto_fetch_interval_minutes,
+            default_diff_mode: config.default_diff_mode,
+            default_auto_split_hunks: config.default_auto_split_hunks,
+            default_diff_wrap_lines: config.default_diff_wrap_lines,
+            default_ignore_whitespace: config.default_ignore_whitespace,
             last_error: None,
             window_width: config.window_width,
             window_height: config.window_height,
@@ -136,7 +162,15 @@ impl AppState {
             return Ok(());
         }
 
-        let entity = cx.new(|cx| RepoState::new(normalized.clone(), cx));
+        let d_mode = self.default_diff_mode;
+        let d_split = self.default_auto_split_hunks;
+        let d_wrap = self.default_diff_wrap_lines;
+        let d_ws = self.default_ignore_whitespace;
+        let entity = cx.new(|cx| {
+            let mut r = RepoState::new(normalized.clone(), cx);
+            r.apply_default_diff_prefs(d_mode, d_split, d_wrap, d_ws, false, cx);
+            r
+        });
         self.open_repos.push(entity);
         self.active_repo_index = self.open_repos.len() - 1;
         self.active_repo_path = Some(normalized.clone());
@@ -200,15 +234,78 @@ impl AppState {
 
     /// 循环切换后台定时自动抓取间隔（关闭 -> 5分钟 -> 15分钟 -> 30分钟 -> 关闭）
     pub fn cycle_auto_fetch_interval(&mut self, cx: &mut Context<Self>) -> u64 {
-        self.auto_fetch_interval_minutes = match self.auto_fetch_interval_minutes {
+        let next = match self.auto_fetch_interval_minutes {
             0 => 5,
             1..=5 => 15,
             6..=15 => 30,
             _ => 0,
         };
+        self.set_auto_fetch_interval(next, cx);
+        next
+    }
+
+    pub fn set_theme(&mut self, theme: AppThemeMode, cx: &mut Context<Self>) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    pub fn set_tab_position(&mut self, pos: TabPosition, cx: &mut Context<Self>) {
+        if self.tab_position != pos {
+            self.tab_position = pos;
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    pub fn set_auto_fetch_interval(&mut self, minutes: u64, cx: &mut Context<Self>) {
+        if self.auto_fetch_interval_minutes != minutes {
+            self.auto_fetch_interval_minutes = minutes;
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    pub fn set_default_diff_prefs(
+        &mut self,
+        mode: DiffViewMode,
+        auto_split_hunks: bool,
+        wrap_lines: bool,
+        ignore_whitespace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.default_diff_mode = mode;
+        self.default_auto_split_hunks = auto_split_hunks;
+        self.default_diff_wrap_lines = wrap_lines;
+        self.default_ignore_whitespace = ignore_whitespace;
+        for repo in &self.open_repos {
+            repo.update(cx, |r, cx| {
+                r.apply_default_diff_prefs(
+                    mode,
+                    auto_split_hunks,
+                    wrap_lines,
+                    ignore_whitespace,
+                    true,
+                    cx,
+                );
+            });
+        }
         self.persist_config();
         cx.notify();
-        self.auto_fetch_interval_minutes
+    }
+
+    /// 记录最新窗口尺寸并在变化超过阈值时持久化到 config.toml
+    pub fn update_window_size(&mut self, width: f32, height: f32) {
+        if width < 640.0 || height < 480.0 {
+            return;
+        }
+        if (self.window_width - width).abs() >= 4.0 || (self.window_height - height).abs() >= 4.0 {
+            self.window_width = width;
+            self.window_height = height;
+            self.persist_config();
+        }
     }
 
     /// 处理拖放到窗口的外部路径（目录直接打开，文件则尝试打开其所在目录的 Git 仓库）
@@ -276,6 +373,10 @@ impl AppState {
         cfg.recent_paths = self.recent_paths.clone();
         cfg.active_repo_path = self.active_repo_path.clone();
         cfg.auto_fetch_interval_minutes = self.auto_fetch_interval_minutes;
+        cfg.default_diff_mode = self.default_diff_mode;
+        cfg.default_auto_split_hunks = self.default_auto_split_hunks;
+        cfg.default_diff_wrap_lines = self.default_diff_wrap_lines;
+        cfg.default_ignore_whitespace = self.default_ignore_whitespace;
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
         let _ = cfg.save();

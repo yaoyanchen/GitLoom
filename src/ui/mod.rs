@@ -1,3 +1,4 @@
+pub mod activity_log;
 pub mod avatar;
 pub mod changes_view;
 pub mod clone_dialog;
@@ -14,6 +15,7 @@ pub mod push_dialog;
 pub mod rebase_dialog;
 pub mod reflog_view;
 pub mod remote_dialog;
+pub mod settings_dialog;
 pub mod shortcuts_dialog;
 pub mod sidebar;
 pub mod stash_view;

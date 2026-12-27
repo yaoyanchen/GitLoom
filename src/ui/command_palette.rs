@@ -46,6 +46,8 @@ pub enum PaletteAction {
     ToggleTheme,
     ToggleTabPosition,
     CycleAutoFetch,
+    ToggleActivityLog,
+    OpenSettings,
     ShowShortcuts,
 }
 
@@ -278,6 +280,20 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
             action: PaletteAction::CycleAutoFetch,
         },
         PaletteItem {
+            title: "打开 / 收起 Git 命令活动日志".to_string(),
+            category: "工具",
+            keywords: "activity log console output 活动日志 命令记录 输出".to_string(),
+            shortcut: None,
+            action: PaletteAction::ToggleActivityLog,
+        },
+        PaletteItem {
+            title: "打开偏好设置".to_string(),
+            category: "设置",
+            keywords: "settings preferences config 偏好设置 配置".to_string(),
+            shortcut: Some("Ctrl+,"),
+            action: PaletteAction::OpenSettings,
+        },
+        PaletteItem {
             title: "查看键盘快捷键速查表".to_string(),
             category: "帮助",
             keywords: "shortcuts keybindings help 快捷键 帮助".to_string(),
@@ -494,6 +510,12 @@ pub fn execute_palette_action(
                     r.show_feedback(StatusBannerKind::Info, msg, cx);
                 });
             }
+        }
+        PaletteAction::ToggleActivityLog => {
+            overlay.update(cx, |o, cx| o.toggle_activity_log(cx));
+        }
+        PaletteAction::OpenSettings => {
+            overlay.update(cx, |o, cx| o.open_settings(cx));
         }
         PaletteAction::ShowShortcuts => {
             overlay.update(cx, |o, cx| o.toggle_shortcuts(cx));

@@ -173,6 +173,9 @@ pub struct UiOverlayState {
     pub remote: Option<RemoteDialogState>,
     pub clone_dialog: Option<CloneDialogState>,
     pub command_palette: Option<CommandPaletteState>,
+    pub show_settings: bool,
+    pub show_activity_log: bool,
+    pub activity_log_only_errors: bool,
     pub show_shortcuts: bool,
     pub(crate) _remote_test_task: Option<Task<()>>,
 }
@@ -191,6 +194,7 @@ impl UiOverlayState {
             || self.remote.is_some()
             || self.clone_dialog.is_some()
             || self.command_palette.is_some()
+            || self.show_settings
             || self.show_shortcuts
     }
 
@@ -487,6 +491,39 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_all(cx);
+        self.show_settings = true;
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.show_settings {
+            self.show_settings = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.show_settings {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
+    }
+
+    pub fn toggle_activity_log(&mut self, cx: &mut Context<Self>) {
+        self.show_activity_log = !self.show_activity_log;
+        cx.notify();
+    }
+
+    pub fn set_activity_log_only_errors(&mut self, only_errors: bool, cx: &mut Context<Self>) {
+        if self.activity_log_only_errors != only_errors {
+            self.activity_log_only_errors = only_errors;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
@@ -501,6 +538,7 @@ impl UiOverlayState {
             self.remote = None;
             self.clone_dialog = None;
             self.command_palette = None;
+            self.show_settings = false;
             self.show_shortcuts = false;
             self._remote_test_task = None;
             cx.notify();

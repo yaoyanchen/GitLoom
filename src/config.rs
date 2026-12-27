@@ -5,6 +5,8 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::git::types::DiffViewMode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AppThemeMode {
@@ -35,6 +37,18 @@ pub struct AppConfig {
     /// 后台定时自动抓取间隔（分钟，0 表示关闭）
     #[serde(default = "default_auto_fetch_minutes")]
     pub auto_fetch_interval_minutes: u64,
+    /// 默认 Diff 视图模式（合并 / 分栏）
+    #[serde(default)]
+    pub default_diff_mode: DiffViewMode,
+    /// 默认开启 Fork 风格 Diff 自动分块
+    #[serde(default = "default_true")]
+    pub default_auto_split_hunks: bool,
+    /// 默认开启 Diff 自动换行
+    #[serde(default)]
+    pub default_diff_wrap_lines: bool,
+    /// 默认忽略 Diff 空白字符差异
+    #[serde(default)]
+    pub default_ignore_whitespace: bool,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
@@ -62,6 +76,10 @@ fn default_auto_fetch_minutes() -> u64 {
     5
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_window_width() -> f32 {
     1280.0
 }
@@ -78,6 +96,10 @@ impl Default for AppConfig {
             recent_paths: Vec::new(),
             active_repo_path: None,
             auto_fetch_interval_minutes: default_auto_fetch_minutes(),
+            default_diff_mode: DiffViewMode::Unified,
+            default_auto_split_hunks: true,
+            default_diff_wrap_lines: false,
+            default_ignore_whitespace: false,
             window_width: default_window_width(),
             window_height: default_window_height(),
             avatar_gravatar_template: default_avatar_gravatar_template(),
