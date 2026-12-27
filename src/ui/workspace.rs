@@ -1,12 +1,12 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::TabPosition;
-use crate::git::types::MainViewMode;
+use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::changes_view::render_changes_view;
@@ -17,6 +17,7 @@ use crate::ui::context_menu::{
 };
 use crate::ui::diff_view::render_diff_view;
 use crate::ui::fetch_dialog::render_fetch_dialog_overlay;
+use crate::ui::merge_editor::{open_merge_conflict_editor, render_merge_editor_overlay};
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::render_push_dialog_overlay;
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
@@ -34,6 +35,7 @@ pub struct WorkspaceView {
     commit_body_input: Entity<InputState>,
     rebase_msg_input: Entity<InputState>,
     stash_msg_input: Entity<InputState>,
+    merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
     _app_subscription: Subscription,
@@ -43,6 +45,7 @@ pub struct WorkspaceView {
     _modal_input_subscription: Subscription,
     _rebase_msg_subscription: Subscription,
     _stash_msg_subscription: Subscription,
+    _merge_result_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
 
@@ -62,6 +65,7 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
         let stash_msg_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("储藏备注（可选）..."));
+        let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
             let active = app_state.read(cx).active_repo();
@@ -120,6 +124,21 @@ impl WorkspaceView {
             }
         });
 
+        let merge_result_sub = cx.subscribe(
+            &merge_result_editor,
+            |this, editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = editor.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| {
+                        if let Some(m) = o.merge_editor.as_mut() {
+                            m.on_editor_text_changed(val);
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
+
         let initial_repo = app_state.read(cx).active_repo();
         let mut view = Self {
             app_state,
@@ -131,6 +150,7 @@ impl WorkspaceView {
             commit_body_input,
             rebase_msg_input,
             stash_msg_input,
+            merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
             _app_subscription: app_sub,
@@ -140,6 +160,7 @@ impl WorkspaceView {
             _modal_input_subscription: modal_sub,
             _rebase_msg_subscription: rebase_msg_sub,
             _stash_msg_subscription: stash_msg_sub,
+            _merge_result_subscription: merge_result_sub,
             _repo_subscription: None,
         };
         view.sync_repo_observer(initial_repo, cx);
@@ -184,20 +205,52 @@ impl Render for WorkspaceView {
             });
         }
 
+        // 将三方合并编辑器待同步的文本写入底部代码编辑器
+        let pending_merge_text = self
+            .overlay
+            .read(cx)
+            .merge_editor
+            .as_ref()
+            .and_then(|m| m.pending_editor_sync.clone());
+        if let Some(text) = pending_merge_text {
+            self.overlay.update(cx, |o, _| {
+                if let Some(m) = o.merge_editor.as_mut() {
+                    m.pending_editor_sync = None;
+                    m.suppress_next_change = true;
+                }
+            });
+            self.merge_result_editor.update(cx, |ed, cx| {
+                ed.set_value(text, window, cx);
+            });
+        }
+
         let theme = cx.theme();
         let is_dark = theme.is_dark();
         let app_error = self.app_state.read(cx).last_error.clone();
         let repo_banner = active_repo
             .as_ref()
             .and_then(|r| r.read(cx).status_banner.clone());
-        let is_rebasing = active_repo
+        let (repo_operation, conflict_count, first_conflict_path) = active_repo
             .as_ref()
-            .is_some_and(|r| r.read(cx).is_rebasing);
+            .map(|r| {
+                let st = r.read(cx);
+                (
+                    st.repo_operation,
+                    st.working_tree.conflicted.len(),
+                    st.working_tree
+                        .conflicted
+                        .first()
+                        .map(|f| f.path.clone()),
+                )
+            })
+            .unwrap_or((RepoOperationState::None, 0, None));
+        let show_operation_bar = repo_operation != RepoOperationState::None || conflict_count > 0;
 
         let app_for_empty = self.app_state.clone();
         let app_for_dismiss = self.app_state.clone();
         let repo_for_banner_dismiss = active_repo.clone();
-        let repo_for_rebase_bar = active_repo.clone();
+        let repo_for_op_bar = active_repo.clone();
+        let overlay_for_op_bar = self.overlay.clone();
         let viewport = window.viewport_size();
 
         let context_menu_el = active_repo.as_ref().and_then(|repo| {
@@ -231,6 +284,9 @@ impl Render for WorkspaceView {
         });
         let stash_el = active_repo.as_ref().and_then(|repo| {
             render_stash_dialog_overlay(&self.overlay, repo, &self.stash_msg_input, cx)
+        });
+        let merge_editor_el = active_repo.as_ref().and_then(|repo| {
+            render_merge_editor_overlay(&self.overlay, repo, &self.merge_result_editor, cx)
         });
 
         let overlay_kb = self.overlay.clone();
@@ -429,15 +485,52 @@ impl Render for WorkspaceView {
                         ),
                 )
             })
-            .when(is_rebasing, |el| {
-                let (bg, border, fg) = if is_dark {
+            .when(show_operation_bar, |el| {
+                let (bg, border, fg) = if conflict_count > 0 {
+                    if is_dark {
+                        (rgba(0x7F1D1D66), rgba(0xEF444499), rgb(0xFCA5A5))
+                    } else {
+                        (rgba(0xFEF2F2FF), rgba(0xEF4444AA), rgb(0x991B1B))
+                    }
+                } else if is_dark {
                     (rgba(0x78350F66), rgba(0xF59E0B99), rgb(0xFCD34D))
                 } else {
                     (rgba(0xFEF3C7FF), rgba(0xF59E0BFF), rgb(0x92400E))
                 };
-                let r_cont = repo_for_rebase_bar.clone();
-                let r_skip = repo_for_rebase_bar.clone();
-                let r_abort = repo_for_rebase_bar.clone();
+                let banner_msg = match (repo_operation, conflict_count > 0) {
+                    (RepoOperationState::Merging, true) => format!(
+                        "正在合并分支（剩余 {conflict_count} 个冲突文件）：请使用三方合并编辑器解决所有冲突后点击「继续合并」"
+                    ),
+                    (RepoOperationState::Merging, false) => {
+                        "所有合并冲突已解决，可点击「继续合并」完成合并提交".to_string()
+                    }
+                    (RepoOperationState::Rebasing, true) => format!(
+                        "正在进行变基（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续变基」"
+                    ),
+                    (RepoOperationState::Rebasing, false) => {
+                        "正在进行变基 (Rebase in progress)：所有冲突已处理，可点击「继续变基」".to_string()
+                    }
+                    (RepoOperationState::CherryPicking, true) => format!(
+                        "正在拣选提交（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续拣选」"
+                    ),
+                    (RepoOperationState::CherryPicking, false) => {
+                        "拣选冲突已解决，可点击「继续拣选」完成提交".to_string()
+                    }
+                    (RepoOperationState::Reverting, true) => format!(
+                        "正在还原提交（剩余 {conflict_count} 个冲突文件）：解决冲突并暂存后可点击「继续还原」"
+                    ),
+                    (RepoOperationState::Reverting, false) => {
+                        "还原冲突已解决，可点击「继续还原」完成提交".to_string()
+                    }
+                    (RepoOperationState::None, _) => format!(
+                        "工作区存在 {conflict_count} 个未解决的合并冲突文件，请打开三方合并编辑器处理"
+                    ),
+                };
+                let r_open = repo_for_op_bar.clone();
+                let ov_open = overlay_for_op_bar.clone();
+                let r_cont = repo_for_op_bar.clone();
+                let r_skip = repo_for_op_bar.clone();
+                let r_abort = repo_for_op_bar.clone();
                 el.child(
                     h_flex()
                         .w_full()
@@ -457,51 +550,112 @@ impl Render for WorkspaceView {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("正在进行变基 (Rebase in progress)：解决冲突并暂存后可点击「继续变基」"),
+                                .child(banner_msg),
                         )
                         .child(
                             h_flex()
                                 .gap(px(6.0))
                                 .flex_none()
-                                .child(
-                                    Button::new("rebase-bar-continue")
-                                        .primary()
-                                        .xsmall()
-                                        .label("继续变基")
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(repo) = &r_cont {
-                                                repo.update(cx, |r, cx| {
-                                                    r.run_rebase_continue(cx);
-                                                });
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    Button::new("rebase-bar-skip")
-                                        .outline()
-                                        .xsmall()
-                                        .label("跳过提交")
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(repo) = &r_skip {
-                                                repo.update(cx, |r, cx| {
-                                                    r.run_rebase_skip(cx);
-                                                });
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    Button::new("rebase-bar-abort")
-                                        .danger()
-                                        .xsmall()
-                                        .label("中止变基")
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(repo) = &r_abort {
-                                                repo.update(cx, |r, cx| {
-                                                    r.run_rebase_abort(cx);
-                                                });
-                                            }
-                                        }),
-                                ),
+                                .when_some(first_conflict_path, |bar, path| {
+                                    bar.child(
+                                        Button::new("op-bar-open-merge-editor")
+                                            .primary()
+                                            .xsmall()
+                                            .label(format!("打开冲突编辑器 ({conflict_count})"))
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(repo) = &r_open {
+                                                    open_merge_conflict_editor(
+                                                        &ov_open,
+                                                        repo,
+                                                        path.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    )
+                                })
+                                .when(repo_operation != RepoOperationState::None, |bar| {
+                                    let cont_label = match repo_operation {
+                                        RepoOperationState::Merging => "继续合并",
+                                        RepoOperationState::Rebasing => "继续变基",
+                                        RepoOperationState::CherryPicking => "继续拣选",
+                                        RepoOperationState::Reverting => "继续还原",
+                                        RepoOperationState::None => "继续",
+                                    };
+                                    let abort_label = match repo_operation {
+                                        RepoOperationState::Merging => "中止合并",
+                                        RepoOperationState::Rebasing => "中止变基",
+                                        RepoOperationState::CherryPicking => "中止拣选",
+                                        RepoOperationState::Reverting => "中止还原",
+                                        RepoOperationState::None => "中止",
+                                    };
+                                    bar.child(
+                                        Button::new("op-bar-continue")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(conflict_count > 0)
+                                            .label(cont_label)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(repo) = &r_cont {
+                                                    repo.update(cx, |r, cx| match repo_operation {
+                                                        RepoOperationState::Merging => {
+                                                            r.run_merge_continue(cx)
+                                                        }
+                                                        RepoOperationState::Rebasing => {
+                                                            r.run_rebase_continue(cx)
+                                                        }
+                                                        RepoOperationState::CherryPicking => {
+                                                            r.run_cherry_pick_continue(cx)
+                                                        }
+                                                        RepoOperationState::Reverting => {
+                                                            r.run_revert_continue(cx)
+                                                        }
+                                                        RepoOperationState::None => {}
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .when(repo_operation == RepoOperationState::Rebasing, |b| {
+                                        b.child(
+                                            Button::new("op-bar-skip")
+                                                .outline()
+                                                .xsmall()
+                                                .label("跳过提交")
+                                                .on_click(move |_, _, cx| {
+                                                    if let Some(repo) = &r_skip {
+                                                        repo.update(cx, |r, cx| {
+                                                            r.run_rebase_skip(cx);
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("op-bar-abort")
+                                            .danger()
+                                            .xsmall()
+                                            .label(abort_label)
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(repo) = &r_abort {
+                                                    repo.update(cx, |r, cx| match repo_operation {
+                                                        RepoOperationState::Merging => {
+                                                            r.run_merge_abort(cx)
+                                                        }
+                                                        RepoOperationState::Rebasing => {
+                                                            r.run_rebase_abort(cx)
+                                                        }
+                                                        RepoOperationState::CherryPicking => {
+                                                            r.run_cherry_pick_abort(cx)
+                                                        }
+                                                        RepoOperationState::Reverting => {
+                                                            r.run_revert_abort(cx)
+                                                        }
+                                                        RepoOperationState::None => {}
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                }),
                         ),
                 )
             })
@@ -596,5 +750,6 @@ impl Render for WorkspaceView {
             .when_some(push_el, |root, push| root.child(push))
             .when_some(rebase_el, |root, rebase| root.child(rebase))
             .when_some(stash_el, |root, stash| root.child(stash))
+            .when_some(merge_editor_el, |root, me| root.child(me))
     }
 }

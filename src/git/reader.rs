@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -7,10 +7,14 @@ use git2::{
     StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
 };
 
+use crate::git::merge::{
+    ConflictFileData, ConflictKind, build_whole_file_conflict, has_conflict_markers,
+    parse_conflict_segments,
+};
 use crate::git::types::{
     BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffHunk, DiffLine, FileChangeKind,
-    FilePreviewContent, RefBadge, StashEntry, SubmoduleInfo, SubmoduleStatusKind, TagInfo,
-    TreeEntryItem, WorkingTreeFile, WorkingTreeStatus,
+    FilePreviewContent, RefBadge, RepoOperationState, StashEntry, SubmoduleInfo,
+    SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem, WorkingTreeFile, WorkingTreeStatus,
 };
 
 /// 基于 git2 (libgit2) 的只读仓库访问器
@@ -43,10 +47,20 @@ impl GitReader {
         &self.repo_path
     }
 
-    /// 检查仓库当前是否正处于 rebase 进行中（如发生冲突暂停等待继续/中止）
-    pub fn is_rebasing(&self) -> bool {
+    /// 检查仓库当前是否正处于合并/变基/拣选/回滚等暂停状态
+    pub fn operation_state(&self) -> RepoOperationState {
         let git_dir = self.repo.path();
-        git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists()
+        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            RepoOperationState::Rebasing
+        } else if git_dir.join("MERGE_HEAD").exists() {
+            RepoOperationState::Merging
+        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+            RepoOperationState::CherryPicking
+        } else if git_dir.join("REVERT_HEAD").exists() {
+            RepoOperationState::Reverting
+        } else {
+            RepoOperationState::None
+        }
     }
 
     /// 读取全部本地分支与远端分支（含 HEAD 标记及 ahead/behind 计数）
@@ -387,7 +401,7 @@ impl GitReader {
         Ok(files)
     }
 
-    /// 读取当前工作区状态（拆分为 Staged 与 Unstaged 文件列表）
+    /// 读取当前工作区状态（拆分为 Conflicted、Staged 与 Unstaged 文件列表）
     pub fn load_working_tree_status(&self) -> Result<WorkingTreeStatus> {
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
@@ -395,6 +409,7 @@ impl GitReader {
             .renames_head_to_index(true);
 
         let statuses = self.repo.statuses(Some(&mut opts))?;
+        let mut conflicted = Vec::new();
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
 
@@ -403,6 +418,14 @@ impl GitReader {
                 continue;
             };
             let st = entry.status();
+
+            if st.contains(Status::CONFLICTED) {
+                conflicted.push(WorkingTreeFile {
+                    path,
+                    kind: Some(FileChangeKind::Conflicted),
+                });
+                continue;
+            }
 
             if st.intersects(
                 Status::INDEX_NEW
@@ -449,7 +472,153 @@ impl GitReader {
             }
         }
 
-        Ok(WorkingTreeStatus { staged, unstaged })
+        Ok(WorkingTreeStatus {
+            conflicted,
+            staged,
+            unstaged,
+        })
+    }
+
+    fn read_index_stage_bytes(&self, index: &git2::Index, path: &str, stage: i32) -> Option<Vec<u8>> {
+        let entry = index.get_path(Path::new(path), stage)?;
+        let blob = self.repo.find_blob(entry.id).ok()?;
+        Some(blob.content().to_vec())
+    }
+
+    fn is_binary_bytes(bytes: &[u8]) -> bool {
+        let check_len = bytes.len().min(8192);
+        bytes[..check_len].contains(&0)
+    }
+
+    fn infer_conflict_labels(&self) -> (String, String) {
+        let ours_label = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|h| h.shorthand().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let git_dir = self.repo.path();
+        let theirs_label = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+            .iter()
+            .find_map(|f| {
+                let raw = std::fs::read_to_string(git_dir.join(f)).ok()?;
+                let sha = raw.lines().next()?.trim();
+                if sha.len() >= 7 {
+                    Some(sha[..7].to_string())
+                } else if !sha.is_empty() {
+                    Some(sha.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "传入分支".to_string());
+
+        (ours_label, theirs_label)
+    }
+
+    /// 读取单个冲突文件的三方内容（Stage 1 Base / Stage 2 Ours / Stage 3 Theirs）与工作区冲突标记
+    pub fn load_conflict_file(&self, path: &str) -> Result<ConflictFileData> {
+        let index = self.repo.index()?;
+        let base_bytes = self.read_index_stage_bytes(&index, path, 1);
+        let ours_bytes = self.read_index_stage_bytes(&index, path, 2);
+        let theirs_bytes = self.read_index_stage_bytes(&index, path, 3);
+
+        let full_path = self.repo_path.join(path);
+        let workdir_bytes = std::fs::read(&full_path).ok();
+
+        let any_binary = base_bytes.as_deref().is_some_and(Self::is_binary_bytes)
+            || ours_bytes.as_deref().is_some_and(Self::is_binary_bytes)
+            || theirs_bytes.as_deref().is_some_and(Self::is_binary_bytes)
+            || workdir_bytes.as_deref().is_some_and(Self::is_binary_bytes);
+
+        let (ours_label, theirs_label) = self.infer_conflict_labels();
+        let binary_sizes = (
+            ours_bytes.as_ref().map(|b| b.len() as u64),
+            theirs_bytes.as_ref().map(|b| b.len() as u64),
+        );
+
+        if any_binary {
+            return Ok(ConflictFileData {
+                path: path.to_string(),
+                kind: ConflictKind::Binary,
+                ours_label,
+                theirs_label,
+                base_content: None,
+                ours_content: None,
+                theirs_content: None,
+                workdir_content: String::new(),
+                use_crlf: false,
+                trailing_newline: false,
+                binary_sizes,
+                segments: Vec::new(),
+            });
+        }
+
+        let base_content = base_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        let ours_content = ours_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        let theirs_content = theirs_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
+        let workdir_content = workdir_bytes
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+
+        let kind = match (&base_content, &ours_content, &theirs_content) {
+            (_, None, Some(_)) => ConflictKind::DeletedByUs,
+            (_, Some(_), None) => ConflictKind::DeletedByThem,
+            (None, Some(_), Some(_)) => ConflictKind::BothAdded,
+            _ => ConflictKind::BothModified,
+        };
+
+        let sample = if !workdir_content.is_empty() {
+            workdir_content.as_str()
+        } else if let Some(s) = ours_content.as_deref() {
+            s
+        } else {
+            theirs_content.as_deref().unwrap_or("")
+        };
+        let use_crlf = sample.contains("\r\n");
+        let trailing_newline = sample.ends_with('\n');
+
+        let segments = if has_conflict_markers(&workdir_content) {
+            parse_conflict_segments(
+                &workdir_content,
+                base_content.as_deref(),
+                &ours_label,
+                &theirs_label,
+            )
+        } else if ours_content.is_some() || theirs_content.is_some() {
+            build_whole_file_conflict(
+                base_content.as_deref(),
+                ours_content.as_deref(),
+                theirs_content.as_deref(),
+                &ours_label,
+                &theirs_label,
+            )
+        } else {
+            Vec::new()
+        };
+
+        Ok(ConflictFileData {
+            path: path.to_string(),
+            kind,
+            ours_label,
+            theirs_label,
+            base_content,
+            ours_content,
+            theirs_content,
+            workdir_content,
+            use_crlf,
+            trailing_newline,
+            binary_sizes,
+            segments,
+        })
     }
 
     /// 读取工作区单个文件的 Diff（支持已暂存 Staged、未暂存 Unstaged 与未跟踪 Untracked 文件）
@@ -572,6 +741,7 @@ impl GitReader {
     }
 
     /// 读取指定提交快照下的完整文件树路径列表（最多 50,000 条）
+    #[allow(dead_code)]
     pub fn load_commit_tree(&self, oid_hex: &str) -> Result<Vec<TreeEntryItem>> {
         const MAX_TREE_ENTRIES: usize = 50_000;
         let oid = Oid::from_str(oid_hex)
@@ -601,6 +771,104 @@ impl GitReader {
         })?;
 
         Ok(items)
+    }
+
+    fn list_tree_children(tree: &git2::Tree<'_>, dir_path: &str) -> Vec<TreeDirEntry> {
+        let prefix = dir_path.trim_matches('/');
+        let mut entries = Vec::new();
+        for entry in tree.iter() {
+            let Some(name) = entry.name() else {
+                continue;
+            };
+            let is_dir = match entry.kind() {
+                Some(ObjectType::Tree) => true,
+                Some(ObjectType::Blob) => false,
+                _ => continue,
+            };
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            entries.push(TreeDirEntry {
+                name: name.to_string(),
+                path,
+                oid: entry.id().to_string(),
+                is_dir,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        entries
+    }
+
+    /// 按目录懒加载指定提交快照中的单层目录内容（`dir_path` 为空表示根目录）
+    pub fn load_commit_tree_dir(&self, oid_hex: &str, dir_path: &str) -> Result<Vec<TreeDirEntry>> {
+        let oid = Oid::from_str(oid_hex)
+            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let root_tree = commit.tree()?;
+        let normalized = dir_path.trim_matches('/');
+        if normalized.is_empty() {
+            return Ok(Self::list_tree_children(&root_tree, ""));
+        }
+        let entry = root_tree
+            .get_path(Path::new(normalized))
+            .with_context(|| format!("提交中找不到目录: {normalized}"))?;
+        let obj = entry.to_object(&self.repo)?;
+        let sub_tree = obj
+            .peel_to_tree()
+            .with_context(|| format!("路径不是目录: {normalized}"))?;
+        Ok(Self::list_tree_children(&sub_tree, normalized))
+    }
+
+    /// 初始化加载提交文件树：仅读取根目录（第 1 层）并在规模适中时预展开第 2 层，深层目录按需点击懒加载
+    pub fn load_commit_tree_initial(
+        &self,
+        oid_hex: &str,
+    ) -> Result<(BTreeMap<String, Vec<TreeDirEntry>>, HashSet<String>)> {
+        const MAX_AUTO_EXPAND_TOP_DIRS: usize = 8;
+        const MAX_INITIAL_VISIBLE_ROWS: usize = 100;
+
+        let oid = Oid::from_str(oid_hex)
+            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+        let commit = self.repo.find_commit(oid)?;
+        let root_tree = commit.tree()?;
+
+        let root_entries = Self::list_tree_children(&root_tree, "");
+        let mut children_map = BTreeMap::new();
+        let mut expanded_dirs = HashSet::new();
+
+        let top_dirs: Vec<String> = root_entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        let mut visible_rows = root_entries.len();
+        children_map.insert(String::new(), root_entries);
+
+        if top_dirs.len() <= MAX_AUTO_EXPAND_TOP_DIRS {
+            for dir_path in top_dirs {
+                if let Ok(entry) = root_tree.get_path(Path::new(&dir_path))
+                    && let Ok(obj) = entry.to_object(&self.repo)
+                    && let Ok(sub_tree) = obj.peel_to_tree()
+                {
+                    let sub_entries = Self::list_tree_children(&sub_tree, &dir_path);
+                    let sub_len = sub_entries.len();
+                    children_map.insert(dir_path.clone(), sub_entries);
+                    if visible_rows + sub_len <= MAX_INITIAL_VISIBLE_ROWS {
+                        expanded_dirs.insert(dir_path);
+                        visible_rows += sub_len;
+                    }
+                }
+            }
+        }
+
+        Ok((children_map, expanded_dirs))
     }
 
     /// 读取指定提交中单个文件的内容预览（自动检测二进制并限制大文件预览大小）
@@ -908,6 +1176,121 @@ mod tests {
 
         cli::stash_drop(&dir, 0).unwrap();
         assert!(reader.load_stashes().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lazy_commit_tree_initial_and_subdir() {
+        use crate::git::cli;
+
+        let dir = make_temp_dir("lazy_tree");
+        cli::run_git(&dir, &["init"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        fs::create_dir_all(dir.join("src/deep/nested")).unwrap();
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("src/deep/nested/leaf.rs"), "pub const X: i32 = 1;\n").unwrap();
+
+        cli::run_git(&dir, &["add", "-A"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "init nested tree"]).unwrap();
+
+        let reader = GitReader::open(&dir).unwrap();
+        let commits = reader.load_commits(None, 10).unwrap();
+        let oid = &commits[0].oid;
+
+        // 初始加载：根目录与第 1 层目录（src）已加载，深层目录（src/deep）未提前加载
+        let (children_map, expanded_dirs) = reader.load_commit_tree_initial(oid).unwrap();
+        let root_items = children_map.get("").expect("应包含根目录项");
+        assert_eq!(root_items.len(), 2);
+        // 目录排在文件前面
+        assert!(root_items[0].is_dir);
+        assert_eq!(root_items[0].name, "src");
+        assert!(!root_items[1].is_dir);
+        assert_eq!(root_items[1].name, "README.md");
+
+        assert!(expanded_dirs.contains("src"));
+        assert!(!expanded_dirs.contains("src/deep"));
+        assert!(!children_map.contains_key("src/deep"));
+
+        // 按需懒加载深层子目录
+        let deep_items = reader.load_commit_tree_dir(oid, "src/deep").unwrap();
+        assert_eq!(deep_items.len(), 1);
+        assert!(deep_items[0].is_dir);
+        assert_eq!(deep_items[0].path, "src/deep/nested");
+
+        let nested_items = reader.load_commit_tree_dir(oid, "src/deep/nested").unwrap();
+        assert_eq!(nested_items.len(), 1);
+        assert!(!nested_items[0].is_dir);
+        assert_eq!(nested_items[0].path, "src/deep/nested/leaf.rs");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_three_way_merge_conflict_load_resolve_and_continue() {
+        use crate::git::cli;
+        use crate::git::merge::{ConflictKind, ConflictResolution};
+
+        let dir = make_temp_dir("merge_conflict_e2e");
+        cli::run_git(&dir, &["init", "-b", "main"]).unwrap();
+        cli::run_git(&dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&dir, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        // 基础提交（共同祖先）
+        fs::write(dir.join("app.txt"), "header\nvalue = base\nfooter\n").unwrap();
+        cli::run_git(&dir, &["add", "app.txt"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "base"]).unwrap();
+
+        // 创建特性分支并修改同一行
+        cli::run_git(&dir, &["checkout", "-b", "feat/conflict"]).unwrap();
+        fs::write(dir.join("app.txt"), "header\nvalue = theirs\nfooter\n").unwrap();
+        cli::run_git(&dir, &["add", "app.txt"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "theirs change"]).unwrap();
+
+        // 切回 main 并修改同一行
+        cli::run_git(&dir, &["checkout", "main"]).unwrap();
+        fs::write(dir.join("app.txt"), "header\nvalue = ours\nfooter\n").unwrap();
+        cli::run_git(&dir, &["add", "app.txt"]).unwrap();
+        cli::run_git(&dir, &["commit", "-m", "ours change"]).unwrap();
+
+        // 执行合并，预期发生冲突
+        let merge_res = cli::merge_branch(&dir, "feat/conflict");
+        assert!(merge_res.is_err(), "合并应触发冲突");
+
+        let reader = GitReader::open(&dir).unwrap();
+        assert_eq!(reader.operation_state(), RepoOperationState::Merging);
+
+        let status = reader.load_working_tree_status().unwrap();
+        assert_eq!(status.conflicted.len(), 1);
+        assert_eq!(status.conflicted[0].path, "app.txt");
+
+        // 加载三方冲突详情并验证 Stage 1/2/3 与冲突块解析
+        let mut data = reader.load_conflict_file("app.txt").unwrap();
+        assert_eq!(data.kind, ConflictKind::BothModified);
+        assert!(data.base_content.as_deref().unwrap().contains("value = base"));
+        assert!(data.ours_content.as_deref().unwrap().contains("value = ours"));
+        assert!(data.theirs_content.as_deref().unwrap().contains("value = theirs"));
+        assert_eq!(data.conflict_count(), 1);
+
+        // 选择保留双方（Ours 在前）并保存 + 暂存
+        data.resolve_all(ConflictResolution::BothOursFirst);
+        let resolved = data.compose_result();
+        assert!(resolved.contains("value = ours"));
+        assert!(resolved.contains("value = theirs"));
+        assert!(!resolved.contains("<<<<<<<"));
+
+        cli::save_resolved_conflict(&dir, "app.txt", &resolved, true).unwrap();
+
+        let status_after = reader.load_working_tree_status().unwrap();
+        assert!(status_after.conflicted.is_empty());
+        assert!(status_after.staged.iter().any(|f| f.path == "app.txt"));
+
+        // 继续完成合并提交
+        cli::merge_continue(&dir).unwrap();
+        assert_eq!(reader.operation_state(), RepoOperationState::None);
 
         let _ = fs::remove_dir_all(&dir);
     }

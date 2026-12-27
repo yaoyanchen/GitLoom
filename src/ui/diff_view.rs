@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::git::types::{
     CommitDetail, DiffFile, DiffLine, DiffViewMode, FileChangeKind, FilePreviewContent, RefBadge,
-    TreeEntryItem,
+    TreeDirEntry,
 };
 use crate::state::repo_state::{DetailTab, RepoState, StatusBannerKind};
 use crate::ui::avatar::render_author_avatar;
@@ -61,6 +61,13 @@ pub(crate) fn file_kind_badge(kind: FileChangeKind, is_dark: bool) -> (&'static 
                 ("?", rgba(0x37415188), rgb(0x9CA3AF))
             } else {
                 ("?", rgba(0xF3F4F6FF), rgb(0x4B5563))
+            }
+        }
+        FileChangeKind::Conflicted => {
+            if is_dark {
+                ("!", rgba(0x991B1B99), rgb(0xFCA5A5))
+            } else {
+                ("!", rgba(0xFEE2E2FF), rgb(0xDC2626))
             }
         }
     }
@@ -784,34 +791,13 @@ fn render_split_diff_impl(
         .into_any_element()
 }
 
-#[derive(Default)]
-struct CommitTreeDir {
-    dirs: BTreeMap<String, CommitTreeDir>,
-    files: Vec<(String, String)>,
-}
-
-impl CommitTreeDir {
-    fn insert(&mut self, full_path: &str) {
-        let normalized = full_path.replace('\\', "/");
-        let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            return;
-        }
-        let mut cur = self;
-        for dir in &parts[..parts.len() - 1] {
-            cur = cur.dirs.entry((*dir).to_string()).or_default();
-        }
-        let leaf = (*parts.last().unwrap()).to_string();
-        cur.files.push((leaf, normalized));
-    }
-}
-
 enum FlatCommitTreeRow {
     Dir {
         name: String,
         rel_path: String,
         depth: usize,
-        is_collapsed: bool,
+        is_expanded: bool,
+        is_loading: bool,
     },
     File {
         leaf_name: String,
@@ -820,39 +806,45 @@ enum FlatCommitTreeRow {
     },
 }
 
-fn flatten_commit_tree(
-    node: &CommitTreeDir,
-    prefix: &str,
+fn flatten_lazy_commit_tree(
+    children_map: &BTreeMap<String, Vec<TreeDirEntry>>,
+    expanded_dirs: &HashSet<String>,
+    loading_dirs: &HashSet<String>,
+    dir_path: &str,
     depth: usize,
-    collapsed: &HashSet<String>,
     out: &mut Vec<FlatCommitTreeRow>,
 ) {
-    for (dir_name, child) in &node.dirs {
-        let rel_path = if prefix.is_empty() {
-            dir_name.clone()
+    let Some(entries) = children_map.get(dir_path) else {
+        return;
+    };
+    for entry in entries {
+        if entry.is_dir {
+            let is_expanded = expanded_dirs.contains(&entry.path);
+            let is_loading = loading_dirs.contains(&entry.path);
+            out.push(FlatCommitTreeRow::Dir {
+                name: entry.name.clone(),
+                rel_path: entry.path.clone(),
+                depth,
+                is_expanded,
+                is_loading,
+            });
+            if is_expanded {
+                flatten_lazy_commit_tree(
+                    children_map,
+                    expanded_dirs,
+                    loading_dirs,
+                    &entry.path,
+                    depth + 1,
+                    out,
+                );
+            }
         } else {
-            format!("{prefix}/{dir_name}")
-        };
-        let group_key = format!("tree/{rel_path}");
-        let is_collapsed = collapsed.contains(&group_key);
-        out.push(FlatCommitTreeRow::Dir {
-            name: dir_name.clone(),
-            rel_path: rel_path.clone(),
-            depth,
-            is_collapsed,
-        });
-        if !is_collapsed {
-            flatten_commit_tree(child, &rel_path, depth + 1, collapsed, out);
+            out.push(FlatCommitTreeRow::File {
+                leaf_name: entry.name.clone(),
+                full_path: entry.path.clone(),
+                depth,
+            });
         }
-    }
-    let mut files = node.files.clone();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (leaf_name, full_path) in files {
-        out.push(FlatCommitTreeRow::File {
-            leaf_name,
-            full_path,
-            depth,
-        });
     }
 }
 
@@ -866,9 +858,11 @@ fn format_byte_size(bytes: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_tree_tab(
-    entries: &[TreeEntryItem],
-    collapsed: &HashSet<String>,
+    children_map: &BTreeMap<String, Vec<TreeDirEntry>>,
+    expanded_dirs: &HashSet<String>,
+    loading_dirs: &HashSet<String>,
     selected_file: &Option<String>,
     preview: Option<&FilePreviewContent>,
     is_loading_tree: bool,
@@ -889,17 +883,13 @@ fn render_file_tree_tab(
         rgba(0xDBEAFEFF)
     };
 
-    let mut root = CommitTreeDir::default();
-    for item in entries {
-        root.insert(&item.path);
-    }
     let mut flat_rows = Vec::new();
-    flatten_commit_tree(&root, "", 0, collapsed, &mut flat_rows);
+    flatten_lazy_commit_tree(children_map, expanded_dirs, loading_dirs, "", 0, &mut flat_rows);
 
     h_flex()
         .size_full()
         .child(
-            // 左侧提交文件树
+            // 左侧提交文件树（按目录懒加载，仅渲染已展开层级）
             v_flex()
                 .id("commit-tree-scroll")
                 .w(px(280.0))
@@ -932,10 +922,11 @@ fn render_file_tree_tab(
                                 name,
                                 rel_path,
                                 depth,
-                                is_collapsed,
+                                is_expanded,
+                                is_loading,
                             } => {
                                 let indent = px((depth as f32) * 14.0 + 4.0);
-                                let group_key = format!("tree/{rel_path}");
+                                let dir_key = rel_path.clone();
                                 let repo_toggle = repo.clone();
                                 h_flex()
                                     .id(("commit-tree-dir", idx))
@@ -950,23 +941,23 @@ fn render_file_tree_tab(
                                     .hover(|h| h.bg(theme.secondary))
                                     .on_click(move |_, _, cx| {
                                         repo_toggle.update(cx, |r, cx| {
-                                            r.toggle_group(group_key.clone(), cx);
+                                            r.toggle_tree_dir(dir_key.clone(), cx);
                                         });
                                     })
                                     .child(
-                                        Icon::new(if is_collapsed {
-                                            IconName::ChevronRight
-                                        } else {
+                                        Icon::new(if is_expanded {
                                             IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
                                         })
                                         .size(px(12.0))
                                         .text_color(theme.muted_foreground),
                                     )
                                     .child(
-                                        Icon::new(if is_collapsed {
-                                            IconName::Folder
-                                        } else {
+                                        Icon::new(if is_expanded {
                                             IconName::FolderOpen
+                                        } else {
+                                            IconName::Folder
                                         })
                                         .size(px(13.5))
                                         .text_color(folder_color),
@@ -980,6 +971,15 @@ fn render_file_tree_tab(
                                             .text_color(theme.foreground)
                                             .child(name),
                                     )
+                                    .when(is_loading, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted_foreground)
+                                                .child("加载中..."),
+                                        )
+                                    })
                                     .into_any_element()
                             }
                             FlatCommitTreeRow::File {
@@ -1176,8 +1176,9 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
     let selected_file_idx = state.selected_file_index;
     let detail = state.selected_diff.clone();
     let refs = state.selected_commit_refs();
-    let tree_entries = state.commit_tree_entries.clone();
-    let collapsed = state.collapsed_groups.clone();
+    let tree_children = state.commit_tree_children.clone();
+    let expanded_tree_dirs = state.expanded_tree_dirs.clone();
+    let loading_tree_dirs = state.loading_tree_dirs.clone();
     let selected_tree_file = state.selected_tree_file.clone();
     let selected_tree_preview = state.selected_tree_preview.clone();
     let is_loading_tree = state.is_loading_tree;
@@ -1287,11 +1288,7 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                                     repo_tab_tree
                                         .update(cx, |r, cx| r.set_detail_tab(DetailTab::FileTree, cx));
                                 })
-                                .child(if !tree_entries.is_empty() {
-                                    format!("文件树 ({})", tree_entries.len())
-                                } else {
-                                    "文件树".to_string()
-                                }),
+                                .child("文件树"),
                         ),
                 )
                 .when(detail_tab == DetailTab::Changes, |bar| {
@@ -1435,8 +1432,9 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                     ))
                     .into_any_element(),
                 DetailTab::FileTree => render_file_tree_tab(
-                    &tree_entries,
-                    &collapsed,
+                    &tree_children,
+                    &expanded_tree_dirs,
+                    &loading_tree_dirs,
                     &selected_tree_file,
                     selected_tree_preview.as_ref(),
                     is_loading_tree,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,7 +10,8 @@ use crate::git::patch::{PatchMode, build_hunk_patch, build_lines_patch};
 use crate::git::reader::GitReader;
 use crate::git::types::{
     BranchInfo, CommitDetail, CommitSummary, DiffFile, DiffViewMode, FilePreviewContent,
-    MainViewMode, StashEntry, SubmoduleInfo, TagInfo, TreeEntryItem, WorkingTreeStatus,
+    MainViewMode, RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry,
+    WorkingTreeStatus,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -65,7 +66,7 @@ struct RepoSnapshot {
     graph_rows: Vec<GraphRow>,
     head_oid: Option<String>,
     head_ancestors: HashSet<String>,
-    is_rebasing: bool,
+    repo_operation: RepoOperationState,
     working_tree: WorkingTreeStatus,
 }
 
@@ -112,6 +113,7 @@ pub struct RepoState {
     pub graph_rows: Vec<GraphRow>,
     pub head_oid: Option<String>,
     pub head_ancestors: HashSet<String>,
+    pub repo_operation: RepoOperationState,
     pub is_rebasing: bool,
     pub search_query: String,
     pub branch_filter: String,
@@ -120,7 +122,12 @@ pub struct RepoState {
     pub selected_commit: Option<String>,
     pub selected_diff: Option<CommitDetail>,
     pub selected_file_index: usize,
-    pub commit_tree_entries: Vec<TreeEntryItem>,
+    /// 提交文件树按目录缓存：key 为目录相对路径（`""` 表示根目录）
+    pub commit_tree_children: BTreeMap<String, Vec<TreeDirEntry>>,
+    /// 提交文件树当前已展开的目录路径集合
+    pub expanded_tree_dirs: HashSet<String>,
+    /// 提交文件树正在异步加载子项的目录路径集合
+    pub loading_tree_dirs: HashSet<String>,
     pub commit_tree_oid: Option<String>,
     pub selected_tree_file: Option<String>,
     pub selected_tree_preview: Option<FilePreviewContent>,
@@ -146,6 +153,7 @@ pub struct RepoState {
     _load_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _tree_task: Option<Task<()>>,
+    _tree_dir_tasks: HashMap<String, Task<()>>,
     _tree_preview_task: Option<Task<()>>,
     _stash_detail_task: Option<Task<()>>,
     _wt_diff_task: Option<Task<()>>,
@@ -174,6 +182,7 @@ impl RepoState {
             graph_rows: Vec::new(),
             head_oid: None,
             head_ancestors: HashSet::new(),
+            repo_operation: RepoOperationState::None,
             is_rebasing: false,
             search_query: String::new(),
             branch_filter: String::new(),
@@ -182,7 +191,9 @@ impl RepoState {
             selected_commit: None,
             selected_diff: None,
             selected_file_index: 0,
-            commit_tree_entries: Vec::new(),
+            commit_tree_children: BTreeMap::new(),
+            expanded_tree_dirs: HashSet::new(),
+            loading_tree_dirs: HashSet::new(),
             commit_tree_oid: None,
             selected_tree_file: None,
             selected_tree_preview: None,
@@ -207,6 +218,7 @@ impl RepoState {
             _load_task: None,
             _diff_task: None,
             _tree_task: None,
+            _tree_dir_tasks: HashMap::new(),
             _tree_preview_task: None,
             _stash_detail_task: None,
             _wt_diff_task: None,
@@ -346,7 +358,7 @@ impl RepoState {
                                 .map(|c| c.oid.clone())
                         });
                     let head_ancestors = compute_head_ancestors(&commits, head_oid.as_deref());
-                    let is_rebasing = reader.is_rebasing();
+                    let repo_operation = reader.operation_state();
                     let working_tree = reader.load_working_tree_status()?;
                     Ok(RepoSnapshot {
                         branches,
@@ -358,7 +370,7 @@ impl RepoState {
                         graph_rows,
                         head_oid,
                         head_ancestors,
-                        is_rebasing,
+                        repo_operation,
                         working_tree,
                     })
                 })
@@ -377,7 +389,8 @@ impl RepoState {
                         state.graph_rows = snapshot.graph_rows;
                         state.head_oid = snapshot.head_oid;
                         state.head_ancestors = snapshot.head_ancestors;
-                        state.is_rebasing = snapshot.is_rebasing;
+                        state.repo_operation = snapshot.repo_operation;
+                        state.is_rebasing = snapshot.repo_operation == RepoOperationState::Rebasing;
                         state.working_tree = snapshot.working_tree;
                         state.selected_diff_lines.clear();
                         state.last_error = None;
@@ -419,6 +432,7 @@ impl RepoState {
                                 state.working_tree.staged.iter().any(|f| f.path == wt_path)
                             } else {
                                 state.working_tree.unstaged.iter().any(|f| f.path == wt_path)
+                                    || state.working_tree.conflicted.iter().any(|f| f.path == wt_path)
                             };
                             if still_exists {
                                 state.select_working_tree_file(wt_path, staged, cx);
@@ -489,7 +503,10 @@ impl RepoState {
         self.is_loading_diff = true;
         self.selected_file_index = 0;
         if self.commit_tree_oid.as_deref() != Some(oid.as_str()) {
-            self.commit_tree_entries.clear();
+            self.commit_tree_children.clear();
+            self.expanded_tree_dirs.clear();
+            self.loading_tree_dirs.clear();
+            self._tree_dir_tasks.clear();
             self.commit_tree_oid = None;
             self.selected_tree_file = None;
             self.selected_tree_preview = None;
@@ -854,6 +871,74 @@ impl RepoState {
         self.run_git_action("中止变基 (Rebase Abort)", cx, |p| cli::rebase_abort(&p));
     }
 
+    pub fn run_merge_continue(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("完成合并 (Merge Continue)", cx, |p| cli::merge_continue(&p));
+    }
+
+    pub fn run_merge_abort(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("中止合并 (Merge Abort)", cx, |p| cli::merge_abort(&p));
+    }
+
+    pub fn run_cherry_pick_continue(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("继续拣选 (Cherry-pick Continue)", cx, |p| {
+            cli::cherry_pick_continue(&p)
+        });
+    }
+
+    pub fn run_cherry_pick_abort(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("中止拣选 (Cherry-pick Abort)", cx, |p| {
+            cli::cherry_pick_abort(&p)
+        });
+    }
+
+    pub fn run_revert_continue(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("继续回滚 (Revert Continue)", cx, |p| {
+            cli::revert_continue(&p)
+        });
+    }
+
+    pub fn run_revert_abort(&mut self, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        self.run_git_action("中止回滚 (Revert Abort)", cx, |p| cli::revert_abort(&p));
+    }
+
+    pub fn run_resolve_conflict_ours(&mut self, path: String, cx: &mut Context<Self>) {
+        let label = format!("采用当前版本解决冲突 {path}");
+        self.run_git_action(label, cx, move |p| cli::resolve_conflict_ours(&p, &path));
+    }
+
+    pub fn run_resolve_conflict_theirs(&mut self, path: String, cx: &mut Context<Self>) {
+        let label = format!("采用传入版本解决冲突 {path}");
+        self.run_git_action(label, cx, move |p| cli::resolve_conflict_theirs(&p, &path));
+    }
+
+    pub fn run_resolve_conflict_delete(&mut self, path: String, cx: &mut Context<Self>) {
+        let label = format!("删除冲突文件 {path}");
+        self.run_git_action(label, cx, move |p| cli::resolve_conflict_delete(&p, &path));
+    }
+
+    pub fn run_save_resolved_conflict(
+        &mut self,
+        path: String,
+        content: String,
+        stage_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if stage_after {
+            format!("保存并标记已解决 {path}")
+        } else {
+            format!("保存合并结果 {path}")
+        };
+        self.run_git_action(label, cx, move |p| {
+            cli::save_resolved_conflict(&p, &path, &content, stage_after)
+        });
+    }
+
     pub fn run_create_tag(
         &mut self,
         tag_name: String,
@@ -961,7 +1046,7 @@ impl RepoState {
         }
     }
 
-    /// 按需异步加载当前选中提交的完整文件树
+    /// 按需异步加载当前选中提交的初始文件树（仅加载第 1~2 层，深层目录点击时再懒加载）
     pub fn ensure_commit_tree_loaded(&mut self, cx: &mut Context<Self>) {
         let Some(oid) = self.selected_commit.clone() else {
             return;
@@ -971,7 +1056,10 @@ impl RepoState {
         }
         self.is_loading_tree = true;
         self.commit_tree_oid = Some(oid.clone());
-        self.commit_tree_entries.clear();
+        self.commit_tree_children.clear();
+        self.expanded_tree_dirs.clear();
+        self.loading_tree_dirs.clear();
+        self._tree_dir_tasks.clear();
         self.selected_tree_file = None;
         self.selected_tree_preview = None;
         cx.notify();
@@ -983,7 +1071,7 @@ impl RepoState {
             let result = bg
                 .spawn(async move {
                     let reader = GitReader::open(&repo_path)?;
-                    reader.load_commit_tree(&target_oid)
+                    reader.load_commit_tree_initial(&target_oid)
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
@@ -992,8 +1080,9 @@ impl RepoState {
                 }
                 state.is_loading_tree = false;
                 match result {
-                    Ok(entries) => {
-                        state.commit_tree_entries = entries;
+                    Ok((children_map, expanded_dirs)) => {
+                        state.commit_tree_children = children_map;
+                        state.expanded_tree_dirs = expanded_dirs;
                     }
                     Err(err) => {
                         state.show_feedback(
@@ -1006,6 +1095,63 @@ impl RepoState {
                 cx.notify();
             });
         }));
+    }
+
+    /// 展开或折叠提交文件树中的某个目录；首次展开未加载目录时在后台按需读取单层子项
+    pub fn toggle_tree_dir(&mut self, dir_path: String, cx: &mut Context<Self>) {
+        if self.expanded_tree_dirs.remove(&dir_path) {
+            cx.notify();
+            return;
+        }
+        if self.commit_tree_children.contains_key(&dir_path) {
+            self.expanded_tree_dirs.insert(dir_path);
+            cx.notify();
+            return;
+        }
+        if self.loading_tree_dirs.contains(&dir_path) {
+            return;
+        }
+        let Some(oid) = self.selected_commit.clone() else {
+            return;
+        };
+        self.loading_tree_dirs.insert(dir_path.clone());
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let target_oid = oid.clone();
+        let target_dir = dir_path.clone();
+        let task_key = dir_path.clone();
+        let bg = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_commit_tree_dir(&target_oid, &target_dir)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state._tree_dir_tasks.remove(&dir_path);
+                if state.selected_commit.as_deref() != Some(oid.as_str()) {
+                    return;
+                }
+                state.loading_tree_dirs.remove(&dir_path);
+                match result {
+                    Ok(entries) => {
+                        state.commit_tree_children.insert(dir_path.clone(), entries);
+                        state.expanded_tree_dirs.insert(dir_path);
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("加载目录失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._tree_dir_tasks.insert(task_key, task);
     }
 
     /// 选中文件树中的某个文件并异步加载其内容预览

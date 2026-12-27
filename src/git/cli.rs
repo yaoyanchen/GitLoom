@@ -819,6 +819,91 @@ pub fn rebase_abort(repo_path: &Path) -> Result<String> {
     run_git(repo_path, &["rebase", "--abort"])
 }
 
+/// 完成当前暂停的合并（直接使用 MERGE_MSG 提交，无需拉起外部编辑器）
+pub fn merge_continue(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["commit", "--no-edit"])
+}
+
+/// 中止当前进行中的合并并还原工作区
+pub fn merge_abort(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["merge", "--abort"])
+}
+
+/// 继续当前暂停的 Cherry-pick
+pub fn cherry_pick_continue(repo_path: &Path) -> Result<String> {
+    let msg_editor = self_editor_cmd("noop", None)?;
+    run_git_with_env(
+        repo_path,
+        &["cherry-pick", "--continue"],
+        &[("GIT_EDITOR", msg_editor)],
+    )
+}
+
+/// 中止当前进行中的 Cherry-pick
+pub fn cherry_pick_abort(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["cherry-pick", "--abort"])
+}
+
+/// 继续当前暂停的 Revert
+pub fn revert_continue(repo_path: &Path) -> Result<String> {
+    let msg_editor = self_editor_cmd("noop", None)?;
+    run_git_with_env(repo_path, &["revert", "--continue"], &[("GIT_EDITOR", msg_editor)])
+}
+
+/// 中止当前进行中的 Revert
+pub fn revert_abort(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["revert", "--abort"])
+}
+
+/// 冲突快速解决：采用当前分支版本（Ours）并暂存
+pub fn resolve_conflict_ours(repo_path: &Path, path: &str) -> Result<String> {
+    match run_git(repo_path, &["checkout", "--ours", "--", path]) {
+        Ok(_) => run_git(repo_path, &["add", "--", path]),
+        Err(_) => {
+            // 若当前分支删除了该文件（DeletedByUs），--ours 检出会失败，此时应执行 git rm
+            run_git(repo_path, &["rm", "-f", "--", path])
+        }
+    }
+}
+
+/// 冲突快速解决：采用传入分支版本（Theirs）并暂存
+pub fn resolve_conflict_theirs(repo_path: &Path, path: &str) -> Result<String> {
+    match run_git(repo_path, &["checkout", "--theirs", "--", path]) {
+        Ok(_) => run_git(repo_path, &["add", "--", path]),
+        Err(_) => {
+            // 若传入分支删除了该文件（DeletedByThem），--theirs 检出会失败，此时应执行 git rm
+            run_git(repo_path, &["rm", "-f", "--", path])
+        }
+    }
+}
+
+/// 冲突快速解决：删除该冲突文件并暂存删除结果
+pub fn resolve_conflict_delete(repo_path: &Path, path: &str) -> Result<String> {
+    run_git(repo_path, &["rm", "-f", "--", path])
+}
+
+/// 保存三方合并编辑器产出的文件内容，并按需执行 `git add` 标记为已解决
+pub fn save_resolved_conflict(
+    repo_path: &Path,
+    path: &str,
+    content: &str,
+    stage_after: bool,
+) -> Result<String> {
+    let full = repo_path.join(path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    std::fs::write(&full, content)
+        .with_context(|| format!("写入合并结果失败: {}", full.display()))?;
+    if stage_after {
+        run_git(repo_path, &["add", "--", path])?;
+        Ok(format!("已保存并标记已解决：{path}"))
+    } else {
+        Ok(format!("已保存合并结果：{path}"))
+    }
+}
+
 pub fn create_tag(repo_path: &Path, tag_name: &str, target: Option<&str>) -> Result<String> {
     let tag_name = tag_name.trim();
     if tag_name.is_empty() {

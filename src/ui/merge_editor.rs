@@ -1,0 +1,1388 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::git::merge::{
+    ConflictBlock, ConflictFileData, ConflictKind, ConflictResolution, MergeSegment,
+    has_conflict_markers,
+};
+use crate::git::reader::GitReader;
+use crate::state::repo_state::{RepoState, StatusBannerKind};
+use crate::ui::context_menu::UiOverlayState;
+
+/// 三方合并冲突编辑器状态（挂载在 UiOverlayState 上）
+#[derive(Clone, Debug)]
+pub struct MergeEditorState {
+    pub file_path: String,
+    /// 当前仓库所有冲突文件列表，支持在编辑器内快速切换
+    pub conflict_files: Vec<String>,
+    pub data: Option<ConflictFileData>,
+    pub is_loading: bool,
+    pub load_error: Option<String>,
+    /// 是否显示中间「共同祖先 (Base)」栏（默认开启，构成标准三方视图）
+    pub show_base: bool,
+    /// 当前高亮聚焦的冲突块序号（0-based）
+    pub active_conflict: usize,
+    /// 底部结果编辑器的最新文本镜像
+    pub result_text: String,
+    /// 用户是否在底部编辑器中手动修改过结果
+    pub manual_edited: bool,
+    /// 下一次 Editor Change 事件来自程序同步，不标记为 manual_edited
+    pub suppress_next_change: bool,
+    /// 后台加载完成或块选择变化后待写入 EditorState 的文本
+    pub pending_editor_sync: Option<String>,
+    /// 若结果仍含冲突标记，首次点击「保存并暂存」提示警告，二次点击可强制保存
+    pub warn_markers_on_save: bool,
+}
+
+impl MergeEditorState {
+    pub fn loading(file_path: String, conflict_files: Vec<String>) -> Self {
+        Self {
+            file_path,
+            conflict_files,
+            data: None,
+            is_loading: true,
+            load_error: None,
+            show_base: true,
+            active_conflict: 0,
+            result_text: String::new(),
+            manual_edited: false,
+            suppress_next_change: false,
+            pending_editor_sync: None,
+            warn_markers_on_save: false,
+        }
+    }
+
+    pub fn set_loaded(&mut self, data: ConflictFileData) {
+        self.is_loading = false;
+        self.load_error = None;
+        let composed = if data.segments.is_empty() {
+            data.workdir_content.clone()
+        } else {
+            data.compose_result()
+        };
+        self.result_text = composed.clone();
+        self.pending_editor_sync = Some(composed);
+        self.manual_edited = false;
+        self.warn_markers_on_save = false;
+        self.active_conflict = 0;
+        self.data = Some(data);
+    }
+
+    pub fn set_error(&mut self, err: String) {
+        self.is_loading = false;
+        self.load_error = Some(err);
+    }
+
+    /// 更新某个冲突块的解决策略并同步重算底部结果文本
+    pub fn set_block_resolution(&mut self, block_id: usize, resolution: ConflictResolution) {
+        if let Some(data) = self.data.as_mut()
+            && data.set_block_resolution(block_id, resolution)
+        {
+            let composed = data.compose_result();
+            self.result_text = composed.clone();
+            self.pending_editor_sync = Some(composed);
+            self.manual_edited = false;
+            self.warn_markers_on_save = false;
+            self.active_conflict = block_id;
+        }
+    }
+
+    /// 对所有冲突块批量应用同一种策略并同步结果文本
+    pub fn resolve_all(&mut self, resolution: ConflictResolution) {
+        if let Some(data) = self.data.as_mut() {
+            data.resolve_all(resolution);
+            let composed = data.compose_result();
+            self.result_text = composed.clone();
+            self.pending_editor_sync = Some(composed);
+            self.manual_edited = false;
+            self.warn_markers_on_save = false;
+        }
+    }
+
+    /// 从当前块选择重新生成底部结果文本（覆盖手动编辑）
+    pub fn resync_from_blocks(&mut self) {
+        if let Some(data) = self.data.as_ref() {
+            let composed = data.compose_result();
+            self.result_text = composed.clone();
+            self.pending_editor_sync = Some(composed);
+            self.manual_edited = false;
+            self.warn_markers_on_save = false;
+        }
+    }
+
+    pub fn step_conflict(&mut self, delta: isize) {
+        let count = self.data.as_ref().map_or(0, ConflictFileData::conflict_count);
+        if count == 0 {
+            return;
+        }
+        let next = (self.active_conflict as isize + delta).rem_euclid(count as isize) as usize;
+        self.active_conflict = next;
+    }
+
+    pub fn on_editor_text_changed(&mut self, new_text: String) {
+        if self.suppress_next_change {
+            self.suppress_next_change = false;
+            self.result_text = new_text;
+            return;
+        }
+        if new_text != self.result_text {
+            self.result_text = new_text;
+            self.manual_edited = true;
+            self.warn_markers_on_save = false;
+        }
+    }
+}
+
+/// 异步打开三方合并冲突编辑器并从 Git Index Stage 1/2/3 与工作区加载冲突数据
+pub fn open_merge_conflict_editor(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    file_path: String,
+    cx: &mut App,
+) {
+    let (repo_path, conflict_files) = {
+        let r = repo.read(cx);
+        let list: Vec<String> = r
+            .working_tree
+            .conflicted
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        (r.repo_path.clone(), list)
+    };
+
+    overlay.update(cx, |o, cx| {
+        o.open_merge_editor(
+            MergeEditorState::loading(file_path.clone(), conflict_files),
+            cx,
+        );
+    });
+
+    let overlay_weak = overlay.downgrade();
+    let target_path = file_path.clone();
+    let bg = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let result = bg
+            .spawn(async move {
+                let reader = GitReader::open(&repo_path)?;
+                reader.load_conflict_file(&target_path)
+            })
+            .await;
+        let _ = overlay_weak.update(cx, |o, cx| {
+            if let Some(editor) = o.merge_editor.as_mut()
+                && editor.file_path == file_path
+            {
+                match result {
+                    Ok(data) => editor.set_loaded(data),
+                    Err(err) => editor.set_error(format!("加载冲突文件失败：{err:#}")),
+                }
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+fn format_bytes(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "（该侧已删除）".to_string(),
+        Some(b) if b < 1024 => format!("{b} B"),
+        Some(b) if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
+        Some(b) => format!("{:.2} MB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+fn render_code_lines_column(
+    lines: &[String],
+    bg: Option<Rgba>,
+    gutter_bg: Option<Rgba>,
+    fg: Rgba,
+    muted_fg: Rgba,
+    mono_font: SharedString,
+    start_lineno: usize,
+    empty_placeholder: Option<&'static str>,
+) -> AnyElement {
+    if lines.is_empty() {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(6.0))
+            .when_some(bg, |el, c| el.bg(c))
+            .text_size(px(11.5))
+            .text_color(muted_fg)
+            .child(empty_placeholder.unwrap_or("（空）"))
+            .into_any_element();
+    }
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .when_some(bg, |el, c| el.bg(c))
+        .font_family(mono_font)
+        .text_size(px(12.0))
+        .children(lines.iter().enumerate().map(|(i, line)| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .flex_none()
+                        .pr(px(8.0))
+                        .py(px(1.5))
+                        .text_right()
+                        .text_size(px(11.0))
+                        .text_color(muted_fg)
+                        .when_some(gutter_bg, |g, c| g.bg(c))
+                        .child((start_lineno + i).to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(1.5))
+                        .text_color(fg)
+                        .child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            line.clone()
+                        }),
+                )
+        }))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_conflict_block(
+    block: &ConflictBlock,
+    is_active: bool,
+    show_base: bool,
+    overlay: &Entity<UiOverlayState>,
+    is_dark: bool,
+    mono_font: SharedString,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let block_id = block.id;
+    let is_resolved = block.resolution.is_resolved();
+    let has_base = block.base_lines.is_some();
+
+    let border_col = if is_resolved {
+        if is_dark {
+            rgba(0x22C55E99)
+        } else {
+            rgba(0x16A34AAA)
+        }
+    } else if is_active {
+        rgb(0xF59E0B)
+    } else if is_dark {
+        rgba(0xEF4444AA)
+    } else {
+        rgba(0xDC2626AA)
+    };
+
+    let header_bg = if is_resolved {
+        if is_dark {
+            rgba(0x14532D66)
+        } else {
+            rgba(0xDCFCE7FF)
+        }
+    } else if is_dark {
+        rgba(0x7F1D1D66)
+    } else {
+        rgba(0xFEE2E2FF)
+    };
+
+    let status_fg = if is_resolved {
+        if is_dark {
+            rgb(0x86EFAC)
+        } else {
+            rgb(0x15803D)
+        }
+    } else if is_dark {
+        rgb(0xFCA5A5)
+    } else {
+        rgb(0xB91C1C)
+    };
+
+    let ours_bg = if is_dark {
+        rgba(0x1E3A8A44)
+    } else {
+        rgba(0xDBEAFE99)
+    };
+    let ours_gutter = if is_dark {
+        rgba(0x1E3A8A66)
+    } else {
+        rgba(0xBFDBFEAA)
+    };
+    let base_bg = if is_dark {
+        rgba(0x78350F33)
+    } else {
+        rgba(0xFEF3C799)
+    };
+    let base_gutter = if is_dark {
+        rgba(0x78350F55)
+    } else {
+        rgba(0xFDE68AAA)
+    };
+    let theirs_bg = if is_dark {
+        rgba(0x581C8744)
+    } else {
+        rgba(0xF3E8FFAA)
+    };
+    let theirs_gutter = if is_dark {
+        rgba(0x581C8766)
+    } else {
+        rgba(0xE9D5FFBB)
+    };
+
+    let ov_ours = overlay.clone();
+    let ov_theirs = overlay.clone();
+    let ov_both1 = overlay.clone();
+    let ov_both2 = overlay.clone();
+    let ov_base = overlay.clone();
+    let ov_none = overlay.clone();
+
+    v_flex()
+        .id(("merge-conflict-block", block_id))
+        .w_full()
+        .my(px(4.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(border_col)
+        .overflow_hidden()
+        .child(
+            // 冲突块顶部操作栏
+            h_flex()
+                .w_full()
+                .px(px(10.0))
+                .py(px(5.0))
+                .bg(header_bg)
+                .border_b_1()
+                .border_color(border_col)
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_fg)
+                                .child(format!(
+                                    "冲突 #{} · {}",
+                                    block_id + 1,
+                                    block.resolution.label()
+                                )),
+                        )
+                        .when(is_active, |row| {
+                            row.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xF59E0B44))
+                                    .text_size(px(10.5))
+                                    .text_color(if is_dark {
+                                        rgb(0xFCD34D)
+                                    } else {
+                                        rgb(0x92400E)
+                                    })
+                                    .child("当前聚焦"),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            Button::new(("mc-ours", block_id))
+                                .xsmall()
+                                .when_else(
+                                    block.resolution == ConflictResolution::Ours,
+                                    |b| b.primary(),
+                                    |b| b.outline(),
+                                )
+                                .label("采用当前")
+                                .on_click(move |_, _, cx| {
+                                    ov_ours.update(cx, |o, cx| {
+                                        if let Some(m) = o.merge_editor.as_mut() {
+                                            m.set_block_resolution(
+                                                block_id,
+                                                ConflictResolution::Ours,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("mc-theirs", block_id))
+                                .xsmall()
+                                .when_else(
+                                    block.resolution == ConflictResolution::Theirs,
+                                    |b| b.primary(),
+                                    |b| b.outline(),
+                                )
+                                .label("采用传入")
+                                .on_click(move |_, _, cx| {
+                                    ov_theirs.update(cx, |o, cx| {
+                                        if let Some(m) = o.merge_editor.as_mut() {
+                                            m.set_block_resolution(
+                                                block_id,
+                                                ConflictResolution::Theirs,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("mc-both-ours", block_id))
+                                .xsmall()
+                                .when_else(
+                                    block.resolution == ConflictResolution::BothOursFirst,
+                                    |b| b.primary(),
+                                    |b| b.outline(),
+                                )
+                                .label("保留双方")
+                                .on_click(move |_, _, cx| {
+                                    ov_both1.update(cx, |o, cx| {
+                                        if let Some(m) = o.merge_editor.as_mut() {
+                                            m.set_block_resolution(
+                                                block_id,
+                                                ConflictResolution::BothOursFirst,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("mc-both-theirs", block_id))
+                                .xsmall()
+                                .with_variant(
+                                    if block.resolution == ConflictResolution::BothTheirsFirst {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    },
+                                )
+                                .label("传入在前")
+                                .on_click(move |_, _, cx| {
+                                    ov_both2.update(cx, |o, cx| {
+                                        if let Some(m) = o.merge_editor.as_mut() {
+                                            m.set_block_resolution(
+                                                block_id,
+                                                ConflictResolution::BothTheirsFirst,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .when(has_base, |row| {
+                            row.child(
+                                Button::new(("mc-base", block_id))
+                                    .xsmall()
+                                    .with_variant(if block.resolution == ConflictResolution::Base {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label("恢复祖先")
+                                    .on_click(move |_, _, cx| {
+                                        ov_base.update(cx, |o, cx| {
+                                            if let Some(m) = o.merge_editor.as_mut() {
+                                                m.set_block_resolution(
+                                                    block_id,
+                                                    ConflictResolution::Base,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(("mc-none", block_id))
+                                .xsmall()
+                                .with_variant(if block.resolution == ConflictResolution::None {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .label("清空")
+                                .on_click(move |_, _, cx| {
+                                    ov_none.update(cx, |o, cx| {
+                                        if let Some(m) = o.merge_editor.as_mut() {
+                                            m.set_block_resolution(
+                                                block_id,
+                                                ConflictResolution::None,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            // 三栏内容对照区：当前分支 (Ours) | 共同祖先 (Base) | 传入分支 (Theirs)
+            h_flex()
+                .w_full()
+                .items_stretch()
+                .child(render_code_lines_column(
+                    &block.ours_lines,
+                    Some(ours_bg),
+                    Some(ours_gutter),
+                    theme.foreground.into(),
+                    theme.muted_foreground.into(),
+                    mono_font.clone(),
+                    1,
+                    Some("（当前分支为空）"),
+                ))
+                .when(show_base, |row| {
+                    row.child(div().w(px(1.0)).bg(theme.border))
+                        .child(render_code_lines_column(
+                            block.base_lines.as_deref().unwrap_or(&[]),
+                            Some(base_bg),
+                            Some(base_gutter),
+                            theme.foreground.into(),
+                            theme.muted_foreground.into(),
+                            mono_font.clone(),
+                            1,
+                            Some(if has_base {
+                                "（共同祖先此处为空）"
+                            } else {
+                                "（无共同祖先信息）"
+                            }),
+                        ))
+                })
+                .child(div().w(px(1.0)).bg(theme.border))
+                .child(render_code_lines_column(
+                    &block.theirs_lines,
+                    Some(theirs_bg),
+                    Some(theirs_gutter),
+                    theme.foreground.into(),
+                    theme.muted_foreground.into(),
+                    mono_font,
+                    1,
+                    Some("（传入分支为空）"),
+                )),
+        )
+        .into_any_element()
+}
+
+fn render_special_conflict_view(
+    data: &ConflictFileData,
+    repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let path_ours = data.path.clone();
+    let path_theirs = data.path.clone();
+    let path_del = data.path.clone();
+    let repo_ours = repo.clone();
+    let repo_theirs = repo.clone();
+    let repo_del = repo.clone();
+    let ov_ours = overlay.clone();
+    let ov_theirs = overlay.clone();
+    let ov_del = overlay.clone();
+
+    let desc = match data.kind {
+        ConflictKind::Binary => format!(
+            "该文件为二进制文件，无法按行文本合并。当前版本大小：{}，传入版本大小：{}。",
+            format_bytes(data.binary_sizes.0),
+            format_bytes(data.binary_sizes.1),
+        ),
+        ConflictKind::DeletedByUs => format!(
+            "当前分支（{}）删除了此文件，而传入分支（{}）修改了它。请选择保留传入版本或确认删除：",
+            data.ours_label, data.theirs_label
+        ),
+        ConflictKind::DeletedByThem => format!(
+            "当前分支（{}）修改了此文件，而传入分支（{}）删除了它。请选择保留当前版本或确认删除：",
+            data.ours_label, data.theirs_label
+        ),
+        _ => String::new(),
+    };
+
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .gap(px(14.0))
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(format!("{} — {}", data.kind.label(), data.path)),
+        )
+        .child(
+            div()
+                .max_w(px(560.0))
+                .text_center()
+                .text_size(px(13.0))
+                .text_color(theme.muted_foreground)
+                .child(desc),
+        )
+        .child(
+            h_flex()
+                .gap(px(10.0))
+                .when(data.kind != ConflictKind::DeletedByUs, |row| {
+                    row.child(
+                        Button::new("special-resolve-ours")
+                            .primary()
+                            .small()
+                            .label(format!("采用当前版本 ({})", data.ours_label))
+                            .on_click(move |_, _, cx| {
+                                repo_ours.update(cx, |r, cx| {
+                                    r.run_resolve_conflict_ours(path_ours.clone(), cx);
+                                });
+                                ov_ours.update(cx, |o, cx| o.close_merge_editor(cx));
+                            }),
+                    )
+                })
+                .when(data.kind != ConflictKind::DeletedByThem, |row| {
+                    row.child(
+                        Button::new("special-resolve-theirs")
+                            .primary()
+                            .small()
+                            .label(format!("采用传入版本 ({})", data.theirs_label))
+                            .on_click(move |_, _, cx| {
+                                repo_theirs.update(cx, |r, cx| {
+                                    r.run_resolve_conflict_theirs(path_theirs.clone(), cx);
+                                });
+                                ov_theirs.update(cx, |o, cx| o.close_merge_editor(cx));
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("special-resolve-delete")
+                        .danger()
+                        .small()
+                        .label("删除该文件并暂存")
+                        .on_click(move |_, _, cx| {
+                            repo_del.update(cx, |r, cx| {
+                                r.run_resolve_conflict_delete(path_del.clone(), cx);
+                            });
+                            ov_del.update(cx, |o, cx| o.close_merge_editor(cx));
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染三方合并冲突编辑器全屏弹窗浮层
+pub fn render_merge_editor_overlay(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    merge_result_editor: &Entity<EditorState>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let state = overlay.read(cx).merge_editor.clone()?;
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let mono_font = theme.mono_font_family.clone();
+
+    let conflict_count = state.data.as_ref().map_or(0, ConflictFileData::conflict_count);
+    let unresolved_count = state
+        .data
+        .as_ref()
+        .map_or(0, ConflictFileData::unresolved_count);
+    let is_special = state.data.as_ref().is_some_and(|d| {
+        matches!(
+            d.kind,
+            ConflictKind::Binary | ConflictKind::DeletedByUs | ConflictKind::DeletedByThem
+        )
+    });
+    let markers_remaining = has_conflict_markers(&state.result_text);
+
+    let ov_close = overlay.clone();
+    let ov_prev = overlay.clone();
+    let ov_next = overlay.clone();
+    let ov_all_ours = overlay.clone();
+    let ov_all_theirs = overlay.clone();
+    let ov_all_both = overlay.clone();
+    let ov_reset = overlay.clone();
+    let ov_toggle_base = overlay.clone();
+    let ov_resync = overlay.clone();
+    let ov_save_only = overlay.clone();
+    let ov_save_stage = overlay.clone();
+    let repo_save_only = repo.clone();
+    let repo_save_stage = repo.clone();
+    let editor_save_only = merge_result_editor.clone();
+    let editor_save_stage = merge_result_editor.clone();
+    let path_save_only = state.file_path.clone();
+    let path_save_stage = state.file_path.clone();
+
+    let (ours_label, theirs_label, kind_label) = state
+        .data
+        .as_ref()
+        .map(|d| (d.ours_label.clone(), d.theirs_label.clone(), d.kind.label()))
+        .unwrap_or_else(|| ("当前分支".to_string(), "传入分支".to_string(), "加载中"));
+
+    let show_base = state.show_base;
+    let active_conflict = state.active_conflict;
+    let manual_edited = state.manual_edited;
+    let warn_markers = state.warn_markers_on_save;
+
+    let body_el: AnyElement = if state.is_loading {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child("正在读取三方合并版本（Base / Ours / Theirs）...")
+            .into_any_element()
+    } else if let Some(err) = state.load_error.clone() {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .text_sm()
+            .text_color(rgb(0xEF4444))
+            .child(err)
+            .into_any_element()
+    } else if let Some(data) = state.data.as_ref() {
+        if is_special {
+            render_special_conflict_view(data, repo, overlay, cx)
+        } else {
+            // 上半区：三方对照与按块选择；下半区：可实时编辑的合并结果代码编辑器
+            let top_three_way = v_flex()
+                .size_full()
+                .min_h_0()
+                .child(
+                    // 三栏列头
+                    h_flex()
+                        .w_full()
+                        .h(px(30.0))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.sidebar)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.0))
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_color(if is_dark {
+                                    rgb(0x93C5FD)
+                                } else {
+                                    rgb(0x1D4ED8)
+                                })
+                                .child(format!("当前分支 (Ours · {ours_label})")),
+                        )
+                        .when(show_base, |row| {
+                            row.child(div().w(px(1.0)).h_full().bg(theme.border))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(10.0))
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_color(if is_dark {
+                                            rgb(0xFCD34D)
+                                        } else {
+                                            rgb(0xB45309)
+                                        })
+                                        .child("共同祖先 (Base)"),
+                                )
+                        })
+                        .child(div().w(px(1.0)).h_full().bg(theme.border))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.0))
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_color(if is_dark {
+                                    rgb(0xD8B4FE)
+                                } else {
+                                    rgb(0x7E22CE)
+                                })
+                                .child(format!("传入变更 (Theirs · {theirs_label})")),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("merge-three-way-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p(px(8.0))
+                        .gap(px(2.0))
+                        .children(data.segments.iter().enumerate().map(|(seg_idx, seg)| match seg {
+                            MergeSegment::Common { start_line, lines } => {
+                                // 上下文公共段：若超过 8 行且位于中间，完整展示但用中性浅色区分
+                                h_flex()
+                                    .id(("merge-common-seg", seg_idx))
+                                    .w_full()
+                                    .items_stretch()
+                                    .opacity(0.82)
+                                    .child(render_code_lines_column(
+                                        lines,
+                                        None,
+                                        None,
+                                        theme.foreground.into(),
+                                        theme.muted_foreground.into(),
+                                        mono_font.clone(),
+                                        *start_line,
+                                        None,
+                                    ))
+                                    .when(show_base, |row| {
+                                        row.child(div().w(px(1.0)).bg(theme.border)).child(
+                                            render_code_lines_column(
+                                                lines,
+                                                None,
+                                                None,
+                                                theme.muted_foreground.into(),
+                                                theme.muted_foreground.into(),
+                                                mono_font.clone(),
+                                                *start_line,
+                                                None,
+                                            ),
+                                        )
+                                    })
+                                    .child(div().w(px(1.0)).bg(theme.border))
+                                    .child(render_code_lines_column(
+                                        lines,
+                                        None,
+                                        None,
+                                        theme.foreground.into(),
+                                        theme.muted_foreground.into(),
+                                        mono_font.clone(),
+                                        *start_line,
+                                        None,
+                                    ))
+                                    .into_any_element()
+                            }
+                            MergeSegment::Conflict(block) => render_conflict_block(
+                                block,
+                                block.id == active_conflict,
+                                show_base,
+                                overlay,
+                                is_dark,
+                                mono_font.clone(),
+                                cx,
+                            ),
+                        })),
+                );
+
+            let bottom_result = v_flex()
+                .size_full()
+                .min_h_0()
+                .bg(theme.background)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .bg(theme.title_bar)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child("合并结果 (Result · 可直接手动编辑)"),
+                                )
+                                .when(manual_edited, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(0x3B82F633))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x60A5FA))
+                                            .child("已手动编辑"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(if markers_remaining {
+                                            rgb(0xEF4444)
+                                        } else if is_dark {
+                                            rgb(0x4ADE80)
+                                        } else {
+                                            rgb(0x15803D)
+                                        })
+                                        .child(if markers_remaining {
+                                            "⚠ 仍含冲突标记（<<<<<<< / ======= / >>>>>>>）"
+                                        } else {
+                                            "✓ 无残留冲突标记，可保存并暂存"
+                                        }),
+                                ),
+                        )
+                        .when(manual_edited, |bar| {
+                            bar.child(
+                                Button::new("merge-resync-blocks")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("从上方选择重新生成")
+                                    .on_click(move |_, _, cx| {
+                                        ov_resync.update(cx, |o, cx| {
+                                            if let Some(m) = o.merge_editor.as_mut() {
+                                                m.resync_from_blocks();
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .child(
+                            Editor::new(merge_result_editor)
+                                .h_full()
+                                .w_full()
+                                .bordered(false),
+                        ),
+                );
+
+            v_resizable("tine-merge-editor-split")
+                .child(
+                    resizable_panel()
+                        .size(px(360.0))
+                        .size_range(px(180.0)..px(900.0))
+                        .child(top_three_way),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(160.0)..px(900.0))
+                        .child(bottom_result),
+                )
+                .into_any_element()
+        }
+    } else {
+        div().flex_1().into_any_element()
+    };
+
+    Some(
+        div()
+            .id("merge-editor-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(18.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                v_flex()
+                    .id("merge-editor-dialog")
+                    .w_full()
+                    .h_full()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(px(10.0))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        // 顶部标题与文件切换栏
+                        h_flex()
+                            .w_full()
+                            .h(px(44.0))
+                            .px(px(14.0))
+                            .bg(theme.title_bar)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::GitBranch)
+                                            .size(px(15.0))
+                                            .text_color(rgb(0xF59E0B)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("三方合并冲突编辑器"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(theme.secondary)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(12.0))
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(state.file_path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(if unresolved_count == 0 && !markers_remaining {
+                                                rgba(0x22C55E33)
+                                            } else {
+                                                rgba(0xEF444433)
+                                            })
+                                            .text_size(px(11.5))
+                                            .text_color(
+                                                if unresolved_count == 0 && !markers_remaining {
+                                                    if is_dark {
+                                                        rgb(0x86EFAC)
+                                                    } else {
+                                                        rgb(0x15803D)
+                                                    }
+                                                } else if is_dark {
+                                                    rgb(0xFCA5A5)
+                                                } else {
+                                                    rgb(0xB91C1C)
+                                                },
+                                            )
+                                            .child(if is_special {
+                                                kind_label.to_string()
+                                            } else if conflict_count == 0 {
+                                                "无冲突标记".to_string()
+                                            } else if unresolved_count == 0 {
+                                                format!("✓ 全部 {conflict_count} 处冲突已选定")
+                                            } else {
+                                                format!("待解决 {unresolved_count} / {conflict_count} 处冲突")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(!is_special && conflict_count > 0, |bar| {
+                                        bar.child(
+                                            Button::new("merge-prev-conflict")
+                                                .outline()
+                                                .xsmall()
+                                                .label("↑ 上一处")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_prev.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.step_conflict(-1);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-next-conflict")
+                                                .outline()
+                                                .xsmall()
+                                                .label("↓ 下一处")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_next.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.step_conflict(1);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(1.0))
+                                                .h(px(16.0))
+                                                .mx(px(2.0))
+                                                .bg(theme.border),
+                                        )
+                                        .child(
+                                            Button::new("merge-all-ours")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("全部采用当前")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_all_ours.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.resolve_all(ConflictResolution::Ours);
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-all-theirs")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("全部采用传入")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_all_theirs.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.resolve_all(
+                                                                ConflictResolution::Theirs,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-all-both")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("全部保留双方")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_all_both.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.resolve_all(
+                                                                ConflictResolution::BothOursFirst,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-reset-all")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("重置")
+                                                .on_click(move |_, _, cx| {
+                                                    ov_reset.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.resolve_all(
+                                                                ConflictResolution::Unresolved,
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-toggle-base")
+                                                .xsmall()
+                                                .when_else(show_base, |b| b.primary(), |b| b.outline())
+                                                .label(if show_base {
+                                                    "三栏 (含 Base)"
+                                                } else {
+                                                    "双栏 (隐藏 Base)"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    ov_toggle_base.update(cx, |o, cx| {
+                                                        if let Some(m) = o.merge_editor.as_mut() {
+                                                            m.show_base = !m.show_base;
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("merge-editor-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("关闭")
+                                            .on_click(move |_, _, cx| {
+                                                ov_close
+                                                    .update(cx, |o, cx| o.close_merge_editor(cx));
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .when(state.conflict_files.len() > 1, |dialog| {
+                        // 多冲突文件快捷切换标签栏
+                        let current_file = state.file_path.clone();
+                        dialog.child(
+                            h_flex()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .gap(px(6.0))
+                                .bg(theme.sidebar)
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "冲突文件 ({})：",
+                                            state.conflict_files.len()
+                                        )),
+                                )
+                                .children(state.conflict_files.iter().enumerate().map(
+                                    |(idx, fpath)| {
+                                        let is_cur = *fpath == current_file;
+                                        let ov_sw = overlay.clone();
+                                        let repo_sw = repo.clone();
+                                        let target = fpath.clone();
+                                        Button::new(("merge-switch-file", idx))
+                                            .xsmall()
+                                            .when_else(is_cur, |b| b.primary(), |b| b.outline())
+                                            .label(fpath.clone())
+                                            .on_click(move |_, _, cx| {
+                                                if !is_cur {
+                                                    open_merge_conflict_editor(
+                                                        &ov_sw,
+                                                        &repo_sw,
+                                                        target.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                    },
+                                )),
+                        )
+                    })
+                    .child(div().flex_1().w_full().min_h_0().child(body_el))
+                    .when(!is_special && state.data.is_some(), |dialog| {
+                        dialog.child(
+                            // 底部操作与保存栏
+                            h_flex()
+                                .w_full()
+                                .h(px(46.0))
+                                .px(px(14.0))
+                                .bg(theme.title_bar)
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(if warn_markers {
+                                            Hsla::from(rgb(0xEF4444))
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(if warn_markers {
+                                            "⚠ 当前结果仍包含 Git 冲突标记！请先解决冲突，或再次点击「强制保存并暂存」"
+                                        } else {
+                                            "提示：可在上方逐块点选，或在下方结果区直接手工修改后保存"
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Button::new("merge-save-only")
+                                                .outline()
+                                                .small()
+                                                .label("仅保存到工作区")
+                                                .on_click(move |_, _, cx| {
+                                                    let content =
+                                                        editor_save_only.read(cx).value().to_string();
+                                                    repo_save_only.update(cx, |r, cx| {
+                                                        r.run_save_resolved_conflict(
+                                                            path_save_only.clone(),
+                                                            content,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    ov_save_only.update(cx, |o, cx| {
+                                                        o.close_merge_editor(cx);
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("merge-save-and-stage")
+                                                .primary()
+                                                .small()
+                                                .label(if warn_markers {
+                                                    "强制保存并暂存"
+                                                } else {
+                                                    "保存并标记已解决"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    let content =
+                                                        editor_save_stage.read(cx).value().to_string();
+                                                    if has_conflict_markers(&content)
+                                                        && !warn_markers
+                                                    {
+                                                        ov_save_stage.update(cx, |o, cx| {
+                                                            if let Some(m) =
+                                                                o.merge_editor.as_mut()
+                                                            {
+                                                                m.warn_markers_on_save = true;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                        repo_save_stage.update(cx, |r, cx| {
+                                                            r.show_feedback(
+                                                                StatusBannerKind::Error,
+                                                                "当前合并结果仍残留冲突标记（<<<<<<<），请先解决所有冲突块",
+                                                                cx,
+                                                            );
+                                                        });
+                                                        return;
+                                                    }
+                                                    repo_save_stage.update(cx, |r, cx| {
+                                                        r.run_save_resolved_conflict(
+                                                            path_save_stage.clone(),
+                                                            content,
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    ov_save_stage.update(cx, |o, cx| {
+                                                        o.close_merge_editor(cx);
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element(),
+    )
+}

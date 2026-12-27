@@ -9,6 +9,7 @@ use crate::git::types::BranchInfo;
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use crate::ui::fetch_dialog::FetchDialogState;
+use crate::ui::merge_editor::{MergeEditorState, open_merge_conflict_editor};
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
@@ -53,6 +54,10 @@ pub enum ContextMenuKind {
         is_dir: bool,
         staged: bool,
         items: Vec<(String, bool)>,
+    },
+    ConflictedFile {
+        position: Point<Pixels>,
+        path: String,
     },
     StashesHeader {
         position: Point<Pixels>,
@@ -151,6 +156,7 @@ pub struct UiOverlayState {
     pub push: Option<PushDialogState>,
     pub rebase: Option<RebaseDialogState>,
     pub stash: Option<StashDialogState>,
+    pub merge_editor: Option<MergeEditorState>,
 }
 
 impl UiOverlayState {
@@ -163,6 +169,7 @@ impl UiOverlayState {
             || self.push.is_some()
             || self.rebase.is_some()
             || self.stash.is_some()
+            || self.merge_editor.is_some()
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -327,6 +334,26 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_merge_editor(&mut self, editor: MergeEditorState, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
+        self.push = None;
+        self.rebase = None;
+        self.stash = None;
+        self.merge_editor = Some(editor);
+        cx.notify();
+    }
+
+    pub fn close_merge_editor(&mut self, cx: &mut Context<Self>) {
+        if self.merge_editor.is_some() {
+            self.merge_editor = None;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
@@ -337,6 +364,7 @@ impl UiOverlayState {
             self.push = None;
             self.rebase = None;
             self.stash = None;
+            self.merge_editor = None;
             cx.notify();
         }
     }
@@ -1431,6 +1459,99 @@ pub fn render_context_menu_overlay(
                 )
                 .into_any_element(),
             );
+            (position, list)
+        }
+        ContextMenuKind::ConflictedFile { position, path } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let (r_open, o_open, p_open) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-open-editor",
+                    "打开三方合并编辑器",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_open.update(cx, |s, cx| s.close_menu(cx));
+                        open_merge_conflict_editor(&o_open, &r_open, p_open.clone(), cx);
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+
+            let (r_ours, o_ours, p_ours) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-ours",
+                    "采用当前分支 (Ours) 并暂存",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_ours.update(cx, |s, cx| s.close_menu(cx));
+                        r_ours.update(cx, |r, cx| r.run_resolve_conflict_ours(p_ours.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (r_theirs, o_theirs, p_theirs) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-theirs",
+                    "采用传入分支 (Theirs) 并暂存",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_theirs.update(cx, |s, cx| s.close_menu(cx));
+                        r_theirs.update(cx, |r, cx| {
+                            r.run_resolve_conflict_theirs(p_theirs.clone(), cx)
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (r_del, o_del, p_del) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-delete",
+                    "删除冲突文件并暂存",
+                    None,
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o_del.update(cx, |s, cx| s.close_menu(cx));
+                        r_del.update(cx, |r, cx| r.run_resolve_conflict_delete(p_del.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+
+            let (r_exp, o_exp, p_exp) = (repo.clone(), overlay.clone(), path.clone());
+            list.push(
+                menu_item(
+                    "ctx-conflict-explorer",
+                    "在文件资源管理器中显示",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_exp.update(cx, |s, cx| s.close_menu(cx));
+                        r_exp.update(cx, |r, cx| r.run_reveal_in_explorer(p_exp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
             (position, list)
         }
         ContextMenuKind::WorkingTreeItem {

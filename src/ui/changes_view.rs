@@ -16,6 +16,7 @@ use crate::ui::diff_view::{
     InteractiveDiffCtx, file_kind_badge, render_split_diff_interactive,
     render_unified_diff_interactive,
 };
+use crate::ui::merge_editor::open_merge_conflict_editor;
 
 /// 嵌套目录树节点（文件夹优先按字母排序，文件随后按字母排序）
 #[derive(Default)]
@@ -500,7 +501,158 @@ fn render_tree_section(
         .into_any_element()
 }
 
-/// Fork 风格本地更改视图：左侧上下分栏目录树（上：未暂存 / 下：已暂存），右侧上 Diff 预览 + 下提交区
+fn render_conflicted_section(
+    conflicted: &[WorkingTreeFile],
+    selected_wt: &Option<(String, bool)>,
+    repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let (hdr_bg, hdr_fg) = if is_dark {
+        (rgba(0x7F1D1D66), rgb(0xFCA5A5))
+    } else {
+        (rgba(0xFEE2E2FF), rgb(0xB91C1C))
+    };
+    let active_bg = if is_dark {
+        rgba(0x991B1B66)
+    } else {
+        rgba(0xFECACAFF)
+    };
+    let count = conflicted.len();
+
+    v_flex()
+        .size_full()
+        .bg(theme.sidebar)
+        .child(
+            h_flex()
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(hdr_bg)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hdr_fg)
+                        .child(format!("合并冲突 ({count})")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(hdr_fg)
+                        .child("双击打开三方编辑器"),
+                ),
+        )
+        .child(
+            v_flex()
+                .id("wt-conflicted-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p(px(6.0))
+                .gap(px(2.0))
+                .children(conflicted.iter().enumerate().map(|(idx, f)| {
+                    let is_sel = matches!(selected_wt, Some((p, false)) if p == &f.path);
+                    let (badge_txt, badge_bg, badge_fg) =
+                        file_kind_badge(FileChangeKind::Conflicted, is_dark);
+                    let path_click = f.path.clone();
+                    let path_ctx = f.path.clone();
+                    let path_btn = f.path.clone();
+                    let repo_click = repo.clone();
+                    let ov_dbl = overlay.clone();
+                    let repo_dbl = repo.clone();
+                    let ov_ctx = overlay.clone();
+                    let ov_btn = overlay.clone();
+                    let repo_btn = repo.clone();
+
+                    h_flex()
+                        .id(("wt-conflict-row", idx))
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .gap(px(6.0))
+                        .rounded(px(4.0))
+                        .items_center()
+                        .cursor_pointer()
+                        .when(is_sel, |r| r.bg(active_bg))
+                        .when(!is_sel, |r| r.hover(|h| h.bg(theme.secondary)))
+                        .on_click(move |event, _, cx| {
+                            if event.click_count() >= 2 {
+                                open_merge_conflict_editor(
+                                    &ov_dbl,
+                                    &repo_dbl,
+                                    path_click.clone(),
+                                    cx,
+                                );
+                            } else {
+                                repo_click.update(cx, |r, cx| {
+                                    r.select_working_tree_file(path_click.clone(), false, cx);
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                            cx.stop_propagation();
+                            ov_ctx.update(cx, |o, cx| {
+                                o.open_menu(
+                                    ContextMenuKind::ConflictedFile {
+                                        position: event.position,
+                                        path: path_ctx.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(3.0))
+                                .flex_none()
+                                .bg(badge_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(badge_fg)
+                                .child(badge_txt),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(theme.foreground)
+                                .child(f.path.clone()),
+                        )
+                        .child(
+                            Button::new(("wt-conflict-resolve", idx))
+                                .primary()
+                                .xsmall()
+                                .label("解决")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    open_merge_conflict_editor(
+                                        &ov_btn,
+                                        &repo_btn,
+                                        path_btn.clone(),
+                                        cx,
+                                    );
+                                }),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+/// Fork 风格本地更改视图：左侧上下分栏目录树（冲突 / 未暂存 / 已暂存），右侧上 Diff 预览 + 下提交区
 pub fn render_changes_view(
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
@@ -509,6 +661,7 @@ pub fn render_changes_view(
     cx: &App,
 ) -> impl IntoElement {
     let state = repo.read(cx);
+    let conflicted = state.working_tree.conflicted.clone();
     let unstaged = state.working_tree.unstaged.clone();
     let staged = state.working_tree.staged.clone();
     let collapsed = state.collapsed_groups.clone();
@@ -519,12 +672,21 @@ pub fn render_changes_view(
     let diff_mode = state.diff_mode;
     let is_busy = state.is_busy;
 
+    let conflicted_count = conflicted.len();
     let unstaged_count = unstaged.len();
     let staged_count = staged.len();
+    let selected_conflict_path = selected_wt.as_ref().and_then(|(p, staged)| {
+        if !*staged && conflicted.iter().any(|f| f.path == *p) {
+            Some(p.clone())
+        } else {
+            None
+        }
+    });
     let unstaged_rows = build_flat_tree(&unstaged, "wt-u", &collapsed);
     let staged_rows = build_flat_tree(&staged, "wt-s", &collapsed);
 
     let theme = cx.theme();
+    let is_dark = theme.is_dark();
     let repo_commit = repo.clone();
     let subj_for_commit = commit_subject_input.clone();
     let body_for_commit = commit_body_input.clone();
@@ -562,18 +724,43 @@ pub fn render_changes_view(
         cx,
     );
 
-    let left_trees = v_resizable("tine-changes-trees")
-        .child(
-            resizable_panel()
-                .size(px(360.0))
-                .size_range(px(140.0)..px(900.0))
-                .child(unstaged_panel),
-        )
-        .child(
-            resizable_panel()
-                .size_range(px(140.0)..px(900.0))
-                .child(staged_panel),
-        );
+    let left_trees: AnyElement = if conflicted_count > 0 {
+        let conflicted_panel =
+            render_conflicted_section(&conflicted, &selected_wt, repo, overlay, cx);
+        v_resizable("tine-changes-trees-with-conflicts")
+            .child(
+                resizable_panel()
+                    .size(px(170.0))
+                    .size_range(px(90.0)..px(500.0))
+                    .child(conflicted_panel),
+            )
+            .child(
+                resizable_panel()
+                    .size(px(260.0))
+                    .size_range(px(120.0)..px(800.0))
+                    .child(unstaged_panel),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(120.0)..px(800.0))
+                    .child(staged_panel),
+            )
+            .into_any_element()
+    } else {
+        v_resizable("tine-changes-trees")
+            .child(
+                resizable_panel()
+                    .size(px(360.0))
+                    .size_range(px(140.0)..px(900.0))
+                    .child(unstaged_panel),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(140.0)..px(900.0))
+                    .child(staged_panel),
+            )
+            .into_any_element()
+    };
 
     let right_pane = v_flex()
         .size_full()
@@ -709,6 +896,89 @@ pub fn render_changes_view(
                                 ),
                         ),
                 )
+                .when_some(selected_conflict_path, |pane, cpath| {
+                    let ov_ed = overlay.clone();
+                    let repo_ed = repo.clone();
+                    let repo_ours = repo.clone();
+                    let repo_theirs = repo.clone();
+                    let p_ed = cpath.clone();
+                    let p_ours = cpath.clone();
+                    let p_theirs = cpath.clone();
+                    let (bg, fg) = if is_dark {
+                        (rgba(0x7F1D1D55), rgb(0xFCA5A5))
+                    } else {
+                        (rgba(0xFEE2E2FF), rgb(0x991B1B))
+                    };
+                    pane.child(
+                        h_flex()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .bg(bg)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(format!("合并冲突文件：{cpath}")),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("wt-open-3way-editor")
+                                            .primary()
+                                            .xsmall()
+                                            .label("打开三方合并编辑器")
+                                            .on_click(move |_, _, cx| {
+                                                open_merge_conflict_editor(
+                                                    &ov_ed,
+                                                    &repo_ed,
+                                                    p_ed.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wt-quick-ours")
+                                            .outline()
+                                            .xsmall()
+                                            .label("采用当前 (Ours)")
+                                            .on_click(move |_, _, cx| {
+                                                repo_ours.update(cx, |r, cx| {
+                                                    r.run_resolve_conflict_ours(
+                                                        p_ours.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wt-quick-theirs")
+                                            .outline()
+                                            .xsmall()
+                                            .label("采用传入 (Theirs)")
+                                            .on_click(move |_, _, cx| {
+                                                repo_theirs.update(cx, |r, cx| {
+                                                    r.run_resolve_conflict_theirs(
+                                                        p_theirs.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -765,8 +1035,16 @@ pub fn render_changes_view(
                         .child(
                             div()
                                 .text_size(px(12.0))
-                                .text_color(theme.muted_foreground)
-                                .child(format!("已暂存 {staged_count} 个文件，未暂存 {unstaged_count} 个文件")),
+                                .text_color(if conflicted_count > 0 {
+                                    Hsla::from(rgb(0xEF4444))
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(if conflicted_count > 0 {
+                                    format!("存在 {conflicted_count} 个冲突文件 · 已暂存 {staged_count} 个，未暂存 {unstaged_count} 个")
+                                } else {
+                                    format!("已暂存 {staged_count} 个文件，未暂存 {unstaged_count} 个文件")
+                                }),
                         )
                         .child(
                             Button::new("btn-commit-submit")

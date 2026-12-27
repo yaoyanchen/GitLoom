@@ -60,6 +60,18 @@ pub enum FileChangeKind {
     Deleted,
     Renamed,
     Untracked,
+    Conflicted,
+}
+
+/// 仓库当前正在进行的暂停式操作（常伴随合并冲突）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RepoOperationState {
+    #[default]
+    None,
+    Merging,
+    Rebasing,
+    CherryPicking,
+    Reverting,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,13 +120,14 @@ pub struct WorkingTreeFile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkingTreeStatus {
+    pub conflicted: Vec<WorkingTreeFile>,
     pub staged: Vec<WorkingTreeFile>,
     pub unstaged: Vec<WorkingTreeFile>,
 }
 
 impl WorkingTreeStatus {
     pub fn total_count(&self) -> usize {
-        self.staged.len() + self.unstaged.len()
+        self.conflicted.len() + self.staged.len() + self.unstaged.len()
     }
 }
 
@@ -128,11 +141,20 @@ pub struct StashEntry {
     pub timestamp: i64,
 }
 
-/// 提交快照中的文件树条目
+/// 提交快照中的文件树条目（扁平路径，兼容全量遍历测试）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeEntryItem {
     pub path: String,
     pub oid: String,
+}
+
+/// 提交快照中的单层目录/文件节点（用于文件树按目录懒加载）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeDirEntry {
+    pub name: String,
+    pub path: String,
+    pub oid: String,
+    pub is_dir: bool,
 }
 
 /// 文件树选中文件的只读预览内容
