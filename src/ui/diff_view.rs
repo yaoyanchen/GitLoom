@@ -131,7 +131,11 @@ fn render_details_tab(
     let title = lines.next().unwrap_or("").to_string();
     let body: String = lines.collect::<Vec<_>>().join("\n").trim().to_string();
     let full_sha = detail.oid.clone();
+    let full_message = detail.message.trim().to_string();
+    let total_additions: usize = detail.files.iter().map(|f| f.additions).sum();
+    let total_deletions: usize = detail.files.iter().map(|f| f.deletions).sum();
     let repo_for_copy = repo.clone();
+    let repo_for_copy_msg = repo.clone();
 
     v_flex()
         .id("commit-detail-scroll")
@@ -297,15 +301,42 @@ fn render_details_tab(
                 ),
         )
         .child(
-            // 完整提交信息（标题加粗 + 多行正文）
+            // 完整提交信息（标题加粗 + 一键复制提交信息 + 多行正文）
             v_flex()
                 .gap(px(6.0))
                 .child(
-                    div()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(title),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            Button::new("btn-copy-commit-msg")
+                                .ghost()
+                                .xsmall()
+                                .label("复制提交信息")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        full_message.clone(),
+                                    ));
+                                    repo_for_copy_msg.update(cx, |r, cx| {
+                                        r.show_feedback(
+                                            StatusBannerKind::Success,
+                                            "✓ 已复制完整提交信息",
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
                 )
                 .when(!body.is_empty(), |col| {
                     col.child(
@@ -324,11 +355,25 @@ fn render_details_tab(
                 .border_t_1()
                 .border_color(theme.border)
                 .child(
-                    div()
+                    h_flex()
+                        .w_full()
                         .pb(px(4.0))
-                        .text_size(px(12.5))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("变更文件 ({}) — 点击查看代码 Diff", detail.files.len())),
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("变更文件 ({}) — 点击查看代码 Diff", detail.files.len())),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(12.0))
+                                .child(div().text_color(rgb(0x16A34A)).child(format!("+{total_additions}")))
+                                .child(div().text_color(rgb(0xEF4444)).child(format!("-{total_deletions}"))),
+                        ),
                 )
                 .children(detail.files.iter().enumerate().map(|(idx, f)| {
                     let (badge_txt, badge_bg, badge_fg) = file_kind_badge(f.kind, is_dark);
@@ -1416,10 +1461,99 @@ pub fn render_diff_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElement 
                     )
                     .child(div().flex_1().h_full().min_w_0().child(
                         match d.files.get(selected_file_idx) {
-                            Some(file) => match diff_mode {
-                                DiffViewMode::Unified => render_unified_diff(file, cx),
-                                DiffViewMode::SideBySide => render_split_diff(file, cx),
-                            },
+                            Some(file) => {
+                                let path_copy = file.path.clone();
+                                let path_reveal = file.path.clone();
+                                let repo_copy = repo.clone();
+                                let repo_reveal = repo.clone();
+                                v_flex()
+                                    .size_full()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .gap(px(8.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.title_bar)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.foreground)
+                                                    .child(file.path.clone()),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap(px(5.0))
+                                                            .font_family(theme.mono_font_family.clone())
+                                                            .text_size(px(11.5))
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(0x16A34A))
+                                                                    .child(format!("+{}", file.additions)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(rgb(0xEF4444))
+                                                                    .child(format!("-{}", file.deletions)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new("diff-file-copy-path")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("复制路径")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        path_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                repo_copy.update(cx, |r, cx| {
+                                                                    r.show_feedback(
+                                                                        StatusBannerKind::Success,
+                                                                        format!("✓ 已复制路径：{path_copy}"),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("diff-file-reveal")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("在资源管理器中显示")
+                                                            .on_click(move |_, _, cx| {
+                                                                repo_reveal.update(cx, |r, cx| {
+                                                                    r.run_reveal_in_explorer(
+                                                                        path_reveal.clone(),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex_1().w_full().min_h_0().child(match diff_mode {
+                                            DiffViewMode::Unified => render_unified_diff(file, cx),
+                                            DiffViewMode::SideBySide => render_split_diff(file, cx),
+                                        }),
+                                    )
+                                    .into_any_element()
+                            }
                             None => v_flex()
                                 .size_full()
                                 .items_center()

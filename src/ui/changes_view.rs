@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -652,6 +653,51 @@ fn render_conflicted_section(
         .into_any_element()
 }
 
+/// 统一处理提交动作（供「提交」按钮与 `Ctrl+Enter` 快捷键共用，支持 Amend 修改上次提交）
+pub fn submit_commit_from_inputs(
+    repo: &Entity<RepoState>,
+    commit_subject_input: &Entity<InputState>,
+    commit_body_input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (staged_count, amend_mode) = {
+        let r = repo.read(cx);
+        (r.working_tree.staged.len(), r.amend_mode)
+    };
+    if !amend_mode && staged_count == 0 {
+        repo.update(cx, |r, cx| {
+            r.show_feedback(
+                StatusBannerKind::Error,
+                "请先双击或点击「+」暂存至少一个文件后再提交",
+                cx,
+            );
+        });
+        return;
+    }
+    let subject = commit_subject_input.read(cx).value().trim().to_string();
+    let body = commit_body_input.read(cx).value().trim().to_string();
+    if subject.is_empty() {
+        repo.update(cx, |r, cx| {
+            r.show_feedback(
+                StatusBannerKind::Error,
+                "请填写提交标题（Commit Subject）",
+                cx,
+            );
+        });
+        return;
+    }
+    repo.update(cx, |r, cx| {
+        r.run_commit_with_amend(subject, body, amend_mode, cx)
+    });
+    commit_subject_input.update(cx, |inp, cx| {
+        inp.set_value(String::new(), window, cx);
+    });
+    commit_body_input.update(cx, |inp, cx| {
+        inp.set_value(String::new(), window, cx);
+    });
+}
+
 /// Fork 风格本地更改视图：左侧上下分栏目录树（冲突 / 未暂存 / 已暂存），右侧上 Diff 预览 + 下提交区
 pub fn render_changes_view(
     repo: &Entity<RepoState>,
@@ -670,6 +716,8 @@ pub fn render_changes_view(
     let selected_diff_lines = state.selected_diff_lines.clone();
     let selected_line_count = selected_diff_lines.len();
     let diff_mode = state.diff_mode;
+    let amend_mode = state.amend_mode;
+    let has_head = state.head_oid.is_some();
     let is_busy = state.is_busy;
 
     let conflicted_count = conflicted.len();
@@ -1017,7 +1065,7 @@ pub fn render_changes_view(
                 ),
         )
         .child(
-            // 右下：提交信息填写与提交区（与 Fork 布局一致）
+            // 右下：提交信息填写与提交区（支持 Amend 修改上次提交与 Ctrl+Enter 快捷提交）
             v_flex()
                 .w_full()
                 .p(px(10.0))
@@ -1027,69 +1075,100 @@ pub fn render_changes_view(
                 .bg(theme.title_bar)
                 .child(Input::new(commit_subject_input).small())
                 .child(Input::new(commit_body_input).small())
-                .child(
+                .child({
+                    let repo_amend = repo.clone();
+                    let subj_amend = commit_subject_input.clone();
+                    let body_amend = commit_body_input.clone();
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(if conflicted_count > 0 {
-                                    Hsla::from(rgb(0xEF4444))
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(if conflicted_count > 0 {
-                                    format!("存在 {conflicted_count} 个冲突文件 · 已暂存 {staged_count} 个，未暂存 {unstaged_count} 个")
-                                } else {
-                                    format!("已暂存 {staged_count} 个文件，未暂存 {unstaged_count} 个文件")
+                            h_flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(if conflicted_count > 0 {
+                                            Hsla::from(rgb(0xEF4444))
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(if conflicted_count > 0 {
+                                            format!("存在 {conflicted_count} 个冲突 · 已暂存 {staged_count}，未暂存 {unstaged_count}")
+                                        } else {
+                                            format!("已暂存 {staged_count} 个，未暂存 {unstaged_count} 个")
+                                        }),
+                                )
+                                .when(has_head, |row| {
+                                    row.child(
+                                        Checkbox::new("chk-commit-amend")
+                                            .checked(amend_mode)
+                                            .label("修改上次提交 (Amend)")
+                                            .on_click(move |checked, window, cx| {
+                                                let next = *checked;
+                                                let prefill = if next {
+                                                    let cur_subj = subj_amend.read(cx).value();
+                                                    if cur_subj.trim().is_empty() {
+                                                        repo_amend.read(cx).head_commit_message()
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                repo_amend.update(cx, |r, cx| {
+                                                    r.set_amend_mode(next, cx);
+                                                });
+                                                if let Some((s, b)) = prefill {
+                                                    subj_amend.update(cx, |inp, cx| {
+                                                        inp.set_value(s, window, cx);
+                                                    });
+                                                    if !b.is_empty() {
+                                                        body_amend.update(cx, |inp, cx| {
+                                                            inp.set_value(b, window, cx);
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
                                 }),
                         )
                         .child(
-                            Button::new("btn-commit-submit")
-                                .primary()
-                                .small()
-                                .label(if is_busy {
-                                    "正在提交...".to_string()
-                                } else {
-                                    format!("提交 ({staged_count})")
-                                })
-                                .on_click(move |_, window, cx| {
-                                    if staged_count == 0 {
-                                        repo_commit.update(cx, |r, cx| {
-                                            r.show_feedback(
-                                                StatusBannerKind::Error,
-                                                "请先双击或点击「+」暂存至少一个文件后再提交",
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Ctrl+Enter 提交"),
+                                )
+                                .child(
+                                    Button::new("btn-commit-submit")
+                                        .primary()
+                                        .small()
+                                        .label(if is_busy {
+                                            "正在提交...".to_string()
+                                        } else if amend_mode {
+                                            format!("修改上次提交 ({staged_count})")
+                                        } else {
+                                            format!("提交 ({staged_count})")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            submit_commit_from_inputs(
+                                                &repo_commit,
+                                                &subj_for_commit,
+                                                &body_for_commit,
+                                                window,
                                                 cx,
                                             );
-                                        });
-                                        return;
-                                    }
-                                    let subject =
-                                        subj_for_commit.read(cx).value().trim().to_string();
-                                    let body =
-                                        body_for_commit.read(cx).value().trim().to_string();
-                                    if subject.is_empty() {
-                                        repo_commit.update(cx, |r, cx| {
-                                            r.show_feedback(
-                                                StatusBannerKind::Error,
-                                                "请填写提交标题（Commit Subject）",
-                                                cx,
-                                            );
-                                        });
-                                        return;
-                                    }
-                                    repo_commit.update(cx, |r, cx| r.run_commit(subject, body, cx));
-                                    subj_for_commit.update(cx, |inp, cx| {
-                                        inp.set_value(String::new(), window, cx);
-                                    });
-                                    body_for_commit.update(cx, |inp, cx| {
-                                        inp.set_value(String::new(), window, cx);
-                                    });
-                                }),
-                        ),
-                ),
+                                        }),
+                                ),
+                        )
+                }),
         );
 
     h_resizable("tine-changes-split")

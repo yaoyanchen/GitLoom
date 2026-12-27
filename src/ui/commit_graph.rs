@@ -2,6 +2,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::git::types::RefBadge;
@@ -176,6 +177,8 @@ pub fn render_commit_graph(
     let state = repo.read(cx);
     let total_commits = state.commits.len();
     let visible_count = state.filtered_indices.len();
+    let has_search = !state.search_query.trim().is_empty();
+    let has_head = state.head_oid.is_some();
     let is_loading = state.is_loading;
     let last_error = state.last_error.clone();
     let scope = state.branch_scope;
@@ -192,6 +195,8 @@ pub fn render_commit_graph(
 
     let theme = cx.theme();
     let repo_for_scope = repo.clone();
+    let repo_for_head = repo.clone();
+    let repo_for_clear = repo.clone();
     let repo_for_list = repo.clone();
     let overlay_for_list = overlay.clone();
 
@@ -238,7 +243,18 @@ pub fn render_commit_graph(
                                 .on_click(move |_, _, cx| {
                                     repo_for_scope.update(cx, |r, cx| r.toggle_branch_scope(cx));
                                 }),
-                        ),
+                        )
+                        .when(has_head, |hdr| {
+                            hdr.child(
+                                Button::new("btn-jump-head")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("定位 HEAD")
+                                    .on_click(move |_, _, cx| {
+                                        repo_for_head.update(cx, |r, cx| r.jump_to_head(cx));
+                                    }),
+                            )
+                        }),
                 )
                 .child(div().w(px(145.0)).flex_none().child("作者"))
                 .child(div().w(px(74.0)).flex_none().child("SHA"))
@@ -283,9 +299,27 @@ pub fn render_commit_graph(
                         .size_full()
                         .items_center()
                         .justify_center()
+                        .gap(px(8.0))
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("没有匹配的提交记录")
+                        .child(if has_search {
+                            "没有匹配的提交记录"
+                        } else {
+                            "当前仓库暂无提交记录"
+                        })
+                        .when(has_search, |col| {
+                            col.child(
+                                Button::new("btn-clear-commit-search")
+                                    .outline()
+                                    .xsmall()
+                                    .label("清除搜索筛选")
+                                    .on_click(move |_, _, cx| {
+                                        repo_for_clear.update(cx, |r, cx| {
+                                            r.set_search_query(String::new(), cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .into_any_element()
                 } else {
                     div()

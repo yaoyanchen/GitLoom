@@ -173,6 +173,19 @@ impl GitReader {
         Ok(remotes)
     }
 
+    /// 读取所有已配置远端仓库的 fetch URL 映射（name -> url）
+    pub fn load_remote_urls(&self) -> Result<BTreeMap<String, String>> {
+        let mut urls = BTreeMap::new();
+        for name in self.repo.remotes()?.iter().flatten() {
+            if let Ok(remote) = self.repo.find_remote(name)
+                && let Some(url) = remote.url()
+            {
+                urls.insert(name.to_string(), url.to_string());
+            }
+        }
+        Ok(urls)
+    }
+
     /// 收集所有引用（HEAD / 本地分支 / 远端分支 / Tag）到 Commit OID 的映射
     fn build_ref_map(&self) -> Result<HashMap<Oid, Vec<RefBadge>>> {
         let mut map: HashMap<Oid, Vec<RefBadge>> = HashMap::new();

@@ -5,6 +5,7 @@ use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::git::cli::remote_url_to_web_url;
 use crate::git::types::BranchInfo;
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
@@ -13,6 +14,7 @@ use crate::ui::merge_editor::{MergeEditorState, open_merge_conflict_editor};
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
+use crate::ui::remote_dialog::RemoteDialogState;
 use crate::ui::stash_view::StashDialogState;
 
 #[derive(Clone, Debug)]
@@ -30,6 +32,11 @@ pub enum ContextMenuKind {
     },
     RemotesHeader {
         position: Point<Pixels>,
+    },
+    RemoteItem {
+        position: Point<Pixels>,
+        remote_name: String,
+        url: String,
     },
     TagsHeader {
         position: Point<Pixels>,
@@ -93,7 +100,6 @@ pub enum InputModalKind {
     RenameBranch {
         old_name: String,
     },
-    AddRemote,
     RenameStash {
         index: usize,
         name: String,
@@ -135,6 +141,9 @@ pub enum ConfirmModalKind {
         branch: String,
         full_name: String,
     },
+    DeleteRemote {
+        name: String,
+    },
     DeleteTag {
         tag_name: String,
     },
@@ -157,6 +166,9 @@ pub struct UiOverlayState {
     pub rebase: Option<RebaseDialogState>,
     pub stash: Option<StashDialogState>,
     pub merge_editor: Option<MergeEditorState>,
+    pub remote: Option<RemoteDialogState>,
+    pub show_shortcuts: bool,
+    pub(crate) _remote_test_task: Option<Task<()>>,
 }
 
 impl UiOverlayState {
@@ -170,6 +182,8 @@ impl UiOverlayState {
             || self.rebase.is_some()
             || self.stash.is_some()
             || self.merge_editor.is_some()
+            || self.remote.is_some()
+            || self.show_shortcuts
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -354,6 +368,68 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_remote_dialog(
+        &mut self,
+        dialog: RemoteDialogState,
+        name_input: &Entity<InputState>,
+        url_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.modal = None;
+        self.confirm = None;
+        self.fetch = None;
+        self.pull = None;
+        self.push = None;
+        self.rebase = None;
+        self.stash = None;
+        self.show_shortcuts = false;
+        self._remote_test_task = None;
+        let init_name = dialog.name.clone();
+        let init_url = dialog.url.clone();
+        let focus_url = dialog.is_edit();
+        self.remote = Some(dialog);
+        name_input.update(cx, |inp, cx| {
+            inp.set_value(init_name, window, cx);
+            if !focus_url {
+                inp.focus_handle(cx).focus(window, cx);
+            }
+        });
+        url_input.update(cx, |inp, cx| {
+            inp.set_value(init_url, window, cx);
+            if focus_url {
+                inp.focus_handle(cx).focus(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn close_remote(&mut self, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            self.remote = None;
+            self._remote_test_task = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if self.show_shortcuts {
+            self.show_shortcuts = false;
+        } else {
+            self.menu = None;
+            self.show_shortcuts = true;
+        }
+        cx.notify();
+    }
+
+    pub fn close_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if self.show_shortcuts {
+            self.show_shortcuts = false;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
@@ -365,6 +441,9 @@ impl UiOverlayState {
             self.rebase = None;
             self.stash = None;
             self.merge_editor = None;
+            self.remote = None;
+            self.show_shortcuts = false;
+            self._remote_test_task = None;
             cx.notify();
         }
     }
@@ -453,12 +532,15 @@ fn resolve_branch_upstream_ref(
 }
 
 /// 渲染浮动右键菜单（点击菜单外区域自动关闭，并自动夹紧在视口内避免裁切）
+#[allow(clippy::too_many_arguments)]
 pub fn render_context_menu_overlay(
     overlay: &Entity<UiOverlayState>,
     app_state: &Entity<AppState>,
     repo: &Entity<RepoState>,
     modal_input: &Entity<InputState>,
     stash_msg_input: &Entity<InputState>,
+    remote_name_input: &Entity<InputState>,
+    remote_url_input: &Entity<InputState>,
     viewport: Size<Pixels>,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -1201,7 +1283,11 @@ pub fn render_context_menu_overlay(
         ContextMenuKind::RemotesHeader { position } => {
             let current_sort = repo.read(cx).branch_sort;
             let mut list: Vec<AnyElement> = Vec::new();
-            let (o1, mi1) = (overlay.clone(), modal_input.clone());
+            let (o1, rni1, rui1) = (
+                overlay.clone(),
+                remote_name_input.clone(),
+                remote_url_input.clone(),
+            );
             list.push(
                 menu_item(
                     "ctx-hdr-add-remote",
@@ -1212,7 +1298,13 @@ pub fn render_context_menu_overlay(
                     theme,
                     move |_, window, cx| {
                         o1.update(cx, |s, cx| {
-                            s.open_modal(InputModalKind::AddRemote, "", &mi1, window, cx);
+                            s.open_remote_dialog(
+                                RemoteDialogState::new_add(),
+                                &rni1,
+                                &rui1,
+                                window,
+                                cx,
+                            );
                         });
                     },
                 )
@@ -1274,6 +1366,170 @@ pub fn render_context_menu_overlay(
                     .into_any_element(),
                 );
             }
+            (position, list)
+        }
+        ContextMenuKind::RemoteItem {
+            position,
+            remote_name,
+            url,
+        } => {
+            let (branches, remotes) = {
+                let r = repo.read(cx);
+                (r.branches.clone(), r.remotes.clone())
+            };
+            let web_url = remote_url_to_web_url(&url);
+            let mut list: Vec<AnyElement> = Vec::new();
+
+            let (o1, rn1) = (overlay.clone(), remote_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-remote-fetch",
+                    format!("抓取 '{remote_name}'..."),
+                    Some("Ctrl+Shift+F"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o1.update(cx, |s, cx| {
+                            s.open_fetch_dialog(
+                                FetchDialogState::new(
+                                    branches.clone(),
+                                    remotes.clone(),
+                                    Some(rn1.clone()),
+                                ),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            list.push(menu_divider(theme).into_any_element());
+
+            let (o2, rni2, rui2, rn2, url2) = (
+                overlay.clone(),
+                remote_name_input.clone(),
+                remote_url_input.clone(),
+                remote_name.clone(),
+                url.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-remote-edit",
+                    format!("编辑 '{remote_name}'..."),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o2.update(cx, |s, cx| {
+                            s.open_remote_dialog(
+                                RemoteDialogState::new_edit(rn2.clone(), url2.clone()),
+                                &rni2,
+                                &rui2,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (o3, rn3) = (overlay.clone(), remote_name.clone());
+            list.push(
+                menu_item(
+                    "ctx-remote-delete",
+                    format!("删除 '{remote_name}'..."),
+                    None,
+                    false,
+                    true,
+                    theme,
+                    move |_, _, cx| {
+                        o3.update(cx, |s, cx| {
+                            s.open_confirm(
+                                ConfirmModalKind::DeleteRemote { name: rn3.clone() },
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            if let Some(web) = web_url {
+                let (o4, r4) = (overlay.clone(), repo.clone());
+                list.push(
+                    menu_item(
+                        "ctx-remote-open-browser",
+                        "在浏览器中查看",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o4.update(cx, |s, cx| s.close_menu(cx));
+                            r4.update(cx, |r, cx| r.run_open_remote_in_browser(web.clone(), cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            let (o5, rni5, rui5) = (
+                overlay.clone(),
+                remote_name_input.clone(),
+                remote_url_input.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-remote-add-new",
+                    "添加远程仓库...",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        o5.update(cx, |s, cx| {
+                            s.open_remote_dialog(
+                                RemoteDialogState::new_add(),
+                                &rni5,
+                                &rui5,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let (o6, r6, url6) = (overlay.clone(), repo.clone(), url.clone());
+            list.push(
+                menu_item(
+                    "ctx-remote-copy-url",
+                    "复制远程地址",
+                    None,
+                    url.trim().is_empty(),
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o6.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(url6.clone()));
+                        r6.update(cx, |r, cx| {
+                            r.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制远程地址：{url6}"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
             (position, list)
         }
         ContextMenuKind::TagsHeader { position } => {
@@ -2219,12 +2475,6 @@ pub fn submit_input_modal(
         InputModalKind::RenameBranch { old_name } => {
             repo.update(cx, |r, cx| r.run_rename_branch(old_name, value, cx));
         }
-        InputModalKind::AddRemote => {
-            let mut parts = value.splitn(2, char::is_whitespace);
-            let r_name = parts.next().unwrap_or("").trim().to_string();
-            let r_url = parts.next().unwrap_or("").trim().to_string();
-            repo.update(cx, |r, cx| r.run_add_remote(r_name, r_url, cx));
-        }
         InputModalKind::RenameStash { index, .. } => {
             repo.update(cx, |r, cx| r.run_stash_rename(index, value, cx));
         }
@@ -2260,11 +2510,6 @@ pub fn render_input_modal_overlay(
             "重命名分支",
             format!("将本地分支 {old_name} 重命名为："),
             "确认重命名",
-        ),
-        InputModalKind::AddRemote => (
-            "添加远程仓库",
-            "输入「名称 地址」（空格分隔，例如：upstream git@github.com:user/repo.git）".to_string(),
-            "添加远端",
         ),
         InputModalKind::RenameStash { name, .. } => (
             "重命名储藏",
@@ -2423,6 +2668,11 @@ pub fn render_confirm_modal_overlay(
             format!("确定删除远端分支「{full_name}」吗？此操作将直接删除远程仓库上的分支。"),
             "删除远端分支",
         ),
+        ConfirmModalKind::DeleteRemote { name } => (
+            "确认删除远程仓库",
+            format!("确定移除本地配置的远程仓库「{name}」吗？（不会影响远端服务器上的数据）"),
+            "删除远端",
+        ),
         ConfirmModalKind::DeleteTag { tag_name } => (
             "确认删除本地标签",
             format!("确定删除本地标签「{tag_name}」吗？"),
@@ -2563,6 +2813,12 @@ pub fn render_confirm_modal_overlay(
                                                 let b_name = branch.clone();
                                                 repo_ok.update(cx, |r, cx| {
                                                     r.run_delete_remote_branch(r_name, b_name, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DeleteRemote { name } => {
+                                                let r_name = name.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_delete_remote(r_name, cx)
                                                 });
                                             }
                                             ConfirmModalKind::DeleteTag { tag_name } => {

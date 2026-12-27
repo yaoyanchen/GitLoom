@@ -493,17 +493,58 @@ pub fn reveal_in_explorer(repo_path: &Path, rel_path: &str) -> Result<String> {
     Ok(format!("已在资源管理器中打开 {}", full_path.display()))
 }
 
-pub fn commit(repo_path: &Path, subject: &str, body: &str) -> Result<String> {
+pub fn open_in_terminal(repo_path: &Path) -> Result<String> {
+    let root = normalize_explorer_path(&repo_path.to_string_lossy());
+    #[cfg(target_os = "windows")]
+    {
+        // 优先启动 Windows Terminal，未安装时回退到 PowerShell
+        let wt = Command::new("wt.exe").args(["-d", &root]).spawn();
+        if wt.is_err() {
+            Command::new("powershell.exe")
+                .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", root.replace('\'', "''"))])
+                .spawn()
+                .with_context(|| "启动终端失败（wt.exe 与 powershell.exe 均不可用）")?;
+        }
+    }
+    Ok(format!("已在终端中打开 {root}"))
+}
+
+pub fn open_url_in_browser(url: &str) -> Result<String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("仅支持打开 http/https 链接：{url}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]).creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().with_context(|| format!("在浏览器中打开 {url} 失败"))?;
+    }
+    Ok(format!("已在浏览器中打开 {url}"))
+}
+
+pub fn commit_with_amend(
+    repo_path: &Path,
+    subject: &str,
+    body: &str,
+    amend: bool,
+) -> Result<String> {
     let subject = subject.trim();
     if subject.is_empty() {
         bail!("提交标题不能为空");
     }
     let body = body.trim();
-    if body.is_empty() {
-        run_git(repo_path, &["commit", "-m", subject])
-    } else {
-        run_git(repo_path, &["commit", "-m", subject, "-m", body])
+    let mut args = vec!["commit"];
+    if amend {
+        args.push("--amend");
     }
+    args.push("-m");
+    args.push(subject);
+    if !body.is_empty() {
+        args.push("-m");
+        args.push(body);
+    }
+    run_git(repo_path, &args)
 }
 
 pub fn checkout_branch(repo_path: &Path, branch_name: &str, is_remote: bool) -> Result<String> {
@@ -926,10 +967,140 @@ pub fn push_tag(repo_path: &Path, remote: &str, tag_name: &str) -> Result<String
 pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<String> {
     let name = name.trim();
     let url = url.trim();
-    if name.is_empty() || url.is_empty() {
-        bail!("请按「名称 地址」格式填写远程仓库（如 origin git@github.com:user/repo.git）");
+    if name.is_empty() {
+        bail!("远程仓库名称不能为空");
+    }
+    if url.is_empty() {
+        bail!("远程仓库地址不能为空");
     }
     run_git(repo_path, &["remote", "add", name, url])
+}
+
+/// 更新远程仓库的名称与/或地址（支持同时重命名与修改 URL）
+pub fn update_remote(
+    repo_path: &Path,
+    old_name: &str,
+    new_name: &str,
+    new_url: &str,
+) -> Result<String> {
+    let old_name = old_name.trim();
+    let new_name = new_name.trim();
+    let new_url = new_url.trim();
+    if new_name.is_empty() {
+        bail!("远程仓库名称不能为空");
+    }
+    if new_url.is_empty() {
+        bail!("远程仓库地址不能为空");
+    }
+    if old_name != new_name {
+        run_git(repo_path, &["remote", "rename", old_name, new_name])?;
+    }
+    run_git(repo_path, &["remote", "set-url", new_name, new_url])?;
+    if old_name != new_name {
+        Ok(format!("已将远端 {old_name} 更新为 {new_name}"))
+    } else {
+        Ok(format!("已更新远端 {new_name} 的地址"))
+    }
+}
+
+pub fn delete_remote(repo_path: &Path, name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("远程仓库名称不能为空");
+    }
+    run_git(repo_path, &["remote", "remove", name])
+}
+
+/// 测试指定远端仓库 URL 是否可连通，返回检测到的远端分支数量
+pub fn test_remote_connection(repo_path: &Path, url: &str) -> Result<usize> {
+    let url = url.trim();
+    if url.is_empty() {
+        bail!("请先填写远程仓库地址");
+    }
+    let output = run_git(repo_path, &["ls-remote", "--heads", url])?;
+    let count = output
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    Ok(count)
+}
+
+/// 检测远程地址协议类型（HTTPS / SSH）
+pub fn detect_remote_protocol(url: &str) -> Option<&'static str> {
+    let u = url.trim();
+    if u.starts_with("https://") || u.starts_with("http://") {
+        Some("HTTPS")
+    } else if u.starts_with("git@") || u.starts_with("ssh://") {
+        Some("SSH")
+    } else {
+        None
+    }
+}
+
+/// 将常见 Git 远程 URL（HTTPS / SSH）转换为可在浏览器打开的网页地址
+pub fn remote_url_to_web_url(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        let cleaned = rest.strip_suffix(".git").unwrap_or(rest);
+        let without_auth = cleaned.split('@').next_back().unwrap_or(cleaned);
+        if without_auth.contains('/') {
+            return Some(format!("https://{without_auth}"));
+        }
+        return None;
+    }
+    if let Some(rest) = u.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        let cleaned = path.trim_start_matches('/').strip_suffix(".git").unwrap_or(path.trim_start_matches('/'));
+        if !host.is_empty() && !cleaned.is_empty() {
+            return Some(format!("https://{host}/{cleaned}"));
+        }
+        return None;
+    }
+    if let Some(rest) = u.strip_prefix("ssh://") {
+        let without_user = rest.split('@').next_back().unwrap_or(rest);
+        let cleaned = without_user.strip_suffix(".git").unwrap_or(without_user);
+        if cleaned.contains('/') {
+            return Some(format!("https://{cleaned}"));
+        }
+    }
+    None
+}
+
+/// 在 HTTPS 与 SSH（SCP 风格 `git@host:owner/repo.git`）协议间一键互转
+pub fn toggle_remote_url_protocol(url: &str) -> Option<(String, &'static str)> {
+    let u = url.trim().trim_end_matches('/');
+    if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        let without_auth = rest.split('@').next_back().unwrap_or(rest);
+        let (host, path) = without_auth.split_once('/')?;
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        let path_with_git = if path.ends_with(".git") {
+            path.to_string()
+        } else {
+            format!("{path}.git")
+        };
+        return Some((format!("git@{host}:{path_with_git}"), "SSH"));
+    }
+    if let Some(rest) = u.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        let cleaned = path.trim_start_matches('/').strip_suffix(".git").unwrap_or(path.trim_start_matches('/'));
+        if host.is_empty() || cleaned.is_empty() {
+            return None;
+        }
+        return Some((format!("https://{host}/{cleaned}"), "HTTPS"));
+    }
+    if let Some(rest) = u.strip_prefix("ssh://") {
+        let without_user = rest.split('@').next_back().unwrap_or(rest);
+        let (host_port, path) = without_user.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        let cleaned = path.trim_start_matches('/').strip_suffix(".git").unwrap_or(path.trim_start_matches('/'));
+        if host.is_empty() || cleaned.is_empty() {
+            return None;
+        }
+        return Some((format!("https://{host}/{cleaned}"), "HTTPS"));
+    }
+    None
 }
 
 pub fn checkout_commit(repo_path: &Path, oid: &str) -> Result<String> {
@@ -1063,5 +1234,24 @@ mod tests {
         let saved = std::fs::read_to_string(tmp.join("msg_0.txt")).unwrap();
         assert_eq!(saved, "feat: 改写后的说明");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_remote_url_web_and_protocol_conversion() {
+        let https_url = concat!("https://", "example.com/owner/repo");
+        let https_git = concat!("https://", "example.com/owner/repo.git");
+        let ssh_url = "git@example.com:owner/repo.git";
+        assert_eq!(super::remote_url_to_web_url(ssh_url).as_deref(), Some(https_url));
+        assert_eq!(super::remote_url_to_web_url(https_git).as_deref(), Some(https_url));
+        assert_eq!(
+            super::toggle_remote_url_protocol(https_url),
+            Some((ssh_url.to_string(), "SSH"))
+        );
+        assert_eq!(
+            super::toggle_remote_url_protocol(ssh_url),
+            Some((https_url.to_string(), "HTTPS"))
+        );
+        assert_eq!(super::detect_remote_protocol(https_url), Some("HTTPS"));
+        assert_eq!(super::detect_remote_protocol(ssh_url), Some("SSH"));
     }
 }

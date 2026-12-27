@@ -135,6 +135,41 @@ impl AppState {
         }
     }
 
+    /// 拖拽调整已打开仓库的顺序，保持当前激活仓库不变，并同步持久化到最近列表
+    pub fn reorder_repo(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if from_index == to_index
+            || from_index >= self.open_repos.len()
+            || to_index >= self.open_repos.len()
+        {
+            return;
+        }
+        let active_id = self
+            .open_repos
+            .get(self.active_repo_index)
+            .map(|r| r.entity_id());
+        let moved = self.open_repos.remove(from_index);
+        self.open_repos.insert(to_index, moved);
+        if let Some(id) = active_id
+            && let Some(new_active) = self.open_repos.iter().position(|r| r.entity_id() == id)
+        {
+            self.active_repo_index = new_active;
+        }
+
+        let open_paths: Vec<PathBuf> = self
+            .open_repos
+            .iter()
+            .map(|r| r.read(cx).repo_path.clone())
+            .collect();
+        self.recent_paths = merge_open_order_into_recent(&open_paths, &self.recent_paths, 12);
+        self.persist_config();
+        cx.notify();
+    }
+
     fn persist_config(&self) {
         let mut cfg = AppConfig::load();
         cfg.theme = self.theme;
@@ -143,5 +178,56 @@ impl AppState {
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
         let _ = cfg.save();
+    }
+}
+
+fn merge_open_order_into_recent(
+    open_paths: &[PathBuf],
+    existing_recent: &[PathBuf],
+    limit: usize,
+) -> Vec<PathBuf> {
+    let mut merged = Vec::with_capacity(open_paths.len() + existing_recent.len());
+    for p in open_paths {
+        if !merged.contains(p) {
+            merged.push(p.clone());
+        }
+    }
+    for p in existing_recent {
+        if !merged.contains(p) {
+            merged.push(p.clone());
+        }
+    }
+    merged.truncate(limit);
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::merge_open_order_into_recent;
+
+    #[test]
+    fn test_merge_open_order_into_recent_preserves_drag_order() {
+        let open = vec![
+            PathBuf::from("example/repo-beta"),
+            PathBuf::from("example/repo-alpha"),
+            PathBuf::from("example/repo-gamma"),
+        ];
+        let existing = vec![
+            PathBuf::from("example/repo-alpha"),
+            PathBuf::from("example/repo-beta"),
+            PathBuf::from("example/repo-archived"),
+        ];
+        let merged = merge_open_order_into_recent(&open, &existing, 12);
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("example/repo-beta"),
+                PathBuf::from("example/repo-alpha"),
+                PathBuf::from("example/repo-gamma"),
+                PathBuf::from("example/repo-archived"),
+            ]
+        );
     }
 }

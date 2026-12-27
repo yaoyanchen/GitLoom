@@ -54,9 +54,12 @@ pub fn render_sidebar(
     let active_view = state.active_view;
     let selected_stash_index = state.selected_stash_index;
     let changes_count = state.working_tree.total_count();
+    let has_branch_filter = !state.branch_filter.is_empty();
     let filter = state.branch_filter.trim().to_lowercase();
     let collapsed = state.collapsed_groups.clone();
     let current_branch = state.current_branch_name().map(ToOwned::to_owned);
+    let configured_remotes = state.remotes.clone();
+    let remote_urls = state.remote_urls.clone();
     let stashes: Vec<_> = state
         .stashes
         .iter()
@@ -144,8 +147,17 @@ pub fn render_sidebar(
         }),
     }
 
+    let local_total = local_entries.len();
     let (local_folders, local_roots) = group_branches(local_entries);
-    let (remote_folders, remote_roots) = group_branches(remote_entries);
+    let (mut remote_folders, remote_roots) = group_branches(remote_entries);
+    // 确保所有已配置的远端仓库（即使尚未拉取任何远端分支）都能显示并支持右键编辑/抓取/删除
+    for remote in &configured_remotes {
+        if filter.is_empty() || remote.to_lowercase().contains(&filter) {
+            remote_folders.entry(remote.clone()).or_default();
+        }
+    }
+    let remote_count = remote_folders.len();
+    let tag_count = tags.len();
 
     let theme = cx.theme();
     let is_dark = theme.is_dark();
@@ -382,36 +394,75 @@ pub fn render_sidebar(
                         .child("全部提交"),
                 ),
         )
-        .child(
-            // 分支过滤输入框
-            div()
+        .child({
+            // 分支过滤输入框（带一键清空按钮）
+            let bf_clear = branch_filter_input.clone();
+            let repo_bf_clear = repo.clone();
+            h_flex()
                 .w_full()
-                .child(Input::new(branch_filter_input).small()),
-        )
+                .items_center()
+                .gap(px(4.0))
+                .child(div().flex_1().min_w_0().child(Input::new(branch_filter_input).small()))
+                .when(has_branch_filter, |row| {
+                    row.child(
+                        div()
+                            .id("sidebar-clear-branch-filter")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, window, cx| {
+                                bf_clear.update(cx, |inp, cx| {
+                                    inp.set_value(String::new(), window, cx);
+                                });
+                                repo_bf_clear.update(cx, |r, cx| {
+                                    r.set_branch_filter(String::new(), cx);
+                                });
+                            })
+                            .child("×"),
+                    )
+                })
+        })
         .child(
-            // 可滚动树：本地分支 + 远端分支 + 标签
+            // 可滚动树：本地分支 + 远端分支 + 标签 + 储藏 + 子模块
             v_flex()
                 .id("sidebar-tree-scroll")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .gap(px(12.0))
-                .child(
+                .child({
                     // 本地分支
+                    let local_collapsed = collapsed.contains("section/local_branches");
+                    let ov = overlay.clone();
+                    let repo_toggle_loc = repo.clone();
                     v_flex()
                         .gap(px(2.0))
-                        .child({
-                            let ov = overlay.clone();
-                            div()
+                        .child(
+                            h_flex()
                                 .id("sidebar-hdr-branches")
                                 .px(px(4.0))
                                 .py(px(2.0))
+                                .gap(px(4.0))
                                 .rounded(px(4.0))
+                                .items_center()
+                                .justify_between()
                                 .cursor_pointer()
                                 .hover(|h| h.bg(theme.secondary))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
+                                .on_click(move |_, _, cx| {
+                                    repo_toggle_loc.update(cx, |r, cx| {
+                                        r.toggle_group("section/local_branches".to_string(), cx);
+                                    });
+                                })
                                 .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                     cx.stop_propagation();
                                     ov.update(cx, |o, cx| {
@@ -423,8 +474,31 @@ pub fn render_sidebar(
                                         );
                                     });
                                 })
-                                .child("本地分支")
-                        })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::new(if local_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .size(px(11.0)),
+                                        )
+                                        .child("本地分支"),
+                                )
+                                .when(local_total > 0, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(local_total.to_string()),
+                                    )
+                                }),
+                        )
+                        .when(!local_collapsed, |sec| {
+                            sec
                         .children(local_folders.into_iter().enumerate().map(
                             |(g_idx, (folder_name, children))| {
                                 let group_key = format!("local/{folder_name}");
@@ -496,24 +570,35 @@ pub fn render_sidebar(
                                 &current_branch,
                                 theme,
                             )
-                        })),
-                )
-                .child(
+                        }))
+                        })
+                })
+                .child({
                     // 远端分支
+                    let remotes_collapsed = collapsed.contains("section/remotes");
+                    let ov = overlay.clone();
+                    let repo_toggle_rem = repo.clone();
                     v_flex()
                         .gap(px(2.0))
-                        .child({
-                            let ov = overlay.clone();
-                            div()
+                        .child(
+                            h_flex()
                                 .id("sidebar-hdr-remotes")
                                 .px(px(4.0))
                                 .py(px(2.0))
+                                .gap(px(4.0))
                                 .rounded(px(4.0))
+                                .items_center()
+                                .justify_between()
                                 .cursor_pointer()
                                 .hover(|h| h.bg(theme.secondary))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
+                                .on_click(move |_, _, cx| {
+                                    repo_toggle_rem.update(cx, |r, cx| {
+                                        r.toggle_group("section/remotes".to_string(), cx);
+                                    });
+                                })
                                 .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                     cx.stop_propagation();
                                     ov.update(cx, |o, cx| {
@@ -525,97 +610,186 @@ pub fn render_sidebar(
                                         );
                                     });
                                 })
-                                .child("远端分支")
-                        })
-                        .children(remote_folders.into_iter().enumerate().map(
-                            |(g_idx, (folder_name, children))| {
-                                let group_key = format!("remote/{folder_name}");
-                                let is_collapsed = collapsed.contains(&group_key);
-                                let repo_toggle = repo.clone();
-                                let key_for_click = group_key.clone();
-
-                                v_flex()
-                                    .gap(px(1.0))
-                                    .child(
-                                        h_flex()
-                                            .id(("remote-folder", g_idx))
-                                            .px(px(6.0))
-                                            .py(px(4.0))
-                                            .gap(px(5.0))
-                                            .rounded(px(5.0))
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(13.0))
-                                            .text_color(theme.sidebar_foreground)
-                                            .hover(|h| h.bg(theme.secondary))
-                                            .on_click(move |_, _, cx| {
-                                                repo_toggle.update(cx, |r, cx| {
-                                                    r.toggle_group(key_for_click.clone(), cx);
-                                                });
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::new(if remotes_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
                                             })
-                                            .child(
-                                                Icon::new(if is_collapsed {
-                                                    IconName::ChevronRight
-                                                } else {
-                                                    IconName::ChevronDown
-                                                })
-                                                .size(px(12.0))
-                                                .text_color(theme.muted_foreground),
-                                            )
-                                            .child(
-                                                Icon::new(IconName::Folder)
-                                                    .size(px(13.0))
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                            .child(folder_name),
+                                            .size(px(11.0)),
+                                        )
+                                        .child("远端分支"),
+                                )
+                                .when(remote_count > 0, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(remote_count.to_string()),
                                     )
-                                    .when(!is_collapsed, |el| {
-                                        el.children(children.into_iter().enumerate().map(
-                                            |(c_idx, entry)| {
-                                                render_branch_leaf(
-                                                    entry,
-                                                    "remote-folder-branch",
-                                                    g_idx * 1000 + c_idx,
-                                                    26.0,
-                                                    repo,
-                                                    overlay,
-                                                    &current_branch,
-                                                    theme,
+                                }),
+                        )
+                        .when(!remotes_collapsed, |sec| {
+                            sec.when(remote_folders.is_empty() && remote_roots.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .text_size(px(12.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child("暂无远程仓库（右键标题可添加）"),
+                                )
+                            })
+                            .children(remote_folders.into_iter().enumerate().map(
+                                |(g_idx, (folder_name, children))| {
+                                    let group_key = format!("remote/{folder_name}");
+                                    let is_collapsed = collapsed.contains(&group_key);
+                                    let repo_toggle = repo.clone();
+                                    let key_for_click = group_key.clone();
+                                    let ov_remote = overlay.clone();
+                                    let r_name_ctx = folder_name.clone();
+                                    let r_url_ctx = remote_urls
+                                        .get(&folder_name)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let child_count = children.len();
+
+                                    v_flex()
+                                        .gap(px(1.0))
+                                        .child(
+                                            h_flex()
+                                                .id(("remote-folder", g_idx))
+                                                .px(px(6.0))
+                                                .py(px(4.0))
+                                                .gap(px(5.0))
+                                                .rounded(px(5.0))
+                                                .items_center()
+                                                .justify_between()
+                                                .cursor_pointer()
+                                                .text_size(px(13.0))
+                                                .text_color(theme.sidebar_foreground)
+                                                .hover(|h| h.bg(theme.secondary))
+                                                .on_click(move |_, _, cx| {
+                                                    repo_toggle.update(cx, |r, cx| {
+                                                        r.toggle_group(key_for_click.clone(), cx);
+                                                    });
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    move |event, _, cx| {
+                                                        cx.stop_propagation();
+                                                        ov_remote.update(cx, |o, cx| {
+                                                            o.open_menu(
+                                                                ContextMenuKind::RemoteItem {
+                                                                    position: event.position,
+                                                                    remote_name: r_name_ctx.clone(),
+                                                                    url: r_url_ctx.clone(),
+                                                                },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
                                                 )
-                                            },
-                                        ))
-                                    })
-                            },
-                        ))
-                        .children(remote_roots.into_iter().enumerate().map(|(idx, entry)| {
-                            render_branch_leaf(
-                                entry,
-                                "remote-root-branch",
-                                idx,
-                                10.0,
-                                repo,
-                                overlay,
-                                &current_branch,
-                                theme,
-                            )
-                        })),
-                )
-                .child(
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            Icon::new(if is_collapsed {
+                                                                IconName::ChevronRight
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            })
+                                                            .size(px(12.0))
+                                                            .text_color(theme.muted_foreground),
+                                                        )
+                                                        .child(
+                                                            Icon::new(IconName::Globe)
+                                                                .size(px(13.0))
+                                                                .text_color(theme.muted_foreground),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(folder_name),
+                                                        ),
+                                                )
+                                                .when(child_count > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(child_count.to_string()),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!is_collapsed, |el| {
+                                            el.children(children.into_iter().enumerate().map(
+                                                |(c_idx, entry)| {
+                                                    render_branch_leaf(
+                                                        entry,
+                                                        "remote-folder-branch",
+                                                        g_idx * 1000 + c_idx,
+                                                        26.0,
+                                                        repo,
+                                                        overlay,
+                                                        &current_branch,
+                                                        theme,
+                                                    )
+                                                },
+                                            ))
+                                        })
+                                },
+                            ))
+                            .children(remote_roots.into_iter().enumerate().map(|(idx, entry)| {
+                                render_branch_leaf(
+                                    entry,
+                                    "remote-root-branch",
+                                    idx,
+                                    10.0,
+                                    repo,
+                                    overlay,
+                                    &current_branch,
+                                    theme,
+                                )
+                            }))
+                        })
+                })
+                .child({
                     // 标签
+                    let tags_collapsed = collapsed.contains("section/tags");
+                    let ov = overlay.clone();
+                    let repo_toggle_tags = repo.clone();
                     v_flex()
                         .gap(px(2.0))
-                        .child({
-                            let ov = overlay.clone();
-                            div()
+                        .child(
+                            h_flex()
                                 .id("sidebar-hdr-tags")
                                 .px(px(4.0))
                                 .py(px(2.0))
+                                .gap(px(4.0))
                                 .rounded(px(4.0))
+                                .items_center()
+                                .justify_between()
                                 .cursor_pointer()
                                 .hover(|h| h.bg(theme.secondary))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
+                                .on_click(move |_, _, cx| {
+                                    repo_toggle_tags.update(cx, |r, cx| {
+                                        r.toggle_group("section/tags".to_string(), cx);
+                                    });
+                                })
                                 .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                     cx.stop_propagation();
                                     ov.update(cx, |o, cx| {
@@ -627,9 +801,30 @@ pub fn render_sidebar(
                                         );
                                     });
                                 })
-                                .child("标签")
-                        })
-                        .when(tags.is_empty(), |el| {
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::new(if tags_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .size(px(11.0)),
+                                        )
+                                        .child("标签"),
+                                )
+                                .when(tag_count > 0, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(tag_count.to_string()),
+                                    )
+                                }),
+                        )
+                        .when(!tags_collapsed && tags.is_empty(), |el| {
                             el.child(
                                 div()
                                     .px(px(10.0))
@@ -639,7 +834,8 @@ pub fn render_sidebar(
                                     .child("暂无标签"),
                             )
                         })
-                        .children(tags.into_iter().enumerate().map(|(idx, (name, oid))| {
+                        .when(!tags_collapsed, |sec| {
+                            sec.children(tags.into_iter().enumerate().map(|(idx, (name, oid))| {
                             let repo_jump = repo.clone();
                             let ov_tag = overlay.clone();
                             let tag_name_ctx = name.clone();
@@ -677,8 +873,9 @@ pub fn render_sidebar(
                                         .text_color(theme.muted_foreground),
                                 )
                                 .child(div().flex_1().min_w_0().truncate().child(name))
-                        })),
-                )
+                            }))
+                        })
+                })
                 .child({
                     // 储藏 (Stashes)
                     let stashes_collapsed = collapsed.contains("section/stashes");

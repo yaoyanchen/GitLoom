@@ -60,6 +60,7 @@ struct RepoSnapshot {
     branches: Vec<BranchInfo>,
     tags: Vec<TagInfo>,
     remotes: Vec<String>,
+    remote_urls: BTreeMap<String, String>,
     stashes: Vec<StashEntry>,
     submodules: Vec<SubmoduleInfo>,
     commits: Vec<CommitSummary>,
@@ -107,6 +108,7 @@ pub struct RepoState {
     pub branches: Vec<BranchInfo>,
     pub tags: Vec<TagInfo>,
     pub remotes: Vec<String>,
+    pub remote_urls: BTreeMap<String, String>,
     pub stashes: Vec<StashEntry>,
     pub submodules: Vec<SubmoduleInfo>,
     pub commits: Vec<CommitSummary>,
@@ -142,6 +144,8 @@ pub struct RepoState {
     pub selected_wt_diff: Option<DiffFile>,
     /// 本地更改 Diff 中按行选中的集合，元素为 `(hunk_idx, line_idx)`
     pub selected_diff_lines: HashSet<(usize, usize)>,
+    /// 提交区「修改上次提交 (Amend)」开关
+    pub amend_mode: bool,
     pub is_loading: bool,
     pub is_loading_diff: bool,
     pub is_busy: bool,
@@ -176,6 +180,7 @@ impl RepoState {
             branches: Vec::new(),
             tags: Vec::new(),
             remotes: Vec::new(),
+            remote_urls: BTreeMap::new(),
             stashes: Vec::new(),
             submodules: Vec::new(),
             commits: Vec::new(),
@@ -207,6 +212,7 @@ impl RepoState {
             selected_wt_file: None,
             selected_wt_diff: None,
             selected_diff_lines: HashSet::new(),
+            amend_mode: false,
             is_loading: false,
             is_loading_diff: false,
             is_busy: false,
@@ -339,6 +345,7 @@ impl RepoState {
                     let branches = reader.load_branches()?;
                     let tags = reader.load_tags()?;
                     let remotes = reader.load_remotes()?;
+                    let remote_urls = reader.load_remote_urls().unwrap_or_default();
                     let stashes = reader.load_stashes().unwrap_or_default();
                     let submodules = reader.load_submodules().unwrap_or_default();
                     let branch_ref = match scope {
@@ -364,6 +371,7 @@ impl RepoState {
                         branches,
                         tags,
                         remotes,
+                        remote_urls,
                         stashes,
                         submodules,
                         commits,
@@ -383,6 +391,7 @@ impl RepoState {
                         state.branches = snapshot.branches;
                         state.tags = snapshot.tags;
                         state.remotes = snapshot.remotes;
+                        state.remote_urls = snapshot.remote_urls;
                         state.stashes = snapshot.stashes;
                         state.submodules = snapshot.submodules;
                         state.commits = snapshot.commits;
@@ -789,8 +798,60 @@ impl RepoState {
         }
     }
 
-    pub fn run_commit(&mut self, subject: String, body: String, cx: &mut Context<Self>) {
-        self.run_git_action("提交 (Commit)", cx, move |p| cli::commit(&p, &subject, &body));
+    pub fn run_open_in_terminal(&mut self, cx: &mut Context<Self>) {
+        match cli::open_in_terminal(&self.repo_path) {
+            Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("{err}"), cx),
+        }
+    }
+
+    pub fn run_open_remote_in_browser(&mut self, url: String, cx: &mut Context<Self>) {
+        match cli::open_url_in_browser(&url) {
+            Ok(msg) => self.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("{err}"), cx),
+        }
+    }
+
+    pub fn set_amend_mode(&mut self, amend: bool, cx: &mut Context<Self>) {
+        if self.amend_mode != amend {
+            self.amend_mode = amend;
+            cx.notify();
+        }
+    }
+
+    /// 获取当前 HEAD 提交的 (标题, 正文)，用于开启 Amend 时自动回填提交信息
+    pub fn head_commit_message(&self) -> Option<(String, String)> {
+        let head_oid = self.head_oid.as_deref()?;
+        if let Some(detail) = &self.selected_diff
+            && detail.oid == head_oid
+        {
+            let mut lines = detail.message.lines();
+            let subject = lines.next().unwrap_or("").trim().to_string();
+            let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+            return Some((subject, body));
+        }
+        self.commits
+            .iter()
+            .find(|c| c.oid == head_oid)
+            .map(|c| (c.summary.clone(), String::new()))
+    }
+
+    pub fn run_commit_with_amend(
+        &mut self,
+        subject: String,
+        body: String,
+        amend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.amend_mode = false;
+        let label = if amend {
+            "修改上次提交 (Commit --amend)"
+        } else {
+            "提交 (Commit)"
+        };
+        self.run_git_action(label, cx, move |p| {
+            cli::commit_with_amend(&p, &subject, &body, amend)
+        });
     }
 
     pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {
@@ -964,6 +1025,35 @@ impl RepoState {
     pub fn run_add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
         let label = format!("添加远程仓库 {name}");
         self.run_git_action(label, cx, move |p| cli::add_remote(&p, &name, &url));
+    }
+
+    pub fn run_update_remote(
+        &mut self,
+        old_name: String,
+        new_name: String,
+        new_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if old_name == new_name {
+            format!("编辑远程仓库 {new_name}")
+        } else {
+            format!("重命名并编辑远程仓库 {old_name} → {new_name}")
+        };
+        self.run_git_action(label, cx, move |p| {
+            cli::update_remote(&p, &old_name, &new_name, &new_url)
+        });
+    }
+
+    pub fn run_delete_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        let label = format!("删除远程仓库 {name}");
+        self.run_git_action(label, cx, move |p| cli::delete_remote(&p, &name));
+    }
+
+    /// 快速定位并滚动到当前 HEAD 提交
+    pub fn jump_to_head(&mut self, cx: &mut Context<Self>) {
+        if let Some(oid) = self.head_oid.clone() {
+            self.jump_to_oid(oid, cx);
+        }
     }
 
     pub fn set_branch_sort(&mut self, order: SortOrder, cx: &mut Context<Self>) {

@@ -14,6 +14,39 @@ use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::win_theme::sync_native_window_chrome;
 
+/// 仓库标签页拖拽载荷
+#[derive(Clone, Debug)]
+struct DraggedRepoTab {
+    index: usize,
+    name: String,
+}
+
+/// 拖拽过程中的浮动预览卡片
+struct DraggedRepoTabView {
+    name: String,
+}
+
+impl Render for DraggedRepoTabView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .px(px(10.0))
+            .py(px(5.0))
+            .gap(px(6.0))
+            .rounded(px(6.0))
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.ring)
+            .shadow_md()
+            .items_center()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .child(Icon::new(IconName::Folder).size(px(13.0)))
+            .child(self.name.clone())
+    }
+}
+
 pub fn apply_tine_theme(mode: AppThemeMode, window: Option<&mut Window>, cx: &mut App) {
     let target = match mode {
         AppThemeMode::Dark => ThemeMode::Dark,
@@ -192,6 +225,10 @@ pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl Int
                     let is_active = idx == active_idx;
                     let app_for_tab = app_state.clone();
                     let app_for_close = app_state.clone();
+                    let app_for_drop = app_state.clone();
+                    let drag_name = name.clone();
+                    let drop_ring = theme.ring;
+                    let drop_bg = theme.secondary.opacity(0.85);
 
                     h_flex()
                         .id(("left-repo-tab", idx))
@@ -211,6 +248,29 @@ pub fn render_left_repo_tabs(app_state: &Entity<AppState>, cx: &App) -> impl Int
                         .when(!is_active, |el| {
                             el.text_color(theme.sidebar_foreground)
                                 .hover(|h| h.bg(theme.secondary.opacity(0.6)))
+                        })
+                        .on_drag(
+                            DraggedRepoTab {
+                                index: idx,
+                                name: drag_name,
+                            },
+                            |drag, _pos, _window, cx| {
+                                cx.new(|_| DraggedRepoTabView {
+                                    name: drag.name.clone(),
+                                })
+                            },
+                        )
+                        .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
+                            if drag.index == idx {
+                                style.opacity(0.5)
+                            } else if drag.index < idx {
+                                style.bg(drop_bg).border_b_2().border_color(drop_ring)
+                            } else {
+                                style.bg(drop_bg).border_t_2().border_color(drop_ring)
+                            }
+                        })
+                        .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
+                            app_for_drop.update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
                         })
                         .on_click(move |_, _, cx| {
                             app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));
@@ -284,6 +344,13 @@ pub fn render_toolbar(
     let repo_for_pull = active_repo.clone();
     let repo_for_push = active_repo.clone();
     let repo_for_refresh = active_repo.clone();
+    let repo_for_terminal = active_repo.clone();
+    let repo_for_explorer = active_repo.clone();
+    let repo_for_search_clear = active_repo.clone();
+    let search_input_clear = search_input.clone();
+    let has_search_query = active_repo
+        .as_ref()
+        .is_some_and(|r| !r.read(cx).search_query.is_empty());
     let overlay_for_branch = overlay.clone();
     let overlay_for_fetch = overlay.clone();
     let overlay_for_pull = overlay.clone();
@@ -490,11 +557,74 @@ pub fn render_toolbar(
                         }),
                 )
                 .child(
-                    // 右侧：搜索框 + 外观（深浅切换）
+                    // 右侧：搜索框（带清空）+ 终端/资源管理器快捷入口 + 外观（深浅切换）
                     h_flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(220.0)).child(Input::new(search_input).small()))
+                        .gap(px(4.0))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(div().w(px(210.0)).child(Input::new(search_input).small()))
+                                .when(has_search_query, |row| {
+                                    row.child(
+                                        div()
+                                            .id("toolbar-clear-search")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.muted_foreground)
+                                            .hover(|h| {
+                                                h.bg(theme.secondary).text_color(theme.foreground)
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                search_input_clear.update(cx, |inp, cx| {
+                                                    inp.set_value(String::new(), window, cx);
+                                                });
+                                                if let Some(repo) = &repo_for_search_clear {
+                                                    repo.update(cx, |r, cx| {
+                                                        r.set_search_query(String::new(), cx);
+                                                    });
+                                                }
+                                            })
+                                            .child("×"),
+                                    )
+                                }),
+                        )
+                        .child(div().w(px(1.0)).h(px(26.0)).mx(px(2.0)).bg(theme.border))
+                        .child(toolbar_icon_btn(
+                            "btn-open-terminal",
+                            IconName::SquareTerminal,
+                            "终端",
+                            false,
+                            None,
+                            cx,
+                            move |_, _, cx| {
+                                if let Some(repo) = &repo_for_terminal {
+                                    repo.update(cx, |r, cx| r.run_open_in_terminal(cx));
+                                }
+                            },
+                        ))
+                        .child(toolbar_icon_btn(
+                            "btn-open-explorer",
+                            IconName::FolderOpen,
+                            "目录",
+                            false,
+                            None,
+                            cx,
+                            move |_, _, cx| {
+                                if let Some(repo) = &repo_for_explorer {
+                                    repo.update(cx, |r, cx| {
+                                        r.run_reveal_in_explorer(String::new(), cx);
+                                    });
+                                }
+                            },
+                        ))
                         .child(toolbar_icon_btn(
                             "btn-theme-toggle",
                             match theme_mode {
@@ -528,6 +658,10 @@ pub fn render_toolbar(
                         let is_active = idx == active_idx;
                         let app_for_tab = app_state.clone();
                         let app_for_close = app_state.clone();
+                        let app_for_drop = app_state.clone();
+                        let drag_name = name.clone();
+                        let drop_ring = theme.ring;
+                        let drop_bg = theme.secondary.opacity(0.85);
                         h_flex()
                             .id(("repo-tab", idx))
                             .px(px(10.0))
@@ -546,6 +680,30 @@ pub fn render_toolbar(
                             .when(!is_active, |el| {
                                 el.text_color(theme.muted_foreground)
                                     .hover(|h| h.bg(theme.secondary))
+                            })
+                            .on_drag(
+                                DraggedRepoTab {
+                                    index: idx,
+                                    name: drag_name,
+                                },
+                                |drag, _pos, _window, cx| {
+                                    cx.new(|_| DraggedRepoTabView {
+                                        name: drag.name.clone(),
+                                    })
+                                },
+                            )
+                            .drag_over::<DraggedRepoTab>(move |style, drag, _window, _cx| {
+                                if drag.index == idx {
+                                    style.opacity(0.5)
+                                } else if drag.index < idx {
+                                    style.bg(drop_bg).border_r_2().border_color(drop_ring)
+                                } else {
+                                    style.bg(drop_bg).border_l_2().border_color(drop_ring)
+                                }
+                            })
+                            .on_drop(move |drag: &DraggedRepoTab, _window, cx| {
+                                app_for_drop
+                                    .update(cx, |s, cx| s.reorder_repo(drag.index, idx, cx));
                             })
                             .on_click(move |_, _, cx| {
                                 app_for_tab.update(cx, |s, cx| s.set_active_repo(idx, cx));

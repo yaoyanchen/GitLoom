@@ -1,7 +1,8 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -9,18 +10,20 @@ use crate::config::TabPosition;
 use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
-use crate::ui::changes_view::render_changes_view;
+use crate::ui::changes_view::{render_changes_view, submit_commit_from_inputs};
 use crate::ui::commit_graph::render_commit_graph;
 use crate::ui::context_menu::{
     InputModalKind, UiOverlayState, render_confirm_modal_overlay, render_context_menu_overlay,
     render_input_modal_overlay, submit_input_modal,
 };
 use crate::ui::diff_view::render_diff_view;
-use crate::ui::fetch_dialog::render_fetch_dialog_overlay;
+use crate::ui::fetch_dialog::{FetchDialogState, render_fetch_dialog_overlay};
 use crate::ui::merge_editor::{open_merge_conflict_editor, render_merge_editor_overlay};
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
-use crate::ui::push_dialog::render_push_dialog_overlay;
+use crate::ui::push_dialog::{PushDialogState, render_push_dialog_overlay};
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
+use crate::ui::remote_dialog::{render_remote_dialog_overlay, submit_remote_dialog};
+use crate::ui::shortcuts_dialog::render_shortcuts_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::stash_view::{render_stash_dialog_overlay, render_stash_view, submit_stash_dialog};
 use crate::ui::toolbar::{render_left_repo_tabs, render_toolbar, trigger_open_repo_dialog};
@@ -35,6 +38,8 @@ pub struct WorkspaceView {
     commit_body_input: Entity<InputState>,
     rebase_msg_input: Entity<InputState>,
     stash_msg_input: Entity<InputState>,
+    remote_name_input: Entity<InputState>,
+    remote_url_input: Entity<InputState>,
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
@@ -45,6 +50,8 @@ pub struct WorkspaceView {
     _modal_input_subscription: Subscription,
     _rebase_msg_subscription: Subscription,
     _stash_msg_subscription: Subscription,
+    _remote_name_subscription: Subscription,
+    _remote_url_subscription: Subscription,
     _merge_result_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
@@ -65,6 +72,10 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的提交说明..."));
         let stash_msg_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("储藏备注（可选）..."));
+        let remote_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：origin"));
+        let remote_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://... 或 git@..."));
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
@@ -124,6 +135,48 @@ impl WorkspaceView {
             }
         });
 
+        let remote_name_sub = cx.subscribe(
+            &remote_name_input,
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| {
+                        if let Some(dialog) = o.remote.as_mut() {
+                            dialog.set_name(val);
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        submit_remote_dialog(&this.overlay, &repo, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let remote_url_sub = cx.subscribe(
+            &remote_url_input,
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| {
+                        if let Some(dialog) = o.remote.as_mut() {
+                            dialog.set_url(val);
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        submit_remote_dialog(&this.overlay, &repo, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
         let merge_result_sub = cx.subscribe(
             &merge_result_editor,
             |this, editor, event: &InputEvent, cx| {
@@ -150,6 +203,8 @@ impl WorkspaceView {
             commit_body_input,
             rebase_msg_input,
             stash_msg_input,
+            remote_name_input,
+            remote_url_input,
             merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
@@ -160,6 +215,8 @@ impl WorkspaceView {
             _modal_input_subscription: modal_sub,
             _rebase_msg_subscription: rebase_msg_sub,
             _stash_msg_subscription: stash_msg_sub,
+            _remote_name_subscription: remote_name_sub,
+            _remote_url_subscription: remote_url_sub,
             _merge_result_subscription: merge_result_sub,
             _repo_subscription: None,
         };
@@ -260,6 +317,8 @@ impl Render for WorkspaceView {
                 repo,
                 &self.modal_input,
                 &self.stash_msg_input,
+                &self.remote_name_input,
+                &self.remote_url_input,
                 viewport,
                 cx,
             )
@@ -285,10 +344,21 @@ impl Render for WorkspaceView {
         let stash_el = active_repo.as_ref().and_then(|repo| {
             render_stash_dialog_overlay(&self.overlay, repo, &self.stash_msg_input, cx)
         });
+        let remote_el = active_repo.as_ref().and_then(|repo| {
+            render_remote_dialog_overlay(
+                &self.overlay,
+                repo,
+                &self.remote_name_input,
+                &self.remote_url_input,
+                cx,
+            )
+        });
         let merge_editor_el = active_repo.as_ref().and_then(|repo| {
             render_merge_editor_overlay(&self.overlay, repo, &self.merge_result_editor, cx)
         });
+        let shortcuts_el = render_shortcuts_dialog_overlay(&self.overlay, cx);
 
+        let app_kb = self.app_state.clone();
         let overlay_kb = self.overlay.clone();
         let repo_kb = active_repo.clone();
         let modal_input_kb = self.modal_input.clone();
@@ -298,6 +368,14 @@ impl Render for WorkspaceView {
         let body_input_kb = self.commit_body_input.clone();
         let rebase_msg_input_kb = self.rebase_msg_input.clone();
         let stash_msg_input_kb = self.stash_msg_input.clone();
+        let remote_name_input_kb = self.remote_name_input.clone();
+        let remote_url_input_kb = self.remote_url_input.clone();
+
+        let recent_paths_for_welcome = self.app_state.read(cx).recent_paths.clone();
+        let app_for_recent = self.app_state.clone();
+        let status_bar_el = active_repo
+            .as_ref()
+            .map(|repo| render_status_bar(repo, &self.overlay, cx));
 
         v_flex()
             .id("tine-workspace")
@@ -308,23 +386,130 @@ impl Render for WorkspaceView {
             .on_key_down(move |event, window, cx| {
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
+                let ctrl = mods.control || mods.platform;
                 if key == "escape" {
                     if overlay_kb.read(cx).has_any_open() {
                         overlay_kb.update(cx, |o, cx| o.close_all(cx));
+                        return;
                     }
+                    if search_input_kb.read(cx).focus_handle(cx).is_focused(window) {
+                        search_input_kb.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.set_search_query(String::new(), cx));
+                        }
+                        return;
+                    }
+                    if branch_input_kb.read(cx).focus_handle(cx).is_focused(window) {
+                        branch_input_kb.update(cx, |inp, cx| {
+                            inp.set_value(String::new(), window, cx);
+                        });
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.set_branch_filter(String::new(), cx));
+                        }
+                    }
+                    return;
+                }
+                if key == "f1" || (ctrl && !mods.shift && key == "/") {
+                    overlay_kb.update(cx, |o, cx| o.toggle_shortcuts(cx));
                     return;
                 }
                 if overlay_kb.read(cx).has_any_open() {
                     return;
                 }
+                if ctrl && !mods.shift && key.eq_ignore_ascii_case("o") {
+                    trigger_open_repo_dialog(app_kb.clone(), cx);
+                    return;
+                }
+                if ctrl && !mods.shift && key.eq_ignore_ascii_case("w") {
+                    app_kb.update(cx, |s, cx| {
+                        if !s.open_repos.is_empty() {
+                            let idx = s.active_repo_index;
+                            s.close_repo(idx, cx);
+                        }
+                    });
+                    return;
+                }
+                if ctrl && key == "tab" {
+                    app_kb.update(cx, |s, cx| {
+                        let len = s.open_repos.len();
+                        if len > 1 {
+                            let next = if mods.shift {
+                                (s.active_repo_index + len - 1) % len
+                            } else {
+                                (s.active_repo_index + 1) % len
+                            };
+                            s.set_active_repo(next, cx);
+                        }
+                    });
+                    return;
+                }
                 let Some(repo) = &repo_kb else {
                     return;
                 };
-                let ctrl = mods.control || mods.platform;
+                if ctrl && !mods.shift && key == "enter" {
+                    if repo.read(cx).active_view == MainViewMode::Changes {
+                        submit_commit_from_inputs(
+                            repo,
+                            &subj_input_kb,
+                            &body_input_kb,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+                if ctrl && !mods.shift && key.eq_ignore_ascii_case("f") {
+                    let fh = search_input_kb.read(cx).focus_handle(cx);
+                    fh.focus(window, cx);
+                    return;
+                }
+                if ctrl && !mods.shift && key == "1" {
+                    repo.update(cx, |r, cx| r.set_active_view(MainViewMode::History, cx));
+                    return;
+                }
+                if ctrl && !mods.shift && key == "2" {
+                    repo.update(cx, |r, cx| r.set_active_view(MainViewMode::Changes, cx));
+                    return;
+                }
+                if ctrl && !mods.shift && key == "3" {
+                    repo.update(cx, |r, cx| r.set_active_view(MainViewMode::Stash, cx));
+                    return;
+                }
                 if key == "f5" || (ctrl && !mods.shift && key.eq_ignore_ascii_case("r")) {
                     repo.update(cx, |r, cx| {
                         r.show_feedback(StatusBannerKind::Info, "正在刷新仓库状态...", cx);
                         r.reload(cx);
+                    });
+                    return;
+                }
+                if ctrl && mods.shift && key.eq_ignore_ascii_case("f") {
+                    let (branches, remotes) = {
+                        let r = repo.read(cx);
+                        (r.branches.clone(), r.remotes.clone())
+                    };
+                    overlay_kb.update(cx, |o, cx| {
+                        o.open_fetch_dialog(FetchDialogState::new(branches, remotes, None), cx);
+                    });
+                    return;
+                }
+                if ctrl && mods.shift && key.eq_ignore_ascii_case("p") {
+                    let (branches, remotes) = {
+                        let r = repo.read(cx);
+                        (r.branches.clone(), r.remotes.clone())
+                    };
+                    overlay_kb.update(cx, |o, cx| {
+                        o.open_push_dialog(
+                            PushDialogState::new(branches, remotes, None, None),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                if ctrl && mods.shift && key.eq_ignore_ascii_case("s") {
+                    overlay_kb.update(cx, |o, cx| {
+                        o.open_stash_dialog(&stash_msg_input_kb, window, cx);
                     });
                     return;
                 }
@@ -388,6 +573,14 @@ impl Render for WorkspaceView {
                         .focus_handle(cx)
                         .is_focused(window)
                     || stash_msg_input_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || remote_name_input_kb
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || remote_url_input_kb
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window);
@@ -720,7 +913,8 @@ impl Render for WorkspaceView {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .text_base()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .child("欢迎使用 Tine"),
                             )
@@ -734,14 +928,85 @@ impl Render for WorkspaceView {
                                 Button::new("welcome-open-repo")
                                     .primary()
                                     .small()
-                                    .label("+ 打开本地 Git 仓库")
+                                    .label("+ 打开本地 Git 仓库 (Ctrl+O)")
                                     .on_click(move |_, _, cx| {
                                         trigger_open_repo_dialog(app_for_empty.clone(), cx);
                                     }),
                             )
+                            .when(!recent_paths_for_welcome.is_empty(), |box_el| {
+                                box_el.child(
+                                    v_flex()
+                                        .mt(px(12.0))
+                                        .w(px(420.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.sidebar)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .pb(px(4.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.muted_foreground)
+                                                .child("最近打开的仓库"),
+                                        )
+                                        .children(recent_paths_for_welcome.into_iter().take(6).enumerate().map(|(idx, path)| {
+                                            let app_open = app_for_recent.clone();
+                                            let title = path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                            let subtitle = path.to_string_lossy().into_owned();
+                                            h_flex()
+                                                .id(("welcome-recent-repo", idx))
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .gap(px(8.0))
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .hover(|h| h.bg(theme.secondary))
+                                                .on_click(move |_, _, cx| {
+                                                    let p = path.clone();
+                                                    app_open.update(cx, |s, cx| {
+                                                        let _ = s.open_repo(p, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::Folder)
+                                                        .size(px(14.0))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.foreground)
+                                                                .truncate()
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.muted_foreground)
+                                                                .truncate()
+                                                                .child(subtitle),
+                                                        ),
+                                                )
+                                        })),
+                                )
+                            })
                             .into_any_element(),
                     })),
             )
+            .when_some(status_bar_el, |root, bar| root.child(bar))
             .when_some(context_menu_el, |root, menu| root.child(menu))
             .when_some(modal_el, |root, modal| root.child(modal))
             .when_some(confirm_el, |root, confirm| root.child(confirm))
@@ -750,6 +1015,111 @@ impl Render for WorkspaceView {
             .when_some(push_el, |root, push| root.child(push))
             .when_some(rebase_el, |root, rebase| root.child(rebase))
             .when_some(stash_el, |root, stash| root.child(stash))
+            .when_some(remote_el, |root, remote| root.child(remote))
             .when_some(merge_editor_el, |root, me| root.child(me))
+            .when_some(shortcuts_el, |root, sc| root.child(sc))
     }
+}
+
+/// 底部紧凑状态栏：展示当前分支、领先/落后状态、工作区变更统计、提交数及快捷键入口
+fn render_status_bar(
+    repo: &Entity<RepoState>,
+    overlay: &Entity<UiOverlayState>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let state = repo.read(cx);
+    let branch = state
+        .current_branch_name()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "游离 HEAD".to_string());
+    let (ahead, behind) = state.head_ahead_behind();
+    let staged = state.working_tree.staged.len();
+    let unstaged = state.working_tree.unstaged.len();
+    let conflicted = state.working_tree.conflicted.len();
+    let total_commits = state.commits.len();
+    let filtered_commits = state.filtered_indices.len();
+    let is_filtered = !state.search_query.trim().is_empty() || filtered_commits != total_commits;
+    let is_loading = state.is_loading;
+
+    let repo_for_changes = repo.clone();
+    let overlay_for_shortcuts = overlay.clone();
+
+    h_flex()
+        .id("tine-status-bar")
+        .w_full()
+        .h(px(24.0))
+        .px(px(12.0))
+        .bg(theme.sidebar)
+        .border_t_1()
+        .border_color(theme.border)
+        .items_center()
+        .justify_between()
+        .text_size(px(11.5))
+        .text_color(theme.muted_foreground)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_color(theme.foreground)
+                        .child(Icon::new(IconName::GitBranch).size(px(12.0)))
+                        .child(branch),
+                )
+                .when(ahead > 0 || behind > 0, |row| {
+                    row.child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(ahead > 0, |r| {
+                                r.child(div().text_color(rgb(0x16A34A)).child(format!("↑{ahead}")))
+                            })
+                            .when(behind > 0, |r| {
+                                r.child(div().text_color(rgb(0x3B82F6)).child(format!("↓{behind}")))
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id("status-bar-changes")
+                        .cursor_pointer()
+                        .hover(|h| h.text_color(theme.foreground))
+                        .on_click(move |_, _, cx| {
+                            repo_for_changes
+                                .update(cx, |r, cx| r.set_active_view(MainViewMode::Changes, cx));
+                        })
+                        .child(if conflicted > 0 {
+                            format!("冲突 {conflicted} · 暂存 {staged} · 未暂存 {unstaged}")
+                        } else if staged + unstaged > 0 {
+                            format!("暂存 {staged} · 未暂存 {unstaged}")
+                        } else {
+                            "工作区干净".to_string()
+                        }),
+                )
+                .child(if is_filtered {
+                    format!("提交 {filtered_commits} / {total_commits}")
+                } else {
+                    format!("提交 {total_commits}")
+                })
+                .when(is_loading, |row| {
+                    row.child(div().text_color(rgb(0x3B82F6)).child("正在同步..."))
+                }),
+        )
+        .child(
+            div()
+                .id("status-bar-shortcuts")
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                .on_click(move |_, _, cx| {
+                    overlay_for_shortcuts.update(cx, |o, cx| o.toggle_shortcuts(cx));
+                })
+                .child("快捷键 (F1)"),
+        )
+        .into_any_element()
 }
