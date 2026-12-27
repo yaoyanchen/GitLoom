@@ -302,6 +302,33 @@ pub struct SubmoduleInfo {
     pub status: SubmoduleStatusKind,
 }
 
+/// Git 工作树（Worktree）信息
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    /// 工作树目录绝对路径（已规范化为当前平台分隔符）
+    pub path: String,
+    /// 工作树展示名称（目录名）
+    pub name: String,
+    /// 当前 HEAD 提交完整 SHA（裸仓库时可能为 None）
+    pub head_oid: Option<String>,
+    /// 关联的本地分支名（如 `main`、`feat/demo`），分离头指针时为 None
+    pub branch: Option<String>,
+    /// 是否为主工作树（`git worktree list` 第一项）
+    pub is_main: bool,
+    /// 是否为裸仓库（bare）
+    pub is_bare: bool,
+    /// 是否为分离头指针（detached）
+    pub is_detached: bool,
+    /// 是否已锁定（`git worktree lock`）
+    pub is_locked: bool,
+    /// 锁定原因（可选）
+    pub lock_reason: Option<String>,
+    /// 工作树目录是否缺失并可被 prune 清理
+    pub is_prunable: bool,
+    /// 可清理原因（可选）
+    pub prunable_reason: Option<String>,
+}
+
 /// 文件历史/Blame 检查器子标签
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileInspectorMode {

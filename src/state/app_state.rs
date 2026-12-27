@@ -220,6 +220,27 @@ impl AppState {
         cx.notify();
     }
 
+    /// 关闭指向已移除工作树的其它仓库标签页（不写入「最近关闭」列表，避免重开已删除目录）
+    pub fn close_worktree_repo_tabs(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
+        let target = std::path::Path::new(worktree_path);
+        let mut removed_any = false;
+        for idx in (0..self.open_repos.len()).rev() {
+            let matches = crate::git::cli::same_repo_path(
+                &self.open_repos[idx].read(cx).repo_path,
+                target,
+            );
+            if matches {
+                self.open_repos.remove(idx);
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.sync_active_repo_path(cx);
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
     /// 关闭除指定索引外的所有仓库标签页
     pub fn close_other_repos(&mut self, keep_index: usize, cx: &mut Context<Self>) {
         if keep_index >= self.open_repos.len() || self.open_repos.len() <= 1 {

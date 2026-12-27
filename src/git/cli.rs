@@ -1390,8 +1390,32 @@ pub fn cherry_pick(repo_path: &Path, oid: &str) -> Result<String> {
     run_git(repo_path, &["cherry-pick", oid])
 }
 
+/// 批量 Cherry-pick 多个提交（调用方应按从旧到新的顺序传入 OID）
+pub fn cherry_pick_commits(repo_path: &Path, oids: &[String]) -> Result<String> {
+    if oids.is_empty() {
+        bail!("未选择需要 Cherry-pick 的提交");
+    }
+    let mut args = vec!["cherry-pick"];
+    for oid in oids {
+        args.push(oid.as_str());
+    }
+    run_git(repo_path, &args)
+}
+
 pub fn revert_commit(repo_path: &Path, oid: &str) -> Result<String> {
     run_git(repo_path, &["revert", "--no-edit", oid])
+}
+
+/// 批量还原多个提交（调用方应按从新到旧的顺序传入 OID）
+pub fn revert_commits(repo_path: &Path, oids: &[String]) -> Result<String> {
+    if oids.is_empty() {
+        bail!("未选择需要还原的提交");
+    }
+    let mut args = vec!["revert", "--no-edit"];
+    for oid in oids {
+        args.push(oid.as_str());
+    }
+    run_git(repo_path, &args)
 }
 
 pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String> {
@@ -1521,6 +1545,261 @@ pub fn init_repo(dir: &Path) -> Result<String> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("创建目录失败：{}", dir.display()))?;
     run_git(dir, &["init"])
+}
+
+/// 静默执行只读 git 子命令（不写入 Git 活动日志，避免自动刷新刷屏）
+fn run_git_quiet(repo_path: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output().with_context(|| {
+        format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" "))
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("退出码 {:?}", output.status.code())
+        };
+        bail!("{detail}");
+    }
+}
+
+/// 规范化工作树目录路径（Windows 下统一反斜杠、去除 `\\?\` 前缀及尾部多余分隔符）
+pub fn normalize_worktree_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    #[cfg(target_os = "windows")]
+    let normalized = stripped.replace('/', "\\");
+    #[cfg(not(target_os = "windows"))]
+    let normalized = stripped;
+    let trimmed_sep = normalized.trim_end_matches(['\\', '/']);
+    #[cfg(target_os = "windows")]
+    if trimmed_sep.len() == 2 && trimmed_sep.ends_with(':') {
+        return format!("{trimmed_sep}\\");
+    }
+    if trimmed_sep.is_empty() {
+        normalized
+    } else {
+        trimmed_sep.to_string()
+    }
+}
+
+/// 比较两个本地仓库/工作树路径是否指向同一目录（Windows 下忽略大小写与斜杠差异）
+pub fn same_repo_path(a: &Path, b: &Path) -> bool {
+    let na = normalize_worktree_path(&a.to_string_lossy());
+    let nb = normalize_worktree_path(&b.to_string_lossy());
+    #[cfg(target_os = "windows")]
+    {
+        na.to_lowercase() == nb.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        na == nb
+    }
+}
+
+/// 解析 `git worktree list --porcelain` 输出为结构化工作树列表
+pub fn parse_worktree_list_porcelain(raw: &str) -> Vec<crate::git::types::WorktreeInfo> {
+    use crate::git::types::WorktreeInfo;
+
+    let mut out = Vec::new();
+    let mut current: Option<WorktreeInfo> = None;
+
+    let flush = |cur: &mut Option<WorktreeInfo>, out: &mut Vec<WorktreeInfo>| {
+        if let Some(mut item) = cur.take() {
+            item.is_main = out.is_empty();
+            out.push(item);
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            flush(&mut current, &mut out);
+            continue;
+        }
+        if let Some(path_raw) = trimmed.strip_prefix("worktree ") {
+            flush(&mut current, &mut out);
+            let path = normalize_worktree_path(path_raw);
+            let name = Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| path.clone());
+            current = Some(WorktreeInfo {
+                path,
+                name,
+                head_oid: None,
+                branch: None,
+                is_main: false,
+                is_bare: false,
+                is_detached: false,
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+                prunable_reason: None,
+            });
+        } else if let Some(item) = current.as_mut() {
+            if let Some(oid) = trimmed.strip_prefix("HEAD ") {
+                let oid = oid.trim();
+                if !oid.is_empty() {
+                    item.head_oid = Some(oid.to_string());
+                }
+            } else if let Some(branch_ref) = trimmed.strip_prefix("branch ") {
+                let name = branch_ref
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch_ref.trim());
+                if !name.is_empty() {
+                    item.branch = Some(name.to_string());
+                }
+            } else if trimmed == "bare" {
+                item.is_bare = true;
+            } else if trimmed == "detached" {
+                item.is_detached = true;
+            } else if trimmed == "locked" {
+                item.is_locked = true;
+            } else if let Some(reason) = trimmed.strip_prefix("locked ") {
+                item.is_locked = true;
+                let r = reason.trim();
+                if !r.is_empty() {
+                    item.lock_reason = Some(r.to_string());
+                }
+            } else if trimmed == "prunable" {
+                item.is_prunable = true;
+            } else if let Some(reason) = trimmed.strip_prefix("prunable ") {
+                item.is_prunable = true;
+                let r = reason.trim();
+                if !r.is_empty() {
+                    item.prunable_reason = Some(r.to_string());
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+/// 列出当前仓库关联的全部工作树（`git worktree list --porcelain`）
+pub fn list_worktrees(repo_path: &Path) -> Result<Vec<crate::git::types::WorktreeInfo>> {
+    let raw = run_git_quiet(repo_path, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktree_list_porcelain(&raw))
+}
+
+/// 新建 Git 工作树（支持：新建分支 / 检出已有分支 / 分离头指针）
+pub fn worktree_add(
+    repo_path: &Path,
+    target_path: &Path,
+    existing_branch: Option<&str>,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+) -> Result<String> {
+    let target_str = target_path.to_string_lossy().to_string();
+    if target_str.trim().is_empty() {
+        bail!("请指定工作树目录路径");
+    }
+
+    // 先完成模式与参数校验，避免非法参数在磁盘留下父目录
+    let mut args: Vec<String> = vec!["worktree".to_string(), "add".to_string()];
+    if detach {
+        args.push("--detach".to_string());
+        args.push(target_str);
+        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(sp.to_string());
+        }
+    } else if let Some(new_br) = new_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-b".to_string());
+        args.push(new_br.to_string());
+        args.push(target_str);
+        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(sp.to_string());
+        }
+    } else if let Some(br) = existing_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(target_str);
+        args.push(br.to_string());
+    } else {
+        bail!("请指定新分支名、已有分支或选择分离头指针模式");
+    }
+
+    let target_existed = target_path.exists();
+    let parent_missing = target_path.parent().is_some_and(|p| !p.exists());
+    if let Some(parent) = target_path.parent()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run_git(repo_path, &arg_refs) {
+        Ok(out) => Ok(out),
+        Err(err) => {
+            // 仅回滚本次新建且仍为空的目录，绝不删除非空目录或其中文件
+            if !target_existed {
+                let _ = std::fs::remove_dir(target_path);
+            }
+            if parent_missing
+                && let Some(parent) = target_path.parent()
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// 移除指定工作树（`git worktree remove [--force] <path>`）
+pub fn worktree_remove(repo_path: &Path, worktree_path: &str, force: bool) -> Result<String> {
+    if force {
+        run_git(repo_path, &["worktree", "remove", "--force", worktree_path])
+    } else {
+        run_git(repo_path, &["worktree", "remove", worktree_path])
+    }
+}
+
+/// 锁定指定工作树，防止被 prune 或误删（`git worktree lock [--reason ...] <path>`）
+pub fn worktree_lock(
+    repo_path: &Path,
+    worktree_path: &str,
+    reason: Option<&str>,
+) -> Result<String> {
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        run_git(repo_path, &["worktree", "lock", "--reason", r, worktree_path])
+    } else {
+        run_git(repo_path, &["worktree", "lock", worktree_path])
+    }
+}
+
+/// 解锁指定工作树（`git worktree unlock <path>`）
+pub fn worktree_unlock(repo_path: &Path, worktree_path: &str) -> Result<String> {
+    run_git(repo_path, &["worktree", "unlock", worktree_path])
+}
+
+/// 清理已缺失目录的失效工作树元数据（`git worktree prune`）
+pub fn worktree_prune(repo_path: &Path) -> Result<String> {
+    run_git(repo_path, &["worktree", "prune"])
 }
 
 #[cfg(test)]
@@ -1714,5 +1993,261 @@ mod tests {
         );
         assert_eq!(super::detect_remote_protocol(https_url), Some("HTTPS"));
         assert_eq!(super::detect_remote_protocol(ssh_url), Some("SSH"));
+    }
+
+    #[test]
+    fn test_parse_worktree_list_porcelain() {
+        let sample = "worktree D:/Code/Tine\nHEAD aaaa1111bbbb2222\nbranch refs/heads/main\n\nworktree D:/Code/Tine-feat\nHEAD cccc3333dddd4444\nbranch refs/heads/feat/worktree\nlocked 正在开发中\n\nworktree D:/Code/Tine-detached\nHEAD eeee5555ffff6666\ndetached\nprunable gitdir file points to non-existent location\n";
+        let list = super::parse_worktree_list_porcelain(sample);
+        assert_eq!(list.len(), 3);
+
+        assert!(list[0].is_main);
+        assert_eq!(list[0].name, "Tine");
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert_eq!(list[0].head_oid.as_deref(), Some("aaaa1111bbbb2222"));
+        assert!(!list[0].is_locked);
+
+        assert!(!list[1].is_main);
+        assert_eq!(list[1].name, "Tine-feat");
+        assert_eq!(list[1].branch.as_deref(), Some("feat/worktree"));
+        assert!(list[1].is_locked);
+        assert_eq!(list[1].lock_reason.as_deref(), Some("正在开发中"));
+
+        assert!(!list[2].is_main);
+        assert!(list[2].is_detached);
+        assert!(list[2].branch.is_none());
+        assert!(list[2].is_prunable);
+        assert_eq!(
+            list[2].prunable_reason.as_deref(),
+            Some("gitdir file points to non-existent location")
+        );
+    }
+
+    #[test]
+    fn test_worktree_and_batch_commit_lifecycle() {
+        let base = std::env::temp_dir().join(format!("tine_wt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_dir = base.join("repo");
+        let wt_dir = base.join("repo-wt");
+        super::init_repo(&main_dir).unwrap();
+        super::run_git(&main_dir, &["config", "user.name", "Tester"]).unwrap();
+        super::run_git(&main_dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "init"]).unwrap();
+
+        // 创建新分支工作树 -> 列表 -> 锁定 -> 解锁 -> 移除
+        super::worktree_add(&main_dir, &wt_dir, None, Some("feat/wt"), Some("HEAD"), false).unwrap();
+        let list = super::list_worktrees(&main_dir).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_main);
+        assert_eq!(list[1].branch.as_deref(), Some("feat/wt"));
+
+        let wt_str = wt_dir.to_string_lossy().to_string();
+        super::worktree_lock(&main_dir, &wt_str, Some("测试锁定")).unwrap();
+        let locked_list = super::list_worktrees(&main_dir).unwrap();
+        assert!(locked_list[1].is_locked);
+        assert_eq!(locked_list[1].lock_reason.as_deref(), Some("测试锁定"));
+
+        super::worktree_unlock(&main_dir, &wt_str).unwrap();
+        super::worktree_remove(&main_dir, &wt_str, false).unwrap();
+        let after_rm = super::list_worktrees(&main_dir).unwrap();
+        assert_eq!(after_rm.len(), 1);
+
+        // 批量 cherry-pick & revert 验证
+        super::run_git(&main_dir, &["checkout", "-b", "topic"]).unwrap();
+        std::fs::write(main_dir.join("b.txt"), "b\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "add b"]).unwrap();
+        let oid1 = super::run_git(&main_dir, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(main_dir.join("c.txt"), "c\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "add c"]).unwrap();
+        let oid2 = super::run_git(&main_dir, &["rev-parse", "HEAD"]).unwrap();
+
+        let default_branch = list[0].branch.clone().unwrap();
+        super::run_git(&main_dir, &["checkout", &default_branch]).unwrap();
+        super::cherry_pick_commits(&main_dir, &[oid1, oid2]).unwrap();
+        assert!(main_dir.join("b.txt").exists());
+        assert!(main_dir.join("c.txt").exists());
+
+        let cp2 = super::run_git(&main_dir, &["rev-parse", "HEAD"]).unwrap();
+        let cp1 = super::run_git(&main_dir, &["rev-parse", "HEAD~1"]).unwrap();
+        super::revert_commits(&main_dir, &[cp2, cp1]).unwrap();
+        assert!(!main_dir.join("b.txt").exists());
+        assert!(!main_dir.join("c.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_worktree_porcelain_bare_locked_no_reason_and_no_trailing_blank() {
+        let raw = "worktree /srv/repo.git\nbare\n\nworktree D:/wt locked-dir\nHEAD 1111222233334444\ndetached\nlocked";
+        let list = super::parse_worktree_list_porcelain(raw);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_bare);
+        assert!(list[0].is_main);
+        assert!(list[0].head_oid.is_none());
+        assert!(list[1].is_locked);
+        assert!(list[1].lock_reason.is_none());
+        assert!(list[1].is_detached);
+        assert_eq!(list[1].name, "wt locked-dir");
+    }
+
+    #[test]
+    fn test_worktree_existing_branch_detach_and_prune_modes() {
+        let base = std::env::temp_dir().join(format!(
+            "tine_wt_modes_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_dir = base.join("main");
+        super::init_repo(&main_dir).unwrap();
+        super::run_git(&main_dir, &["config", "user.name", "Tester"]).unwrap();
+        super::run_git(&main_dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        super::run_git(&main_dir, &["checkout", "-B", "main"]).unwrap();
+        std::fs::write(main_dir.join("a.txt"), "init\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "init"]).unwrap();
+        super::run_git(&main_dir, &["branch", "feat/existing"]).unwrap();
+
+        let existing_wt = base.join("wt-existing");
+        super::worktree_add(
+            &main_dir,
+            &existing_wt,
+            Some("feat/existing"),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let list = super::list_worktrees(&main_dir).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].branch.as_deref(), Some("feat/existing"));
+
+        // 已被其它工作树检出的分支再次检出会失败，且本次新建的目标目录会被回收
+        let dup_target = base.join("wt-dup");
+        let dup_res = super::worktree_add(
+            &main_dir,
+            &dup_target,
+            Some("feat/existing"),
+            None,
+            None,
+            false,
+        );
+        assert!(dup_res.is_err());
+        assert!(!dup_target.exists(), "失败创建的残留空目标目录应被清理");
+
+        let det_wt = base.join("wt-detached");
+        super::worktree_add(&main_dir, &det_wt, None, None, Some("HEAD"), true).unwrap();
+        let with_det = super::list_worktrees(&main_dir).unwrap();
+        let det_info = with_det.iter().find(|w| w.is_detached).unwrap();
+        assert!(det_info.branch.is_none());
+        assert!(det_info.head_oid.is_some());
+
+        super::worktree_remove(&main_dir, &existing_wt.to_string_lossy(), false).unwrap();
+        super::worktree_remove(&main_dir, &det_wt.to_string_lossy(), false).unwrap();
+        assert_eq!(super::list_worktrees(&main_dir).unwrap().len(), 1);
+
+        let prune_wt = base.join("wt-prune");
+        super::worktree_add(&main_dir, &prune_wt, None, Some("feat/prune"), Some("HEAD"), false)
+            .unwrap();
+        std::fs::remove_dir_all(&prune_wt).unwrap();
+        let missing_list = super::list_worktrees(&main_dir).unwrap();
+        assert!(missing_list.iter().any(|w| w.is_prunable));
+        super::worktree_prune(&main_dir).unwrap();
+        let pruned = super::list_worktrees(&main_dir).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert!(!pruned.iter().any(|w| w.is_prunable));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_batch_cherry_pick_conflict_leaves_partial_state_for_reload() {
+        let base = std::env::temp_dir().join(format!(
+            "tine_cp_conflict_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_dir = base.join("main");
+        super::init_repo(&main_dir).unwrap();
+        super::run_git(&main_dir, &["config", "user.name", "Tester"]).unwrap();
+        super::run_git(&main_dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        super::run_git(&main_dir, &["checkout", "-B", "main"]).unwrap();
+        std::fs::write(main_dir.join("f.txt"), "base\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "base"]).unwrap();
+
+        super::run_git(&main_dir, &["checkout", "-b", "topic"]).unwrap();
+        std::fs::write(main_dir.join("g.txt"), "clean first\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "add g"]).unwrap();
+        let oid1 = super::run_git(&main_dir, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(main_dir.join("f.txt"), "topic\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "topic f"]).unwrap();
+        let oid2 = super::run_git(&main_dir, &["rev-parse", "HEAD"]).unwrap();
+
+        super::run_git(&main_dir, &["checkout", "main"]).unwrap();
+        std::fs::write(main_dir.join("f.txt"), "main\n").unwrap();
+        super::stage_all(&main_dir).unwrap();
+        super::run_git(&main_dir, &["commit", "-m", "main f"]).unwrap();
+
+        assert!(super::cherry_pick_commits(&main_dir, &[oid1, oid2]).is_err());
+        assert!(main_dir.join("g.txt").exists(), "首个提交已先被部分应用");
+
+        let reader = crate::git::reader::GitReader::open(&main_dir).unwrap();
+        assert_eq!(
+            reader.operation_state(),
+            crate::git::types::RepoOperationState::CherryPicking
+        );
+        let status = reader.load_working_tree_status().unwrap();
+        assert!(status.conflicted.iter().any(|f| f.path == "f.txt"));
+        drop(reader);
+
+        super::cherry_pick_abort(&main_dir).unwrap();
+        assert!(!main_dir.join("g.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_worktree_boundary_normalize_unc_and_root_paths() {
+        assert_eq!(
+            super::normalize_worktree_path(r"\\?\UNC\Server\Share\dir\"),
+            r"\\Server\Share\dir"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                super::normalize_worktree_path(r"\\?\C:\Code\Tine\"),
+                r"C:\Code\Tine"
+            );
+            assert_eq!(super::normalize_worktree_path(r"C:\"), r"C:\");
+            assert!(super::same_repo_path(
+                std::path::Path::new(r"c:\Code\Tine\"),
+                std::path::Path::new("C:/Code/Tine")
+            ));
+        }
+    }
+
+    #[test]
+    fn test_worktree_boundary_add_invalid_mode_has_no_fs_side_effect() {
+        let base = std::env::temp_dir().join(format!(
+            "tine_wt_invalid_mode_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("new-parent").join("wt");
+
+        let res = super::worktree_add(&base, &target, None, None, None, false);
+
+        assert!(res.is_err(), "缺少分支/分离模式参数时必须报错");
+        assert!(
+            !base.exists(),
+            "参数校验失败时不应在磁盘创建父目录：{}",
+            base.display()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

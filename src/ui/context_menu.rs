@@ -22,6 +22,7 @@ use crate::ui::push_dialog::PushDialogState;
 use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
 use crate::ui::remote_dialog::RemoteDialogState;
 use crate::ui::stash_view::StashDialogState;
+use crate::ui::worktree_dialog::{WorktreeCreateMode, WorktreeDialogState};
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuKind {
@@ -114,6 +115,31 @@ pub enum ContextMenuKind {
         repo_path: PathBuf,
         total_count: usize,
     },
+    WorkingTreeMultiSelection {
+        position: Point<Pixels>,
+        unstaged_items: Vec<(String, bool)>,
+        staged_paths: Vec<String>,
+        all_paths: Vec<String>,
+    },
+    MultiCommits {
+        position: Point<Pixels>,
+        oids: Vec<String>,
+        short_oids: Vec<String>,
+        summaries: Vec<String>,
+    },
+    WorktreesHeader {
+        position: Point<Pixels>,
+        has_prunable: bool,
+    },
+    WorktreeItem {
+        position: Point<Pixels>,
+        path: String,
+        name: String,
+        is_main: bool,
+        is_current: bool,
+        is_locked: bool,
+        is_prunable: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +160,10 @@ pub enum InputModalKind {
         name: String,
     },
     AddSubmodule,
+    LockWorktree {
+        path: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +234,11 @@ pub enum ConfirmModalKind {
         short_oid: String,
         branch_label: String,
     },
+    RemoveWorktree {
+        path: String,
+        name: String,
+        force: bool,
+    },
 }
 
 /// 统一管理全局右键菜单、轻量级输入弹窗、二次确认弹窗及 Fetch/Pull/Push/Rebase 弹窗
@@ -220,6 +255,7 @@ pub struct UiOverlayState {
     pub merge_editor: Option<MergeEditorState>,
     pub remote: Option<RemoteDialogState>,
     pub clone_dialog: Option<CloneDialogState>,
+    pub worktree_dialog: Option<WorktreeDialogState>,
     pub command_palette: Option<CommandPaletteState>,
     pub branch_switcher: Option<BranchSwitcherState>,
     pub show_settings: bool,
@@ -245,6 +281,7 @@ impl UiOverlayState {
             || self.merge_editor.is_some()
             || self.remote.is_some()
             || self.clone_dialog.is_some()
+            || self.worktree_dialog.is_some()
             || self.command_palette.is_some()
             || self.branch_switcher.is_some()
             || self.show_settings
@@ -263,8 +300,26 @@ impl UiOverlayState {
             || self.merge_editor.is_some()
             || self.remote.is_some()
             || self.clone_dialog.is_some()
+            || self.worktree_dialog.is_some()
             || self.show_settings
             || self.show_shortcuts
+    }
+
+    /// 快捷键是否允许打开/切换命令面板或分支切换弹窗（其它模态弹窗打开时禁止顶掉）
+    pub fn can_open_overlay_from_shortcut(&self) -> bool {
+        !self.has_any_open()
+            || self.command_palette.is_some()
+            || self.branch_switcher.is_some()
+    }
+
+    /// 快捷键是否允许打开或关闭快捷键说明弹窗（避免叠加到业务模态弹窗上）
+    pub fn can_toggle_shortcuts(&self) -> bool {
+        !self.has_any_open() || self.show_shortcuts
+    }
+
+    /// 是否允许接收窗口外部拖放打开仓库（弹窗打开期间禁止切换底层活动仓库）
+    pub fn can_accept_external_drop(&self) -> bool {
+        !self.has_any_open()
     }
 
     pub fn open_menu(&mut self, menu: ContextMenuKind, cx: &mut Context<Self>) {
@@ -500,7 +555,7 @@ impl UiOverlayState {
             self.shortcuts_query.clear();
             self.shortcuts_needs_focus = false;
             self.shortcuts_needs_blur = true;
-        } else {
+        } else if self.can_toggle_shortcuts() {
             self.menu = None;
             self.show_shortcuts = true;
             self.shortcuts_query.clear();
@@ -548,6 +603,45 @@ impl UiOverlayState {
     pub fn close_clone_dialog(&mut self, cx: &mut Context<Self>) {
         if self.clone_dialog.is_some() {
             self.clone_dialog = None;
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_worktree_dialog(
+        &mut self,
+        state: WorktreeDialogState,
+        initial_base: &str,
+        branch_input: &Entity<InputState>,
+        base_input: &Entity<InputState>,
+        folder_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = state.mode;
+        self.close_all(cx);
+        self.worktree_dialog = Some(state);
+        branch_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            if mode == WorktreeCreateMode::NewBranch {
+                inp.focus_handle(cx).focus(window, cx);
+            }
+        });
+        base_input.update(cx, |inp, cx| {
+            inp.set_value(initial_base.to_string(), window, cx);
+            if mode == WorktreeCreateMode::Detached {
+                inp.focus_handle(cx).focus(window, cx);
+            }
+        });
+        folder_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_worktree_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.worktree_dialog.is_some() {
+            self.worktree_dialog = None;
             cx.notify();
         }
     }
@@ -642,6 +736,7 @@ impl UiOverlayState {
             self.merge_editor = None;
             self.remote = None;
             self.clone_dialog = None;
+            self.worktree_dialog = None;
             self.command_palette = None;
             self.branch_switcher = None;
             self.show_settings = false;
@@ -719,7 +814,7 @@ pub fn request_checkout_commit(
 }
 
 fn menu_divider(theme: &gpui_kit::component::theme::Theme) -> impl IntoElement {
-    div().w_full().h(px(1.0)).my(px(4.0)).bg(theme.border)
+    div().w_full().h(px(1.0)).my(px(2.5)).bg(theme.border)
 }
 
 fn menu_item(
@@ -742,13 +837,13 @@ fn menu_item(
     h_flex()
         .id(id)
         .w_full()
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(5.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
         .items_center()
         .justify_between()
-        .gap(px(16.0))
-        .text_size(px(13.0))
+        .gap(px(10.0))
+        .text_size(px(12.0))
         .text_color(fg)
         .when(!disabled, |el| {
             el.cursor_pointer()
@@ -759,7 +854,7 @@ fn menu_item(
         .when_some(shortcut, |el, sc| {
             el.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(10.5))
                     .text_color(theme.muted_foreground)
                     .child(sc),
             )
@@ -810,11 +905,15 @@ pub fn render_context_menu_overlay(
     stash_msg_input: &Entity<InputState>,
     remote_name_input: &Entity<InputState>,
     remote_url_input: &Entity<InputState>,
+    worktree_branch_input: &Entity<InputState>,
+    worktree_base_input: &Entity<InputState>,
+    worktree_folder_input: &Entity<InputState>,
     viewport: Size<Pixels>,
     cx: &App,
 ) -> Option<AnyElement> {
     let menu = overlay.read(cx).menu.clone()?;
     let theme = cx.theme();
+    let is_busy = repo.read(cx).is_busy;
     let overlay_bg = overlay.clone();
 
     let (pos, items): (Point<Pixels>, Vec<AnyElement>) = match menu {
@@ -3482,11 +3581,610 @@ pub fn render_context_menu_overlay(
 
             (position, list)
         }
+        ContextMenuKind::WorkingTreeMultiSelection {
+            position,
+            unstaged_items,
+            staged_paths,
+            all_paths,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let total = unstaged_items.len() + staged_paths.len();
+
+            if !unstaged_items.is_empty() {
+                let cnt = unstaged_items.len();
+                let paths: Vec<String> = unstaged_items.iter().map(|(p, _)| p.clone()).collect();
+                let o = overlay.clone();
+                let r = repo.clone();
+                list.push(
+                    menu_item(
+                        "ctx-wt-multi-stage",
+                        format!("暂存选中的 {cnt} 个未暂存文件"),
+                        None,
+                        is_busy,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            let lbl = format!("批量暂存 {cnt} 个文件");
+                            r.update(cx, |s, cx| s.run_stage_paths(paths.clone(), lbl, cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !staged_paths.is_empty() {
+                let cnt = staged_paths.len();
+                let paths = staged_paths.clone();
+                let o = overlay.clone();
+                let r = repo.clone();
+                list.push(
+                    menu_item(
+                        "ctx-wt-multi-unstage",
+                        format!("取消暂存选中的 {cnt} 个已暂存文件"),
+                        None,
+                        is_busy,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            let lbl = format!("批量取消暂存 {cnt} 个文件");
+                            r.update(cx, |s, cx| s.run_unstage_paths(paths.clone(), lbl, cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !all_paths.is_empty() {
+                let cnt = all_paths.len();
+                let paths = all_paths.clone();
+                let o = overlay.clone();
+                let r = repo.clone();
+                list.push(
+                    menu_item(
+                        "ctx-wt-multi-stash",
+                        format!("储藏选中的 {cnt} 个文件"),
+                        None,
+                        is_busy,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            let lbl = format!("储藏选中的 {cnt} 个文件");
+                            r.update(cx, |s, cx| s.run_stash_paths(paths.clone(), lbl, cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !unstaged_items.is_empty() {
+                let cnt = unstaged_items.len();
+                let items = unstaged_items.clone();
+                let o = overlay.clone();
+                list.push(menu_divider(theme).into_any_element());
+                list.push(
+                    menu_item(
+                        "ctx-wt-multi-discard",
+                        format!("丢弃选中的 {cnt} 个未暂存文件…"),
+                        None,
+                        is_busy,
+                        true,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| {
+                                s.open_confirm(
+                                    ConfirmModalKind::DiscardPaths {
+                                        label: format!("选中的 {cnt} 个文件"),
+                                        items: items.clone(),
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !all_paths.is_empty() {
+                let joined = all_paths.join("\n");
+                let cnt = all_paths.len();
+                let o = overlay.clone();
+                let r = repo.clone();
+                list.push(menu_divider(theme).into_any_element());
+                list.push(
+                    menu_item(
+                        "ctx-wt-multi-copy-paths",
+                        format!("复制选中的 {cnt} 个文件路径"),
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o.update(cx, |s, cx| s.close_menu(cx));
+                            cx.write_to_clipboard(ClipboardItem::new_string(joined.clone()));
+                            r.update(cx, |s, cx| {
+                                s.show_feedback(
+                                    StatusBannerKind::Success,
+                                    format!("✓ 已复制 {cnt} 个文件路径"),
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            let o_clr = overlay.clone();
+            let r_clr = repo.clone();
+            list.push(
+                menu_item(
+                    "ctx-wt-multi-clear",
+                    format!("取消多选（当前已选 {total} 项）"),
+                    Some("Esc"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_clr.update(cx, |s, cx| s.close_menu(cx));
+                        r_clr.update(cx, |s, cx| s.clear_wt_multi_selection(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::MultiCommits {
+            position,
+            oids,
+            short_oids,
+            summaries,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let count = oids.len();
+            let mut oldest_first = oids.clone();
+            oldest_first.reverse();
+
+            if count == 2 {
+                let o_cmp = overlay.clone();
+                let r_cmp = repo.clone();
+                list.push(
+                    menu_item(
+                        "ctx-mc-compare",
+                        "对比这 2 个提交的差异",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_cmp.update(cx, |s, cx| s.close_menu(cx));
+                            r_cmp.update(cx, |s, cx| s.compare_selected_two_commits(cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+                list.push(menu_divider(theme).into_any_element());
+            }
+
+            let o_cp = overlay.clone();
+            let r_cp = repo.clone();
+            let oids_cp = oldest_first;
+            list.push(
+                menu_item(
+                    "ctx-mc-cherry-pick",
+                    format!("批量 Cherry-pick（{count} 个提交，按从旧到新）"),
+                    None,
+                    is_busy,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp.update(cx, |s, cx| s.close_menu(cx));
+                        r_cp.update(cx, |s, cx| s.run_cherry_pick_commits(oids_cp.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let o_rv = overlay.clone();
+            let r_rv = repo.clone();
+            let oids_rv = oids.clone();
+            list.push(
+                menu_item(
+                    "ctx-mc-revert",
+                    format!("批量 Revert 撤销（{count} 个提交，按从新到旧）"),
+                    None,
+                    is_busy,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_rv.update(cx, |s, cx| s.close_menu(cx));
+                        r_rv.update(cx, |s, cx| s.run_revert_commits(oids_rv.clone(), cx));
+                    },
+                )
+                .into_any_element(),
+            );
+
+            list.push(menu_divider(theme).into_any_element());
+
+            let o_sha = overlay.clone();
+            let r_sha = repo.clone();
+            let sha_text = short_oids.join("\n");
+            list.push(
+                menu_item(
+                    "ctx-mc-copy-shas",
+                    format!("复制 {count} 个提交短 SHA"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_sha.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(sha_text.clone()));
+                        r_sha.update(cx, |s, cx| {
+                            s.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制 {count} 个提交 SHA"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let o_sum = overlay.clone();
+            let r_sum = repo.clone();
+            let sum_text = short_oids
+                .iter()
+                .zip(summaries.iter())
+                .map(|(s, t)| format!("{s} {t}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            list.push(
+                menu_item(
+                    "ctx-mc-copy-summaries",
+                    format!("复制 {count} 个提交摘要"),
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_sum.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(sum_text.clone()));
+                        r_sum.update(cx, |s, cx| {
+                            s.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("✓ 已复制 {count} 个提交摘要"),
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            let o_clr = overlay.clone();
+            let r_clr = repo.clone();
+            list.push(
+                menu_item(
+                    "ctx-mc-clear",
+                    "取消多选",
+                    Some("Esc"),
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_clr.update(cx, |s, cx| s.close_menu(cx));
+                        r_clr.update(cx, |s, cx| s.clear_commit_multi_selection(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::WorktreesHeader {
+            position,
+            has_prunable,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            let o_add = overlay.clone();
+            let r_add = repo.clone();
+            let br_inp = worktree_branch_input.clone();
+            let base_inp = worktree_base_input.clone();
+            let folder_inp = worktree_folder_input.clone();
+            list.push(
+                menu_item(
+                    "ctx-wt-hdr-add",
+                    "添加工作树（Worktree）…",
+                    None,
+                    is_busy,
+                    false,
+                    theme,
+                    move |_, window, cx| {
+                        let wt_state = WorktreeDialogState::from_repo(
+                            r_add.read(cx),
+                            WorktreeCreateMode::NewBranch,
+                        );
+                        o_add.update(cx, |s, cx| {
+                            s.open_worktree_dialog(
+                                wt_state,
+                                "HEAD",
+                                &br_inp,
+                                &base_inp,
+                                &folder_inp,
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+            let o_prune = overlay.clone();
+            let r_prune = repo.clone();
+            list.push(
+                menu_item(
+                    "ctx-wt-hdr-prune",
+                    if has_prunable {
+                        "清理失效工作树（发现缺失项）"
+                    } else {
+                        "清理失效工作树（Prune）"
+                    },
+                    None,
+                    is_busy,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_prune.update(cx, |s, cx| s.close_menu(cx));
+                        r_prune.update(cx, |s, cx| s.run_worktree_prune(cx));
+                    },
+                )
+                .into_any_element(),
+            );
+            (position, list)
+        }
+        ContextMenuKind::WorktreeItem {
+            position,
+            path,
+            name,
+            is_main,
+            is_current,
+            is_locked,
+            is_prunable,
+        } => {
+            let mut list: Vec<AnyElement> = Vec::new();
+            if !is_current && !is_prunable {
+                let o_open = overlay.clone();
+                let app_open = app_state.clone();
+                let open_path = PathBuf::from(&path);
+                list.push(
+                    menu_item(
+                        "ctx-wt-open-tab",
+                        "在新标签页中打开",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_open.update(cx, |s, cx| s.close_menu(cx));
+                            app_open.update(cx, |a, cx| {
+                                let _ = a.open_repo(open_path.clone(), cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            if !is_prunable {
+                let o_exp = overlay.clone();
+                let r_exp = repo.clone();
+                let exp_path = PathBuf::from(&path);
+                list.push(
+                    menu_item(
+                        "ctx-wt-open-explorer",
+                        "在资源管理器中显示",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_exp.update(cx, |s, cx| s.close_menu(cx));
+                            match open_dir_in_explorer(&exp_path, false) {
+                                Ok(msg) => r_exp.update(cx, |s, cx| {
+                                    s.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx);
+                                }),
+                                Err(err) => r_exp.update(cx, |s, cx| {
+                                    s.show_feedback(StatusBannerKind::Error, format!("{err}"), cx);
+                                }),
+                            }
+                        },
+                    )
+                    .into_any_element(),
+                );
+                let o_term = overlay.clone();
+                let r_term = repo.clone();
+                let term_path = PathBuf::from(&path);
+                list.push(
+                    menu_item(
+                        "ctx-wt-open-terminal",
+                        "在终端中打开",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_term.update(cx, |s, cx| s.close_menu(cx));
+                            match crate::git::cli::open_in_terminal(&term_path) {
+                                Ok(msg) => r_term.update(cx, |s, cx| {
+                                    s.show_feedback(StatusBannerKind::Success, format!("✓ {msg}"), cx);
+                                }),
+                                Err(err) => r_term.update(cx, |s, cx| {
+                                    s.show_feedback(StatusBannerKind::Error, format!("{err}"), cx);
+                                }),
+                            }
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            let o_cp = overlay.clone();
+            let r_cp = repo.clone();
+            let path_copy = path.clone();
+            list.push(
+                menu_item(
+                    "ctx-wt-copy-path",
+                    "复制工作树路径",
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_cp.update(cx, |s, cx| s.close_menu(cx));
+                        cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                        r_cp.update(cx, |s, cx| {
+                            s.show_feedback(StatusBannerKind::Success, "✓ 已复制工作树路径", cx);
+                        });
+                    },
+                )
+                .into_any_element(),
+            );
+
+            if !is_main {
+                list.push(menu_divider(theme).into_any_element());
+                if is_locked {
+                    let o_ul = overlay.clone();
+                    let r_ul = repo.clone();
+                    let p_ul = path.clone();
+                    let n_ul = name.clone();
+                    list.push(
+                        menu_item(
+                            "ctx-wt-unlock",
+                            "解锁工作树",
+                            None,
+                            is_busy,
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                o_ul.update(cx, |s, cx| s.close_menu(cx));
+                                r_ul.update(cx, |s, cx| {
+                                    s.run_worktree_unlock(p_ul.clone(), n_ul.clone(), cx);
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                } else {
+                    let o_lk = overlay.clone();
+                    let inp_lk = modal_input.clone();
+                    let p_lk = path.clone();
+                    let n_lk = name.clone();
+                    list.push(
+                        menu_item(
+                            "ctx-wt-lock",
+                            "锁定工作树…",
+                            None,
+                            is_busy,
+                            false,
+                            theme,
+                            move |_, window, cx| {
+                                o_lk.update(cx, |s, cx| {
+                                    s.open_modal(
+                                        InputModalKind::LockWorktree {
+                                            path: p_lk.clone(),
+                                            name: n_lk.clone(),
+                                        },
+                                        "",
+                                        &inp_lk,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
+
+                if !is_current {
+                    let o_rm = overlay.clone();
+                    let p_rm = path.clone();
+                    let n_rm = name.clone();
+                    list.push(
+                        menu_item(
+                            "ctx-wt-remove",
+                            "移除工作树…",
+                            None,
+                            is_busy || is_locked,
+                            true,
+                            theme,
+                            move |_, _, cx| {
+                                o_rm.update(cx, |s, cx| {
+                                    s.open_confirm(
+                                        ConfirmModalKind::RemoveWorktree {
+                                            path: p_rm.clone(),
+                                            name: n_rm.clone(),
+                                            force: false,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                    let o_rmf = overlay.clone();
+                    let p_rmf = path.clone();
+                    let n_rmf = name.clone();
+                    list.push(
+                        menu_item(
+                            "ctx-wt-remove-force",
+                            "强制移除工作树（忽略未提交更改）…",
+                            None,
+                            is_busy || is_locked,
+                            true,
+                            theme,
+                            move |_, _, cx| {
+                                o_rmf.update(cx, |s, cx| {
+                                    s.open_confirm(
+                                        ConfirmModalKind::RemoveWorktree {
+                                            path: p_rmf.clone(),
+                                            name: n_rmf.clone(),
+                                            force: true,
+                                        },
+                                        cx,
+                                    );
+                                });
+                            },
+                        )
+                        .into_any_element(),
+                    );
+                }
+            }
+            if is_prunable {
+                list.push(menu_divider(theme).into_any_element());
+                let o_pr = overlay.clone();
+                let r_pr = repo.clone();
+                list.push(
+                    menu_item(
+                        "ctx-wt-prune-item",
+                        "清理失效工作树（Prune）",
+                        None,
+                        false,
+                        false,
+                        theme,
+                        move |_, _, cx| {
+                            o_pr.update(cx, |s, cx| s.close_menu(cx));
+                            r_pr.update(cx, |s, cx| s.run_worktree_prune(cx));
+                        },
+                    )
+                    .into_any_element(),
+                );
+            }
+            (position, list)
+        }
     };
 
     // 按窗口实际视口尺寸夹紧坐标，避免右键靠近右侧/底部边缘时菜单被裁切
-    let est_w = px(270.0);
-    let est_h = px((items.len() as f32) * 29.0 + 18.0);
+    let est_w = px(280.0);
+    let est_h = px((items.len() as f32) * 24.0 + 48.0);
     let max_left = (viewport.width - est_w - px(8.0)).max(px(8.0));
     let max_top = (viewport.height - est_h - px(8.0)).max(px(8.0));
     let menu_left = (pos.x - px(4.0)).clamp(px(8.0), max_left);
@@ -3512,9 +4210,9 @@ pub fn render_context_menu_overlay(
                     .absolute()
                     .left(menu_left)
                     .top(menu_top)
-                    .min_w(px(240.0))
-                    .p(px(5.0))
-                    .rounded(px(8.0))
+                    .min_w(px(188.0))
+                    .p(px(3.0))
+                    .rounded(px(6.0))
                     .bg(theme.popover)
                     .border_1()
                     .border_color(theme.border)
@@ -3539,7 +4237,7 @@ pub fn submit_input_modal(
         return;
     };
     let value = modal_input.read(cx).value().trim().to_string();
-    if value.is_empty() {
+    if value.is_empty() && !matches!(modal, InputModalKind::LockWorktree { .. }) {
         repo.update(cx, |r, cx| {
             r.show_feedback(StatusBannerKind::Error, "输入内容不能为空", cx);
         });
@@ -3568,6 +4266,10 @@ pub fn submit_input_modal(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             repo.update(cx, |r, cx| r.run_submodule_add(url, sub_path, cx));
+        }
+        InputModalKind::LockWorktree { path, name } => {
+            let reason = if value.is_empty() { None } else { Some(value) };
+            repo.update(cx, |r, cx| r.run_worktree_lock(path, name, reason, cx));
         }
     }
 }
@@ -3601,6 +4303,11 @@ pub fn render_input_modal_overlay(
             "添加子模块 (Submodule)",
             "输入「仓库地址 [本地路径]」（空格分隔，路径可省略）".to_string(),
             "添加子模块",
+        ),
+        InputModalKind::LockWorktree { name, .. } => (
+            "锁定工作树",
+            format!("锁定工作树「{name}」防止被误删或清理（锁定原因可选，留空直接确认）："),
+            "确认锁定",
         ),
     };
 
@@ -3686,10 +4393,12 @@ pub fn render_input_modal_overlay(
 /// 渲染危险操作二次确认弹窗（丢弃工作区更改 / 删除分支 / 删除标签 / 重置分支）
 pub fn render_confirm_modal_overlay(
     overlay: &Entity<UiOverlayState>,
+    app_state: &Entity<AppState>,
     repo: &Entity<RepoState>,
     cx: &App,
 ) -> Option<AnyElement> {
     let confirm = overlay.read(cx).confirm.clone()?;
+    let app_ok = app_state.clone();
     let theme = cx.theme();
 
     let (title, message, confirm_label) = match &confirm {
@@ -3798,6 +4507,21 @@ pub fn render_confirm_modal_overlay(
             format!("将分支「{branch_label}」重置（Mixed）到提交 {short_oid}，当前之后的提交将变为工作区未暂存更改。"),
             "确认重置",
         ),
+        ConfirmModalKind::RemoveWorktree { name, path, force } => {
+            if *force {
+                (
+                    "确认强制移除工作树",
+                    format!("强制移除工作树「{name}」（{path}）？该目录下所有未提交更改将被直接丢弃，无法恢复。"),
+                    "强制移除",
+                )
+            } else {
+                (
+                    "确认移除工作树",
+                    format!("确定移除工作树「{name}」（{path}）吗？（关联分支本身不会被删除）"),
+                    "确认移除",
+                )
+            }
+        }
     };
 
     let overlay_bg = overlay.clone();
@@ -4033,6 +4757,20 @@ pub fn render_confirm_modal_overlay(
                                                     r.run_reset_to_commit(o, "mixed", cx)
                                                 });
                                             }
+                                            ConfirmModalKind::RemoveWorktree { path, name, force } => {
+                                                let p = path.clone();
+                                                let n = name.clone();
+                                                let f = *force;
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_worktree_remove(
+                                                        p,
+                                                        n,
+                                                        f,
+                                                        app_ok.downgrade(),
+                                                        cx,
+                                                    )
+                                                });
+                                            }
                                         }
                                     }),
                             )
@@ -4044,8 +4782,52 @@ pub fn render_confirm_modal_overlay(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_branch_upstream_ref;
+    use super::{CommandPaletteState, UiOverlayState, resolve_branch_upstream_ref};
     use crate::git::types::BranchInfo;
+    use crate::ui::worktree_dialog::{WorktreeCreateMode, WorktreeDialogState};
+
+    fn sample_worktree_dialog(is_creating: bool) -> WorktreeDialogState {
+        WorktreeDialogState {
+            mode: WorktreeCreateMode::NewBranch,
+            dest_parent: None,
+            repo_name: "Tine".to_string(),
+            available_branches: Vec::new(),
+            selected_existing_branch: None,
+            open_after_create: true,
+            is_creating,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn test_overlay_shortcut_guards_prevent_stacking_over_worktree_dialog() {
+        let mut overlay = UiOverlayState::default();
+        assert!(overlay.can_open_overlay_from_shortcut());
+        assert!(overlay.can_toggle_shortcuts());
+        assert!(overlay.can_accept_external_drop());
+
+        for is_creating in [false, true] {
+            overlay.worktree_dialog = Some(sample_worktree_dialog(is_creating));
+            assert!(!overlay.can_open_overlay_from_shortcut());
+            assert!(!overlay.can_toggle_shortcuts());
+            assert!(!overlay.can_accept_external_drop());
+        }
+
+        overlay.worktree_dialog = None;
+        overlay.show_settings = true;
+        assert!(!overlay.can_open_overlay_from_shortcut());
+        assert!(!overlay.can_toggle_shortcuts());
+
+        overlay.show_settings = false;
+        overlay.show_shortcuts = true;
+        assert!(!overlay.can_open_overlay_from_shortcut());
+        assert!(overlay.can_toggle_shortcuts());
+
+        overlay.show_shortcuts = false;
+        overlay.command_palette = Some(CommandPaletteState::default());
+        assert!(overlay.can_open_overlay_from_shortcut());
+        assert!(!overlay.can_toggle_shortcuts());
+    }
 
     fn local_branch(name: &str, upstream: Option<&str>) -> BranchInfo {
         BranchInfo {

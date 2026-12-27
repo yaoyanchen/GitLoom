@@ -34,6 +34,7 @@ pub enum PaletteAction {
     SwitchBranch,
     NewBranch,
     NewTag,
+    PruneWorktrees,
     RefreshRepo,
     ViewHistory,
     ViewChanges,
@@ -74,6 +75,7 @@ impl PaletteAction {
             Self::SwitchBranch => "switch_branch".to_string(),
             Self::NewBranch => "new_branch".to_string(),
             Self::NewTag => "new_tag".to_string(),
+            Self::PruneWorktrees => "prune_worktrees".to_string(),
             Self::RefreshRepo => "refresh_repo".to_string(),
             Self::ViewHistory => "view_history".to_string(),
             Self::ViewChanges => "view_changes".to_string(),
@@ -352,6 +354,13 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 action: PaletteAction::OpenRemoteInBrowser(url),
             });
         }
+        items.push(PaletteItem {
+            title: "清理无效工作树记录 (git worktree prune)".to_string(),
+            category: "Git",
+            keywords: "worktree prune 清理 工作树 无效".to_string(),
+            shortcut: None,
+            action: PaletteAction::PruneWorktrees,
+        });
     }
 
     items.extend([
@@ -668,6 +677,11 @@ pub fn execute_palette_action(
         PaletteAction::OpenExplorer => {
             if let Some(repo) = active_repo {
                 repo.update(cx, |r, cx| r.run_reveal_in_explorer(String::new(), cx));
+            }
+        }
+        PaletteAction::PruneWorktrees => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| r.run_worktree_prune(cx));
             }
         }
         PaletteAction::OpenRepo => {

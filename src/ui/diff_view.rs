@@ -126,27 +126,31 @@ fn render_details_tab(
     let repo_for_copy = repo.clone();
     let repo_for_copy_msg = repo.clone();
 
-    v_flex()
+    div()
         .id("commit-detail-scroll")
         .size_full()
         .overflow_y_scrollbar()
-        .p(px(16.0))
-        .gap(px(16.0))
         .child(
+            v_flex()
+                .w_full()
+                .p(px(12.0))
+                .gap(px(10.0))
+                .child(
             // 顶部元信息卡片（头像 + AUTHOR / REFS / SHA / PARENTS + 右侧时间）
             h_flex()
                 .w_full()
-                .gap(px(14.0))
+                .flex_none()
+                .gap(px(12.0))
                 .items_start()
-                .pb(px(14.0))
+                .pb(px(10.0))
                 .border_b_1()
                 .border_color(theme.border)
-                .child(render_author_avatar(&detail.author, &detail.email, 42.0))
+                .child(render_author_avatar(&detail.author, &detail.email, 36.0))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(5.0))
+                        .gap(px(3.0))
                         .child(
                             h_flex()
                                 .w_full()
@@ -338,7 +342,8 @@ fn render_details_tab(
         .child(
             // 完整提交信息（标题加粗 + 一键复制提交信息 + 多行正文）
             v_flex()
-                .gap(px(6.0))
+                .flex_none()
+                .gap(px(5.0))
                 .child(
                     h_flex()
                         .w_full()
@@ -349,7 +354,7 @@ fn render_details_tab(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(15.0))
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .child(title),
@@ -376,7 +381,9 @@ fn render_details_tab(
                 .when(!body.is_empty(), |col| {
                     col.child(
                         div()
-                            .text_size(px(13.5))
+                            .w_full()
+                            .text_size(px(12.5))
+                            .line_height(px(19.0))
                             .text_color(theme.muted_foreground)
                             .child(body),
                     )
@@ -385,7 +392,8 @@ fn render_details_tab(
         .child(
             // 变更文件列表（点击直接跳转到「文件变更」标签并打开对应 Diff）
             v_flex()
-                .gap(px(4.0))
+                .flex_none()
+                .gap(px(2.0))
                 .pt(px(8.0))
                 .border_t_1()
                 .border_color(theme.border)
@@ -482,6 +490,7 @@ fn render_details_tab(
                                 .child(div().text_color(rgb(0xEF4444)).child(format!("-{}", f.deletions))),
                         )
                 })),
+        )
         )
         .into_any_element()
 }
@@ -2469,7 +2478,7 @@ pub fn render_diff_view(
                     ))
                 }),
         )
-        .child(div().flex_1().w_full().min_h_0().child(match &detail {
+        .child(v_flex().flex_1().w_full().min_h_0().overflow_hidden().child(match &detail {
             None => v_flex()
                 .size_full()
                 .items_center()

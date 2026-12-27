@@ -10,15 +10,19 @@ use crate::git::patch::{PatchMode, build_hunk_patch, build_lines_patch};
 use crate::git::reader::GitReader;
 use crate::git::types::{
     BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget,
-    DateRangeFilter, DiffFile, DiffLoadOptions, DiffViewMode, FileHistoryEntry,
+    DateRangeFilter, DiffFile, DiffLoadOptions, DiffViewMode, FileChangeKind, FileHistoryEntry,
     FileInspectorMode, FilePreviewContent, ImageDiffMode, MainViewMode, ReflogEntryInfo,
     RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeStatus,
+    WorktreeInfo,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
+use crate::state::app_state::AppState;
 use crate::ui::avatar::prefetch_avatars;
 
 const MAX_COMMITS_LIMIT: usize = 20_000;
+
+type GitActionSuccessCallback = Box<dyn FnOnce(&mut RepoState, &mut Context<RepoState>) + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BranchScope {
@@ -64,6 +68,7 @@ struct RepoSnapshot {
     remote_urls: BTreeMap<String, String>,
     stashes: Vec<StashEntry>,
     submodules: Vec<SubmoduleInfo>,
+    worktrees: Vec<WorktreeInfo>,
     commits: Vec<CommitSummary>,
     graph_rows: Vec<GraphRow>,
     head_oid: Option<String>,
@@ -118,6 +123,7 @@ pub struct RepoState {
     pub remote_urls: BTreeMap<String, String>,
     pub stashes: Vec<StashEntry>,
     pub submodules: Vec<SubmoduleInfo>,
+    pub worktrees: Vec<WorktreeInfo>,
     pub commits: Vec<CommitSummary>,
     pub graph_rows: Vec<GraphRow>,
     pub head_oid: Option<String>,
@@ -129,6 +135,10 @@ pub struct RepoState {
     pub collapsed_groups: HashSet<String>,
     pub filtered_indices: Vec<usize>,
     pub selected_commit: Option<String>,
+    /// 提交历史列表多选集合（OID）
+    pub selected_commits: HashSet<String>,
+    /// 提交历史 Shift 区间选择的锚点 OID
+    pub commit_selection_anchor: Option<String>,
     pub selected_diff: Option<CommitDetail>,
     pub selected_file_index: usize,
     /// 提交文件树按目录缓存：key 为目录相对路径（`""` 表示根目录）
@@ -148,6 +158,10 @@ pub struct RepoState {
     pub is_loading_stash: bool,
     pub working_tree: WorkingTreeStatus,
     pub selected_wt_file: Option<(String, bool)>,
+    /// 本地更改列表多选集合，元素为 `(相对路径, 是否在暂存区)`
+    pub selected_wt_files: HashSet<(String, bool)>,
+    /// 本地更改列表 Shift 区间选择锚点
+    pub wt_selection_anchor: Option<(String, bool)>,
     pub selected_wt_diff: Option<DiffFile>,
     /// 本地更改 Diff 中按行选中的集合，元素为 `(hunk_idx, line_idx)`
     pub selected_diff_lines: HashSet<(usize, usize)>,
@@ -265,6 +279,7 @@ impl RepoState {
             remote_urls: BTreeMap::new(),
             stashes: Vec::new(),
             submodules: Vec::new(),
+            worktrees: Vec::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
             head_oid: None,
@@ -276,6 +291,8 @@ impl RepoState {
             collapsed_groups: HashSet::new(),
             filtered_indices: Vec::new(),
             selected_commit: None,
+            selected_commits: HashSet::new(),
+            commit_selection_anchor: None,
             selected_diff: None,
             selected_file_index: 0,
             commit_tree_children: BTreeMap::new(),
@@ -292,6 +309,8 @@ impl RepoState {
             is_loading_stash: false,
             working_tree: WorkingTreeStatus::default(),
             selected_wt_file: None,
+            selected_wt_files: HashSet::new(),
+            wt_selection_anchor: None,
             selected_wt_diff: None,
             selected_diff_lines: HashSet::new(),
             diff_drag_anchor: None,
@@ -512,6 +531,7 @@ impl RepoState {
                     let remote_urls = reader.load_remote_urls().unwrap_or_default();
                     let stashes = reader.load_stashes().unwrap_or_default();
                     let submodules = reader.load_submodules().unwrap_or_default();
+                    let worktrees = cli::list_worktrees(&path).unwrap_or_default();
                     let branch_ref = match scope {
                         BranchScope::AllBranches => None,
                         BranchScope::CurrentBranch => Some("HEAD"),
@@ -536,6 +556,7 @@ impl RepoState {
                         &branches,
                         &working_tree,
                         repo_operation,
+                        &worktrees,
                     ));
                     Ok((
                         RepoSnapshot {
@@ -545,6 +566,7 @@ impl RepoState {
                             remote_urls,
                             stashes,
                             submodules,
+                            worktrees,
                             commits,
                             graph_rows,
                             head_oid,
@@ -567,6 +589,7 @@ impl RepoState {
                         state.remote_urls = snapshot.remote_urls;
                         state.stashes = snapshot.stashes;
                         state.submodules = snapshot.submodules;
+                        state.worktrees = snapshot.worktrees;
                         state.commits = snapshot.commits;
                         state.graph_rows = snapshot.graph_rows;
                         state.head_oid = snapshot.head_oid;
@@ -577,6 +600,18 @@ impl RepoState {
                         state.last_repo_fingerprint = fingerprint;
                         state.last_error = None;
                         state.recompute_filtered_indices();
+                        // 清理已不存在于仓库中的多选项；批量操作再按当前可见集合收敛
+                        let valid_oids: HashSet<&str> =
+                            state.commits.iter().map(|c| c.oid.as_str()).collect();
+                        state
+                            .selected_commits
+                            .retain(|oid| valid_oids.contains(oid.as_str()));
+                        if let Some(ref anc) = state.commit_selection_anchor
+                            && !valid_oids.contains(anc.as_str())
+                        {
+                            state.commit_selection_anchor = None;
+                        }
+                        state.prune_wt_selection();
 
                         // 若本次重载源自后台自动抓取，仅在代次与分支均匹配时对比 behind 增量并提示
                         let cur_branch = state.current_branch_name().map(str::to_string);
@@ -625,7 +660,13 @@ impl RepoState {
                                         .as_ref()
                                         .is_some_and(|d| d.oid == oid);
                                 if !same_commit_loaded {
-                                    state.select_commit(oid, cx);
+                                    if state.selected_commits.is_empty()
+                                        || state.selected_commits.contains(&oid)
+                                    {
+                                        state.load_commit_detail_internal(oid, cx);
+                                    } else {
+                                        state.select_commit(oid, cx);
+                                    }
                                 }
                             } else {
                                 state.selected_commit = None;
@@ -714,8 +755,111 @@ impl RepoState {
         }));
     }
 
-    /// 选中提交并在后台线程异步加载文件变更与 Diff
+    /// 单选提交并在后台线程异步加载文件变更与 Diff（重置多选集合为当前单条）
     pub fn select_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.selected_commits.clear();
+        self.selected_commits.insert(oid.clone());
+        self.commit_selection_anchor = Some(oid.clone());
+        self.load_commit_detail_internal(oid, cx);
+    }
+
+    /// 点击提交列表项：支持普通单选、Ctrl 多选切换与 Shift 区间多选
+    pub fn click_commit(
+        &mut self,
+        oid: String,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift {
+            let anchor = self
+                .commit_selection_anchor
+                .clone()
+                .or_else(|| self.selected_commit.clone());
+            if let Some(anchor_oid) = anchor {
+                let visible_oids: Vec<String> = self
+                    .filtered_indices
+                    .iter()
+                    .filter_map(|&idx| self.commits.get(idx).map(|c| c.oid.clone()))
+                    .collect();
+                if apply_shift_range_selection(
+                    &mut self.selected_commits,
+                    &anchor_oid,
+                    &oid,
+                    &visible_oids,
+                    ctrl,
+                ) {
+                    self.load_commit_detail_internal(oid, cx);
+                    return;
+                }
+            }
+            self.select_commit(oid, cx);
+        } else if ctrl {
+            if self.selected_commits.is_empty()
+                && let Some(cur) = self.selected_commit.clone()
+            {
+                self.selected_commits.insert(cur);
+            }
+            if self.selected_commits.contains(&oid) {
+                if self.selected_commits.len() > 1 {
+                    self.selected_commits.remove(&oid);
+                    if self.selected_commit.as_deref() == Some(oid.as_str()) {
+                        let fallback = self
+                            .commits
+                            .iter()
+                            .find(|c| self.selected_commits.contains(&c.oid))
+                            .map(|c| c.oid.clone())
+                            .unwrap_or_else(|| oid.clone());
+                        self.commit_selection_anchor = Some(fallback.clone());
+                        self.load_commit_detail_internal(fallback, cx);
+                        return;
+                    }
+                }
+                cx.notify();
+            } else {
+                self.selected_commits.insert(oid.clone());
+                self.commit_selection_anchor = Some(oid.clone());
+                self.load_commit_detail_internal(oid, cx);
+            }
+        } else {
+            self.select_commit(oid, cx);
+        }
+    }
+
+    /// 退出提交列表多选，仅保留当前主选中提交
+    pub fn clear_commit_multi_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected_commits.len() <= 1 {
+            return;
+        }
+        self.selected_commits.clear();
+        if let Some(cur) = self.selected_commit.clone() {
+            self.selected_commits.insert(cur.clone());
+            self.commit_selection_anchor = Some(cur);
+        }
+        cx.notify();
+    }
+
+    /// 按当前过滤后可见列表顺序（由新到旧）返回当前可见的多选提交摘要，批量操作只作用于可见项
+    pub fn ordered_selected_commits(&self) -> Vec<&CommitSummary> {
+        ordered_selected_commits_from(&self.commits, &self.filtered_indices, &self.selected_commits)
+    }
+
+    /// 当恰好选中 2 个提交时，直接进入双提交对比视图（较旧为 Base，较新为 Head）
+    pub fn compare_selected_two_commits(&mut self, cx: &mut Context<Self>) {
+        let ordered = self.ordered_selected_commits();
+        if ordered.len() != 2 {
+            return;
+        }
+        let newer = ordered[0];
+        let older = ordered[1];
+        let base_oid = older.oid.clone();
+        let head_oid = newer.oid.clone();
+        let base_label = format!("{} ({})", older.short_oid, older.summary);
+        let head_label = format!("{} ({})", newer.short_oid, newer.summary);
+        self.open_compare(base_oid, head_oid, base_label, head_label, cx);
+    }
+
+    fn load_commit_detail_internal(&mut self, oid: String, cx: &mut Context<Self>) {
         self.selected_commit = Some(oid.clone());
         self.is_loading_diff = true;
         self.selected_file_index = 0;
@@ -823,14 +967,164 @@ impl RepoState {
         }
     }
 
-    /// 选中工作区文件并在后台加载其 Diff
+    /// 清理已不在工作区或属于冲突区的多选项（冲突文件不进入文件级批量多选）
+    fn prune_wt_selection(&mut self) {
+        let is_valid = |path: &str, staged: bool| -> bool {
+            if staged {
+                self.working_tree.staged.iter().any(|f| f.path == path)
+            } else {
+                self.working_tree.unstaged.iter().any(|f| f.path == path)
+            }
+        };
+        self.selected_wt_files
+            .retain(|(p, staged)| is_valid(p, *staged));
+        if let Some((ref p, staged)) = self.wt_selection_anchor
+            && !is_valid(p, staged)
+        {
+            self.wt_selection_anchor = None;
+        }
+    }
+
+    /// 单选工作区文件并在后台加载其 Diff（重置多选集合为当前单条；冲突文件仅单选预览不进批量集合）
     pub fn select_working_tree_file(
         &mut self,
         file_path: String,
         staged: bool,
         cx: &mut Context<Self>,
     ) {
+        let selectable = if staged {
+            self.working_tree.staged.iter().any(|f| f.path == file_path)
+        } else {
+            self.working_tree.unstaged.iter().any(|f| f.path == file_path)
+        };
+        self.selected_wt_files.clear();
+        if selectable {
+            self.selected_wt_files.insert((file_path.clone(), staged));
+            self.wt_selection_anchor = Some((file_path.clone(), staged));
+        } else {
+            self.wt_selection_anchor = None;
+        }
         self.load_working_tree_file_diff_internal(file_path, staged, false, cx);
+    }
+
+    /// 点击工作区文件：支持普通单选、Ctrl 多选切换与 Shift 区间多选（仅暂存/未暂存项参与批量多选）
+    pub fn click_working_tree_file(
+        &mut self,
+        file_path: String,
+        staged: bool,
+        ctrl: bool,
+        shift: bool,
+        visible_order: &[(String, bool)],
+        cx: &mut Context<Self>,
+    ) {
+        let mut selectable_keys: HashSet<(String, bool)> = self
+            .working_tree
+            .unstaged
+            .iter()
+            .map(|f| (f.path.clone(), false))
+            .collect();
+        selectable_keys.extend(self.working_tree.staged.iter().map(|f| (f.path.clone(), true)));
+
+        let target = (file_path.clone(), staged);
+        if !selectable_keys.contains(&target) {
+            self.select_working_tree_file(file_path, staged, cx);
+            return;
+        }
+
+        let visible_selectable: Vec<(String, bool)> = visible_order
+            .iter()
+            .filter(|item| selectable_keys.contains(*item))
+            .cloned()
+            .collect();
+
+        if shift {
+            let anchor = self
+                .wt_selection_anchor
+                .clone()
+                .or_else(|| self.selected_wt_file.clone());
+            if let Some(anc) = anchor
+                && apply_shift_range_selection(
+                    &mut self.selected_wt_files,
+                    &anc,
+                    &target,
+                    &visible_selectable,
+                    ctrl,
+                )
+            {
+                self.load_working_tree_file_diff_internal(file_path, staged, false, cx);
+                return;
+            }
+            self.select_working_tree_file(file_path, staged, cx);
+        } else if ctrl {
+            if self.selected_wt_files.is_empty()
+                && let Some(cur) = self.selected_wt_file.clone()
+                && selectable_keys.contains(&cur)
+            {
+                self.selected_wt_files.insert(cur);
+            }
+            if self.selected_wt_files.contains(&target) {
+                if self.selected_wt_files.len() > 1 {
+                    self.selected_wt_files.remove(&target);
+                    if self.selected_wt_file.as_ref() == Some(&target) {
+                        let next = visible_selectable
+                            .iter()
+                            .find(|item| self.selected_wt_files.contains(item))
+                            .cloned()
+                            .or_else(|| {
+                                let mut rest: Vec<_> =
+                                    self.selected_wt_files.iter().cloned().collect();
+                                rest.sort();
+                                rest.into_iter().next()
+                            });
+                        if let Some((next_p, next_s)) = next {
+                            self.wt_selection_anchor = Some((next_p.clone(), next_s));
+                            self.load_working_tree_file_diff_internal(next_p, next_s, false, cx);
+                            return;
+                        }
+                    }
+                }
+                cx.notify();
+            } else {
+                self.selected_wt_files.insert(target.clone());
+                self.wt_selection_anchor = Some(target);
+                self.load_working_tree_file_diff_internal(file_path, staged, false, cx);
+            }
+        } else {
+            self.select_working_tree_file(file_path, staged, cx);
+        }
+    }
+
+    /// 退出本地更改列表多选，仅保留当前主选中文件
+    pub fn clear_wt_multi_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected_wt_files.len() <= 1 {
+            return;
+        }
+        self.selected_wt_files.clear();
+        if let Some(cur) = self.selected_wt_file.clone() {
+            self.selected_wt_files.insert(cur.clone());
+            self.wt_selection_anchor = Some(cur);
+        }
+        cx.notify();
+    }
+
+    fn visible_wt_selection(&self) -> VisibleWtSelection {
+        compute_visible_wt_selection(
+            &self.selected_wt_files,
+            &self.filtered_wt_file_list(),
+            &self.working_tree.unstaged,
+            &self.working_tree.staged,
+        )
+    }
+
+    /// 当前可见且可批量操作的已选工作区条目数（排除被过滤/折叠隐藏项与冲突项）
+    pub fn visible_selected_wt_count(&self) -> usize {
+        self.visible_wt_selection().keys.len()
+    }
+
+    /// 汇总当前可见多选工作区文件：返回 `(未暂存项(路径, 是否未跟踪), 已暂存路径, 去重后的全部路径)`
+    pub fn selected_wt_items_grouped(&self) -> (Vec<(String, bool)>, Vec<String>, Vec<String>) {
+        let grouped = self.visible_wt_selection();
+        (grouped.unstaged_items, grouped.staged_paths, grouped.all_paths)
     }
 
     fn load_working_tree_file_diff_internal(
@@ -897,7 +1191,49 @@ impl RepoState {
     where
         F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
     {
+        self.run_git_action_inner(label, false, cx, op, None);
+    }
+
+    fn run_git_action_jump<F>(&mut self, label: impl Into<String>, cx: &mut Context<Self>, op: F)
+    where
+        F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+    {
+        self.run_git_action_inner(label, true, cx, op, None);
+    }
+
+    fn run_git_action_with_success<F, C>(
+        &mut self,
+        label: impl Into<String>,
+        cx: &mut Context<Self>,
+        op: F,
+        on_success: C,
+    ) where
+        F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+        C: FnOnce(&mut Self, &mut Context<Self>) + Send + 'static,
+    {
+        self.run_git_action_inner(label, false, cx, op, Some(Box::new(on_success)));
+    }
+
+    fn run_git_action_inner<F>(
+        &mut self,
+        label: impl Into<String>,
+        jump_to_head: bool,
+        cx: &mut Context<Self>,
+        op: F,
+        on_success: Option<GitActionSuccessCallback>,
+    ) where
+        F: FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+    {
+        if self.is_busy {
+            self.show_feedback(
+                StatusBannerKind::Info,
+                "已有 Git 操作正在执行，请稍后再试",
+                cx,
+            );
+            return;
+        }
         let label = label.into();
+        self.pending_jump_to_head = jump_to_head;
         self.is_busy = true;
         self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
 
@@ -920,6 +1256,9 @@ impl RepoState {
                             format!("✓ {label}完成：{brief}")
                         };
                         state.show_feedback(StatusBannerKind::Success, msg, cx);
+                        if let Some(cb) = on_success {
+                            cb(state, cx);
+                        }
                         state.reload(cx);
                     }
                     Err(err) => {
@@ -929,6 +1268,9 @@ impl RepoState {
                             format!("{label}失败：{err}"),
                             cx,
                         );
+                        // 失败命令也可能已部分修改索引/工作区，或进入拣选/回滚/合并冲突暂停态；
+                        // 文件监听在忙碌期间会消费脏标记，因此这里必须主动刷新。
+                        state.reload(cx);
                     }
                 }
                 cx.notify();
@@ -1391,10 +1733,10 @@ impl RepoState {
 
     fn reload_active_diffs(&mut self, cx: &mut Context<Self>) {
         if let Some(oid) = self.selected_commit.clone() {
-            self.select_commit(oid, cx);
+            self.load_commit_detail_internal(oid, cx);
         }
         if let Some((path, staged)) = self.selected_wt_file.clone() {
-            self.select_working_tree_file(path, staged, cx);
+            self.load_working_tree_file_diff_internal(path, staged, false, cx);
         }
         if self.active_view == MainViewMode::Compare {
             if let Some(detail) = self.compare_detail.clone() {
@@ -1590,6 +1932,21 @@ impl RepoState {
 
     /// 本地更改视图下按 Space 快捷暂存或取消暂存当前选中文件
     pub fn toggle_stage_selected_wt_file(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        if !self.selected_wt_files.is_empty() {
+            let (unstaged_items, staged_paths, _) = self.selected_wt_items_grouped();
+            if let Some((do_stage, paths)) = plan_multi_space_stage(&unstaged_items, &staged_paths) {
+                let count = paths.len();
+                if do_stage {
+                    self.run_stage_paths(paths, format!("暂存 {count} 个文件"), cx);
+                } else {
+                    self.run_unstage_paths(paths, format!("取消暂存 {count} 个文件"), cx);
+                }
+            }
+            return;
+        }
         let Some((path, staged)) = self.selected_wt_file.clone() else {
             return;
         };
@@ -1601,9 +1958,8 @@ impl RepoState {
     }
 
     pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
         let label = format!("检出分支 {branch}");
-        self.run_git_action(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
+        self.run_git_action_jump(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
     }
 
     /// 先自动储藏工作区更改（含未跟踪文件），再检出目标分支；检出失败时自动尝试回滚储藏并明确告知状态
@@ -1613,11 +1969,10 @@ impl RepoState {
         is_remote: bool,
         cx: &mut Context<Self>,
     ) {
-        self.pending_jump_to_head = true;
         let label = format!("储藏并检出分支 {branch}");
         let stash_msg = format!("切换至 {branch} 前自动储藏");
         let target_label = format!("分支 {branch}");
-        self.run_git_action(label, cx, move |p| {
+        self.run_git_action_jump(label, cx, move |p| {
             stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
                 cli::checkout_branch(repo, &branch, is_remote)
             })
@@ -1630,9 +1985,8 @@ impl RepoState {
         start_point: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_jump_to_head = true;
         let label = format!("新建分支 {name}");
-        self.run_git_action(label, cx, move |p| {
+        self.run_git_action_jump(label, cx, move |p| {
             cli::create_branch(&p, &name, start_point.as_deref())
         });
     }
@@ -1735,9 +2089,8 @@ impl RepoState {
         entries: Vec<cli::RebaseTodoEntry>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_jump_to_head = true;
         let label = format!("交互式变基到 {onto_label}");
-        self.run_git_action(label, cx, move |p| {
+        self.run_git_action_jump(label, cx, move |p| {
             cli::interactive_rebase(&p, onto.as_deref(), &entries)
         });
     }
@@ -1751,44 +2104,37 @@ impl RepoState {
     }
 
     pub fn run_rebase_abort(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("中止变基 (Rebase Abort)", cx, |p| cli::rebase_abort(&p));
+        self.run_git_action_jump("中止变基 (Rebase Abort)", cx, |p| cli::rebase_abort(&p));
     }
 
     pub fn run_merge_continue(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("完成合并 (Merge Continue)", cx, |p| cli::merge_continue(&p));
+        self.run_git_action_jump("完成合并 (Merge Continue)", cx, |p| cli::merge_continue(&p));
     }
 
     pub fn run_merge_abort(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("中止合并 (Merge Abort)", cx, |p| cli::merge_abort(&p));
+        self.run_git_action_jump("中止合并 (Merge Abort)", cx, |p| cli::merge_abort(&p));
     }
 
     pub fn run_cherry_pick_continue(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("继续拣选 (Cherry-pick Continue)", cx, |p| {
+        self.run_git_action_jump("继续拣选 (Cherry-pick Continue)", cx, |p| {
             cli::cherry_pick_continue(&p)
         });
     }
 
     pub fn run_cherry_pick_abort(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("中止拣选 (Cherry-pick Abort)", cx, |p| {
+        self.run_git_action_jump("中止拣选 (Cherry-pick Abort)", cx, |p| {
             cli::cherry_pick_abort(&p)
         });
     }
 
     pub fn run_revert_continue(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("继续回滚 (Revert Continue)", cx, |p| {
+        self.run_git_action_jump("继续回滚 (Revert Continue)", cx, |p| {
             cli::revert_continue(&p)
         });
     }
 
     pub fn run_revert_abort(&mut self, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
-        self.run_git_action("中止回滚 (Revert Abort)", cx, |p| cli::revert_abort(&p));
+        self.run_git_action_jump("中止回滚 (Revert Abort)", cx, |p| cli::revert_abort(&p));
     }
 
     pub fn run_resolve_conflict_ours(&mut self, path: String, cx: &mut Context<Self>) {
@@ -1890,20 +2236,18 @@ impl RepoState {
     }
 
     pub fn run_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
         let short: String = oid.chars().take(7).collect();
         let label = format!("检出提交 {short}");
-        self.run_git_action(label, cx, move |p| cli::checkout_commit(&p, &oid));
+        self.run_git_action_jump(label, cx, move |p| cli::checkout_commit(&p, &oid));
     }
 
     /// 先自动储藏工作区更改（含未跟踪文件），再检出目标提交；检出失败时自动尝试回滚储藏并明确告知状态
     pub fn run_stash_and_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
-        self.pending_jump_to_head = true;
         let short: String = oid.chars().take(7).collect();
         let label = format!("储藏并检出提交 {short}");
         let stash_msg = format!("检出 {short} 前自动储藏");
         let target_label = format!("提交 {short}");
-        self.run_git_action(label, cx, move |p| {
+        self.run_git_action_jump(label, cx, move |p| {
             stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
                 cli::checkout_commit(repo, &oid)
             })
@@ -1916,10 +2260,81 @@ impl RepoState {
         self.run_git_action(label, cx, move |p| cli::cherry_pick(&p, &oid));
     }
 
+    /// 批量 Cherry-pick 多个提交（传入的 `oids` 为从旧到新顺序）
+    pub fn run_cherry_pick_commits(&mut self, oids: Vec<String>, cx: &mut Context<Self>) {
+        let count = oids.len();
+        let label = format!("批量遴选 {count} 个提交");
+        self.run_git_action(label, cx, move |p| cli::cherry_pick_commits(&p, &oids));
+    }
+
     pub fn run_revert_commit(&mut self, oid: String, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
         let label = format!("撤销提交 {short}");
         self.run_git_action(label, cx, move |p| cli::revert_commit(&p, &oid));
+    }
+
+    /// 批量撤销多个提交（传入的 `oids` 为从新到旧顺序）
+    pub fn run_revert_commits(&mut self, oids: Vec<String>, cx: &mut Context<Self>) {
+        let count = oids.len();
+        let label = format!("批量撤销 {count} 个提交");
+        self.run_git_action(label, cx, move |p| cli::revert_commits(&p, &oids));
+    }
+
+    /// 移除指定工作树
+    pub fn run_worktree_remove(
+        &mut self,
+        worktree_path: String,
+        name: String,
+        force: bool,
+        app_state: WeakEntity<AppState>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if force {
+            format!("强制移除工作树 {name}")
+        } else {
+            format!("移除工作树 {name}")
+        };
+        let removed_path = worktree_path.clone();
+        self.run_git_action_with_success(
+            label,
+            cx,
+            move |p| cli::worktree_remove(&p, &worktree_path, force),
+            move |_state, cx| {
+                if let Some(app) = app_state.upgrade() {
+                    app.update(cx, |a, cx| a.close_worktree_repo_tabs(&removed_path, cx));
+                }
+            },
+        );
+    }
+
+    /// 锁定指定工作树
+    pub fn run_worktree_lock(
+        &mut self,
+        worktree_path: String,
+        name: String,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("锁定工作树 {name}");
+        self.run_git_action(label, cx, move |p| {
+            cli::worktree_lock(&p, &worktree_path, reason.as_deref())
+        });
+    }
+
+    /// 解锁指定工作树
+    pub fn run_worktree_unlock(
+        &mut self,
+        worktree_path: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let label = format!("解锁工作树 {name}");
+        self.run_git_action(label, cx, move |p| cli::worktree_unlock(&p, &worktree_path));
+    }
+
+    /// 清理已失效的工作树元数据（git worktree prune）
+    pub fn run_worktree_prune(&mut self, cx: &mut Context<Self>) {
+        self.run_git_action("清理无效工作树 (Prune)", cx, |p| cli::worktree_prune(&p));
     }
 
     pub fn run_reset_to_commit(&mut self, oid: String, mode: &'static str, cx: &mut Context<Self>) {
@@ -3034,6 +3449,148 @@ impl RepoState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscapeMultiSelectionTarget {
+    Commit,
+    WorkingTree,
+}
+
+/// Esc 只清理当前视图可见的多选，避免被其它视图不可见的多选状态消耗掉第一次按键
+pub(crate) fn escape_multi_selection_target(
+    view: MainViewMode,
+    commit_multi: bool,
+    wt_multi: bool,
+) -> Option<EscapeMultiSelectionTarget> {
+    match view {
+        MainViewMode::History if commit_multi => Some(EscapeMultiSelectionTarget::Commit),
+        MainViewMode::Changes if wt_multi => Some(EscapeMultiSelectionTarget::WorkingTree),
+        _ => None,
+    }
+}
+
+fn apply_shift_range_selection<T>(
+    selected: &mut HashSet<T>,
+    anchor: &T,
+    target: &T,
+    visible: &[T],
+    additive: bool,
+) -> bool
+where
+    T: Eq + std::hash::Hash + Clone,
+{
+    let (Some(a_pos), Some(b_pos)) = (
+        visible.iter().position(|item| item == anchor),
+        visible.iter().position(|item| item == target),
+    ) else {
+        return false;
+    };
+    let (lo, hi) = if a_pos <= b_pos {
+        (a_pos, b_pos)
+    } else {
+        (b_pos, a_pos)
+    };
+    if !additive {
+        selected.clear();
+    }
+    selected.extend(visible[lo..=hi].iter().cloned());
+    true
+}
+
+fn ordered_selected_commits_from<'a>(
+    commits: &'a [CommitSummary],
+    filtered_indices: &[usize],
+    selected: &HashSet<String>,
+) -> Vec<&'a CommitSummary> {
+    filtered_indices
+        .iter()
+        .filter_map(|&idx| commits.get(idx))
+        .filter(|c| selected.contains(&c.oid))
+        .collect()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct VisibleWtSelection {
+    keys: Vec<(String, bool)>,
+    unstaged_items: Vec<(String, bool)>,
+    staged_paths: Vec<String>,
+    all_paths: Vec<String>,
+}
+
+/// 按可见视觉顺序计算可批量操作的工作区多选（排除冲突项与被过滤/折叠隐藏项，保证计数与路径集合一致）
+fn compute_visible_wt_selection(
+    selected: &HashSet<(String, bool)>,
+    visible_order: &[(String, bool)],
+    unstaged: &[crate::git::types::WorkingTreeFile],
+    staged: &[crate::git::types::WorkingTreeFile],
+) -> VisibleWtSelection {
+    let selected_refs: HashSet<(&str, bool)> = selected
+        .iter()
+        .map(|(p, s)| (p.as_str(), *s))
+        .collect();
+    let staged_set: HashSet<&str> = staged.iter().map(|f| f.path.as_str()).collect();
+    let mut unstaged_untracked: HashMap<&str, bool> = HashMap::new();
+    for f in unstaged {
+        unstaged_untracked
+            .entry(f.path.as_str())
+            .or_insert(f.kind == Some(FileChangeKind::Untracked));
+    }
+
+    let mut out = VisibleWtSelection::default();
+    let mut all_paths_set = BTreeSet::new();
+    for (path, staged_flag) in visible_order {
+        if !selected_refs.contains(&(path.as_str(), *staged_flag)) {
+            continue;
+        }
+        if *staged_flag {
+            if staged_set.contains(path.as_str()) {
+                out.keys.push((path.clone(), true));
+                out.staged_paths.push(path.clone());
+                all_paths_set.insert(path.clone());
+            }
+        } else if let Some(&is_untracked) = unstaged_untracked.get(path.as_str()) {
+            out.keys.push((path.clone(), false));
+            out.unstaged_items.push((path.clone(), is_untracked));
+            all_paths_set.insert(path.clone());
+        }
+    }
+    out.all_paths = all_paths_set.into_iter().collect();
+    out
+}
+
+/// 多选下按 Space：存在未暂存项时批量暂存未暂存项，否则批量取消暂存已暂存项（返回 `(是否暂存, 路径列表)`）
+fn plan_multi_space_stage(
+    unstaged: &[(String, bool)],
+    staged: &[String],
+) -> Option<(bool, Vec<String>)> {
+    if !unstaged.is_empty() {
+        Some((true, unstaged.iter().map(|(p, _)| p.clone()).collect()))
+    } else if !staged.is_empty() {
+        Some((false, staged.to_vec()))
+    } else {
+        None
+    }
+}
+
+fn worktrees_fingerprint_fragment(worktrees: &[WorktreeInfo]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for wt in worktrees {
+        let _ = write!(
+            &mut out,
+            "w:{}:{:?}:{:?}:{}:{}:{}:{:?}:{:?};",
+            wt.path,
+            wt.branch,
+            wt.head_oid,
+            wt.is_locked as u8,
+            wt.is_prunable as u8,
+            wt.is_detached as u8,
+            wt.lock_reason,
+            wt.prunable_reason
+        );
+    }
+    out
+}
+
 /// 后台自动抓取前记录的 behind 基准（绑定分支与重载代次，避免串用或失败残留）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoFetchBehindCheck {
@@ -3148,6 +3705,7 @@ fn build_repo_fingerprint(
     branches: &[BranchInfo],
     working_tree: &WorkingTreeStatus,
     operation: RepoOperationState,
+    worktrees: &[WorktreeInfo],
 ) -> String {
     use std::fmt::Write as _;
     let mut fp = String::with_capacity(512);
@@ -3175,6 +3733,7 @@ fn build_repo_fingerprint(
             let _ = write!(&mut fp, "{tag}:{}:{:?}:{size}:{mtime};", f.path, f.kind);
         }
     }
+    fp.push_str(&worktrees_fingerprint_fragment(worktrees));
     fp
 }
 
@@ -3184,22 +3743,285 @@ fn compute_repo_fingerprint(repo_path: &std::path::Path) -> Option<String> {
     let branches = reader.load_branches().ok()?;
     let working_tree = reader.load_working_tree_status().ok()?;
     let operation = reader.operation_state();
+    let worktrees = cli::list_worktrees(repo_path).ok()?;
     Some(build_repo_fingerprint(
         repo_path,
         &branches,
         &working_tree,
         operation,
+        &worktrees,
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoFetchBehindCheck, compute_head_ancestors, evaluate_auto_fetch_behind,
-        is_unmerged_branch_delete_error, should_clear_commit_draft, stash_then_checkout,
+        AutoFetchBehindCheck, EscapeMultiSelectionTarget, apply_shift_range_selection,
+        compute_head_ancestors, compute_visible_wt_selection, escape_multi_selection_target,
+        evaluate_auto_fetch_behind, is_unmerged_branch_delete_error, ordered_selected_commits_from,
+        plan_multi_space_stage, should_clear_commit_draft, stash_then_checkout,
+        worktrees_fingerprint_fragment,
     };
     use crate::git::cli;
-    use crate::git::types::CommitSummary;
+    use crate::git::types::{
+        CommitSummary, FileChangeKind, MainViewMode, WorkingTreeFile, WorktreeInfo,
+    };
+    use std::collections::HashSet;
+
+    fn wt_file(path: &str, kind: FileChangeKind) -> WorkingTreeFile {
+        WorkingTreeFile {
+            path: path.to_string(),
+            kind: Some(kind),
+            additions: 0,
+            deletions: 0,
+        }
+    }
+
+    fn worktree_info(path: &str, branch: &str) -> WorktreeInfo {
+        WorktreeInfo {
+            path: path.to_string(),
+            name: path.to_string(),
+            head_oid: Some("abc123".to_string()),
+            branch: Some(branch.to_string()),
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prunable_reason: None,
+        }
+    }
+
+    #[test]
+    fn test_shift_range_selection_respects_visible_order_and_additive() {
+        let visible = vec!["a", "b", "c", "d"];
+        let mut selected = HashSet::new();
+        assert!(apply_shift_range_selection(
+            &mut selected,
+            &"a",
+            &"c",
+            &visible,
+            false
+        ));
+        assert_eq!(selected, HashSet::from(["a", "b", "c"]));
+
+        selected.clear();
+        assert!(apply_shift_range_selection(
+            &mut selected,
+            &"d",
+            &"b",
+            &visible,
+            false
+        ));
+        assert_eq!(selected, HashSet::from(["b", "c", "d"]));
+
+        selected.clear();
+        selected.insert("existing");
+        assert!(apply_shift_range_selection(
+            &mut selected,
+            &"a",
+            &"b",
+            &visible,
+            true
+        ));
+        assert_eq!(selected, HashSet::from(["existing", "a", "b"]));
+
+        let before = selected.clone();
+        assert!(!apply_shift_range_selection(
+            &mut selected,
+            &"hidden",
+            &"c",
+            &visible,
+            false
+        ));
+        assert!(!apply_shift_range_selection(
+            &mut selected,
+            &"a",
+            &"hidden",
+            &visible,
+            false
+        ));
+        assert_eq!(selected, before, "锚点或终点不可见时不得改动原多选");
+    }
+
+    #[test]
+    fn test_visible_wt_selection_excludes_hidden_and_conflicted_and_dedups_paths() {
+        let unstaged = vec![
+            wt_file("a.txt", FileChangeKind::Untracked),
+            wt_file("b.txt", FileChangeKind::Modified),
+        ];
+        let staged = vec![wt_file("b.txt", FileChangeKind::Modified)];
+        let visible_order = vec![
+            ("c-conflict.txt".to_string(), false),
+            ("a.txt".to_string(), false),
+            ("b.txt".to_string(), true),
+            ("b.txt".to_string(), false),
+        ];
+        let selected = HashSet::from([
+            ("a.txt".to_string(), false),
+            ("b.txt".to_string(), true),
+            ("b.txt".to_string(), false),
+            ("c-conflict.txt".to_string(), false),
+            ("hidden.txt".to_string(), false),
+        ]);
+
+        let grouped = compute_visible_wt_selection(&selected, &visible_order, &unstaged, &staged);
+
+        assert_eq!(
+            grouped.keys,
+            vec![
+                ("a.txt".to_string(), false),
+                ("b.txt".to_string(), true),
+                ("b.txt".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            grouped.unstaged_items,
+            vec![("a.txt".to_string(), true), ("b.txt".to_string(), false)]
+        );
+        assert_eq!(grouped.staged_paths, vec!["b.txt".to_string()]);
+        assert_eq!(grouped.all_paths, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(
+            grouped.keys.len(),
+            grouped.unstaged_items.len() + grouped.staged_paths.len()
+        );
+    }
+
+    #[test]
+    fn test_ordered_selected_commits_uses_filtered_visible_order() {
+        let commits = vec![
+            commit("newest", &["mid"]),
+            commit("hidden-selected", &["base"]),
+            commit("mid", &["base"]),
+            commit("base", &[]),
+        ];
+        let filtered_indices = vec![0, 2, 3];
+        let selected = HashSet::from([
+            "newest".to_string(),
+            "hidden-selected".to_string(),
+            "base".to_string(),
+        ]);
+        let ordered = ordered_selected_commits_from(&commits, &filtered_indices, &selected);
+        let oids: Vec<&str> = ordered.iter().map(|c| c.oid.as_str()).collect();
+        assert_eq!(oids, vec!["newest", "base"]);
+    }
+
+    #[test]
+    fn test_escape_multi_selection_and_space_plan_only_target_current_view() {
+        assert_eq!(
+            escape_multi_selection_target(MainViewMode::History, true, true),
+            Some(EscapeMultiSelectionTarget::Commit)
+        );
+        assert_eq!(
+            escape_multi_selection_target(MainViewMode::Changes, true, true),
+            Some(EscapeMultiSelectionTarget::WorkingTree)
+        );
+        assert_eq!(
+            escape_multi_selection_target(MainViewMode::History, false, true),
+            None
+        );
+        assert_eq!(
+            escape_multi_selection_target(MainViewMode::Changes, true, false),
+            None
+        );
+        assert_eq!(
+            escape_multi_selection_target(MainViewMode::Stash, true, true),
+            None
+        );
+
+        let unstaged = vec![("u1".to_string(), false), ("u2".to_string(), true)];
+        let staged = vec!["s1".to_string()];
+        assert_eq!(
+            plan_multi_space_stage(&unstaged, &staged),
+            Some((true, vec!["u1".to_string(), "u2".to_string()]))
+        );
+        assert_eq!(
+            plan_multi_space_stage(&[], &staged),
+            Some((false, vec!["s1".to_string()]))
+        );
+        assert_eq!(plan_multi_space_stage(&[], &[]), None);
+    }
+
+    #[test]
+    fn test_worktree_fingerprint_matches_snapshot_and_external_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "tine_wt_fp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_dir = base.join("main");
+        cli::init_repo(&main_dir).unwrap();
+        cli::run_git(&main_dir, &["config", "user.name", "Tester"]).unwrap();
+        cli::run_git(&main_dir, &["config", "user.email", "tester@example.com"]).unwrap();
+        cli::run_git(&main_dir, &["checkout", "-B", "main"]).unwrap();
+        std::fs::write(main_dir.join("a.txt"), "v1\n").unwrap();
+        cli::stage_all(&main_dir).unwrap();
+        cli::run_git(&main_dir, &["commit", "-m", "init"]).unwrap();
+
+        let reader = crate::git::reader::GitReader::open(&main_dir).unwrap();
+        let branches = reader.load_branches().unwrap();
+        let status = reader.load_working_tree_status().unwrap();
+        let operation = reader.operation_state();
+        drop(reader);
+        let worktrees = cli::list_worktrees(&main_dir).unwrap();
+
+        let snapshot_fp = super::build_repo_fingerprint(
+            &main_dir,
+            &branches,
+            &status,
+            operation,
+            &worktrees,
+        );
+        let computed_fp = super::compute_repo_fingerprint(&main_dir).unwrap();
+        assert_eq!(snapshot_fp, computed_fp, "快照指纹与激活时轻量指纹必须同构");
+
+        let extra_wt = base.join("extra-wt");
+        cli::worktree_add(&main_dir, &extra_wt, None, Some("feat/fp"), Some("HEAD"), false)
+            .unwrap();
+        let computed_with_wt = super::compute_repo_fingerprint(&main_dir).unwrap();
+        assert_ne!(computed_with_wt, computed_fp);
+        {
+            let reader = crate::git::reader::GitReader::open(&main_dir).unwrap();
+            let branches2 = reader.load_branches().unwrap();
+            let status2 = reader.load_working_tree_status().unwrap();
+            let operation2 = reader.operation_state();
+            let worktrees2 = cli::list_worktrees(&main_dir).unwrap();
+            assert_eq!(
+                super::build_repo_fingerprint(
+                    &main_dir,
+                    &branches2,
+                    &status2,
+                    operation2,
+                    &worktrees2,
+                ),
+                computed_with_wt
+            );
+        }
+
+        cli::worktree_remove(&main_dir, &extra_wt.to_string_lossy(), false).unwrap();
+        assert_ne!(super::compute_repo_fingerprint(&main_dir).unwrap(), computed_with_wt);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_worktrees_fingerprint_tracks_lock_branch_and_prunable() {
+        let base = vec![worktree_info(r"C:\wt\one", "feat/a")];
+        let base_fp = worktrees_fingerprint_fragment(&base);
+        assert_eq!(base_fp, worktrees_fingerprint_fragment(&base));
+
+        let mut locked = base.clone();
+        locked[0].is_locked = true;
+        assert_ne!(base_fp, worktrees_fingerprint_fragment(&locked));
+
+        let changed_branch = vec![worktree_info(r"C:\wt\one", "feat/b")];
+        assert_ne!(base_fp, worktrees_fingerprint_fragment(&changed_branch));
+
+        let mut prunable = base.clone();
+        prunable[0].is_prunable = true;
+        prunable[0].prunable_reason = Some("missing".to_string());
+        assert_ne!(base_fp, worktrees_fingerprint_fragment(&prunable));
+    }
 
     fn commit(oid: &str, parents: &[&str]) -> CommitSummary {
         CommitSummary {

@@ -2,7 +2,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -12,8 +12,8 @@ use crate::state::repo_state::{BranchScope, RepoState};
 use crate::ui::avatar::render_author_avatar;
 use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
 
-const ROW_HEIGHT: f32 = 30.0;
-const LANE_WIDTH: f32 = 16.0;
+const ROW_HEIGHT: f32 = 25.0;
+const LANE_WIDTH: f32 = 15.0;
 const GRAPH_LEFT_PAD: f32 = 10.0;
 
 /// 8 色泳道调色板（高对比、深浅主题均清晰）
@@ -72,15 +72,15 @@ pub fn render_ref_badge(badge: &RefBadge, is_dark: bool) -> impl IntoElement {
     };
 
     div()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
+        .px(px(5.0))
+        .py(px(0.5))
+        .rounded(px(3.5))
         .flex_none()
         .bg(bg)
         .border_1()
         .border_color(border)
         .text_color(fg)
-        .text_size(px(11.5))
+        .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .child(format!("{prefix}{}", badge.name))
 }
@@ -179,6 +179,8 @@ pub fn render_commit_graph(
     cx: &App,
 ) -> impl IntoElement {
     let state = repo.read(cx);
+    let commit_multi_count = state.ordered_selected_commits().len();
+    let is_git_busy = state.is_busy;
     let total_commits = state.commits.len();
     let visible_count = state.filtered_indices.len();
     let has_search = state.has_any_search_filter();
@@ -376,6 +378,125 @@ pub fn render_commit_graph(
                     }),
             )
         })
+        .when(commit_multi_count > 1, |col| {
+            let ordered = repo.read(cx).ordered_selected_commits();
+            let sel_count = ordered.len();
+            let oids_newest_first: Vec<String> = ordered.iter().map(|c| c.oid.clone()).collect();
+            let mut oids_oldest_first = oids_newest_first.clone();
+            oids_oldest_first.reverse();
+            let short_list: String = ordered
+                .iter()
+                .map(|c| c.short_oid.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let repo_cmp = repo.clone();
+            let repo_cp = repo.clone();
+            let repo_rv = repo.clone();
+            let repo_copy = repo.clone();
+            let repo_clr = repo.clone();
+            let is_dark = theme.is_dark();
+            col.child(
+                h_flex()
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(if is_dark {
+                        rgba(0x1E3A8A44)
+                    } else {
+                        rgba(0xEFF6FFFF)
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_dark {
+                                rgb(0x93C5FD)
+                            } else {
+                                rgb(0x1D4ED8)
+                            })
+                            .child(format!("已选 {sel_count} 个提交（Ctrl 多选 / Shift 区间选）")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(4.0))
+                            .items_center()
+                            .when(sel_count == 2, |bar| {
+                                bar.child(
+                                    Button::new("btn-multi-commit-compare")
+                                        .primary()
+                                        .xsmall()
+                                        .label("对比这 2 个提交")
+                                        .on_click(move |_, _, cx| {
+                                            repo_cmp.update(cx, |r, cx| {
+                                                r.compare_selected_two_commits(cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("btn-multi-commit-cherry-pick")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(is_git_busy)
+                                    .label(format!("批量遴选 ({sel_count})"))
+                                    .on_click(move |_, _, cx| {
+                                        repo_cp.update(cx, |r, cx| {
+                                            r.run_cherry_pick_commits(
+                                                oids_oldest_first.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-multi-commit-revert")
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(is_git_busy)
+                                    .label(format!("批量撤销 ({sel_count})"))
+                                    .on_click(move |_, _, cx| {
+                                        repo_rv.update(cx, |r, cx| {
+                                            r.run_revert_commits(oids_newest_first.clone(), cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-multi-commit-copy")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("复制短 SHA")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            short_list.clone(),
+                                        ));
+                                        repo_copy.update(cx, |r, cx| {
+                                            r.show_feedback(
+                                                crate::state::repo_state::StatusBannerKind::Success,
+                                                format!("✓ 已复制 {sel_count} 个提交 SHA"),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-multi-commit-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("取消多选")
+                                    .on_click(move |_, _, cx| {
+                                        repo_clr.update(cx, |r, cx| {
+                                            r.clear_commit_multi_selection(cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -467,6 +588,11 @@ pub fn render_commit_graph(
                             } else {
                                 rgba(0xDBEAFEFF).into()
                             };
+                            let multi_bg: Hsla = if is_dark {
+                                rgba(0x1E3A8A44).into()
+                            } else {
+                                rgba(0xEFF6FFFF).into()
+                            };
                             let mut items = Vec::with_capacity(range.len());
 
                             for row_pos in range {
@@ -482,12 +608,18 @@ pub fn render_commit_graph(
                                     .cloned()
                                     .unwrap_or_default();
 
-                                let is_selected = selected_oid == Some(commit.oid.as_str());
+                                let is_primary = selected_oid == Some(commit.oid.as_str());
+                                let is_multi_sel = commit_multi_count > 1
+                                    && !is_primary
+                                    && state.selected_commits.contains(&commit.oid);
+                                let is_selected = is_primary || is_multi_sel;
                                 let is_head_ancestor = state.head_ancestors.is_empty()
                                     || state.head_ancestors.contains(commit.oid.as_str());
                                 let is_dimmed = !is_head_ancestor;
-                                let row_bg = if is_selected {
+                                let row_bg = if is_primary {
                                     selected_bg
+                                } else if is_multi_sel {
+                                    multi_bg
                                 } else {
                                     theme.background
                                 };
@@ -523,33 +655,81 @@ pub fn render_commit_graph(
                                         .items_center()
                                         .cursor_pointer()
                                         .bg(row_bg)
+                                        .when(is_multi_sel, |r| {
+                                            r.border_l_2().border_color(rgb(0x3B82F6))
+                                        })
                                         .border_b_1()
                                         .border_color(theme.border.opacity(0.25))
                                         .hover(|h| h.bg(theme.secondary.opacity(0.65)))
-                                        .on_click(move |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                            let ctrl = event.modifiers.control
+                                                || event.modifiers.platform;
+                                            let shift = event.modifiers.shift;
                                             repo_click.update(cx, |r, cx| {
-                                                r.select_commit(oid_for_click.clone(), cx);
+                                                r.click_commit(
+                                                    oid_for_click.clone(),
+                                                    ctrl,
+                                                    shift,
+                                                    cx,
+                                                );
                                             });
                                         })
                                         .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                             cx.stop_propagation();
-                                            repo_rclick.update(cx, |r, cx| {
-                                                r.select_commit(oid_for_ctx.clone(), cx);
-                                            });
-                                            overlay_rclick.update(cx, |o, cx| {
-                                                o.open_menu(
-                                                    ContextMenuKind::Commit {
-                                                        position: event.position,
-                                                        oid: oid_for_ctx.clone(),
-                                                        short_oid: short_for_ctx.clone(),
-                                                        summary: summary_for_ctx.clone(),
-                                                        author: author_for_ctx.clone(),
-                                                        timestamp: ts_for_ctx,
-                                                        current_branch: current_br.clone(),
-                                                    },
-                                                    cx,
-                                                );
-                                            });
+                                            let in_multi = {
+                                                let r = repo_rclick.read(cx);
+                                                commit_multi_count > 1
+                                                    && r.selected_commits.contains(&oid_for_ctx)
+                                            };
+                                            if in_multi {
+                                                let (oids, short_oids, summaries) = {
+                                                    let r = repo_rclick.read(cx);
+                                                    let ordered = r.ordered_selected_commits();
+                                                    (
+                                                        ordered
+                                                            .iter()
+                                                            .map(|c| c.oid.clone())
+                                                            .collect::<Vec<_>>(),
+                                                        ordered
+                                                            .iter()
+                                                            .map(|c| c.short_oid.clone())
+                                                            .collect::<Vec<_>>(),
+                                                        ordered
+                                                            .iter()
+                                                            .map(|c| c.summary.clone())
+                                                            .collect::<Vec<_>>(),
+                                                    )
+                                                };
+                                                overlay_rclick.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::MultiCommits {
+                                                            position: event.position,
+                                                            oids,
+                                                            short_oids,
+                                                            summaries,
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            } else {
+                                                repo_rclick.update(cx, |r, cx| {
+                                                    r.select_commit(oid_for_ctx.clone(), cx);
+                                                });
+                                                overlay_rclick.update(cx, |o, cx| {
+                                                    o.open_menu(
+                                                        ContextMenuKind::Commit {
+                                                            position: event.position,
+                                                            oid: oid_for_ctx.clone(),
+                                                            short_oid: short_for_ctx.clone(),
+                                                            summary: summary_for_ctx.clone(),
+                                                            author: author_for_ctx.clone(),
+                                                            timestamp: ts_for_ctx,
+                                                            current_branch: current_br.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            }
                                         })
                                         .child(render_graph_canvas(graph_row, graph_width, row_bg))
                                         .child(
@@ -573,7 +753,7 @@ pub fn render_commit_graph(
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(12.5))
                                                         .text_color(summary_color)
                                                         .child(commit.summary.clone()),
                                                 ),

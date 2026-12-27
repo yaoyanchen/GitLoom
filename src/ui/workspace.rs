@@ -12,7 +12,9 @@ use crate::config::TabPosition;
 use crate::git::cli::git_activity_log_counts;
 use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
-use crate::state::repo_state::{RepoState, StatusBannerKind};
+use crate::state::repo_state::{
+    EscapeMultiSelectionTarget, RepoState, StatusBannerKind, escape_multi_selection_target,
+};
 use crate::ui::activity_log::render_activity_log_drawer;
 use crate::ui::branch_switcher::{
     build_branch_switcher_items, execute_branch_switch, filter_branch_switcher_items,
@@ -46,6 +48,9 @@ use crate::ui::stash_view::{render_stash_dialog_overlay, render_stash_view, subm
 use crate::ui::toolbar::{
     render_left_repo_tabs, render_toolbar, trigger_init_repo_dialog, trigger_open_repo_dialog,
 };
+use crate::ui::worktree_dialog::{
+    WorktreeCreateMode, render_worktree_dialog_overlay, submit_worktree_dialog,
+};
 
 pub struct WorkspaceView {
     app_state: Entity<AppState>,
@@ -66,6 +71,9 @@ pub struct WorkspaceView {
     remote_url_input: Entity<InputState>,
     clone_url_input: Entity<InputState>,
     clone_name_input: Entity<InputState>,
+    worktree_branch_input: Entity<InputState>,
+    worktree_base_input: Entity<InputState>,
+    worktree_folder_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     branch_switcher_input: Entity<InputState>,
     shortcuts_search_input: Entity<InputState>,
@@ -92,6 +100,9 @@ pub struct WorkspaceView {
     _remote_url_subscription: Subscription,
     _clone_url_subscription: Subscription,
     _clone_name_subscription: Subscription,
+    _worktree_branch_subscription: Subscription,
+    _worktree_base_subscription: Subscription,
+    _worktree_folder_subscription: Subscription,
     _palette_input_subscription: Subscription,
     _branch_switcher_subscription: Subscription,
     _shortcuts_search_subscription: Subscription,
@@ -133,6 +144,12 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入远程仓库 URL（HTTPS 或 SSH）..."));
         let clone_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("可选：自定义目录名..."));
+        let worktree_branch_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：feature/login..."));
+        let worktree_base_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：HEAD、main 或提交 SHA..."));
+        let worktree_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空则按分支/起点自动命名..."));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令、视图或仓库名称..."));
         let branch_switcher_input =
@@ -388,6 +405,66 @@ impl WorkspaceView {
             }
         });
 
+        let worktree_branch_sub = cx.subscribe(&worktree_branch_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        submit_worktree_dialog(
+                            &this.overlay,
+                            &this.app_state,
+                            &repo,
+                            &this.worktree_branch_input,
+                            &this.worktree_base_input,
+                            &this.worktree_folder_input,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let worktree_base_sub = cx.subscribe(&worktree_base_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        submit_worktree_dialog(
+                            &this.overlay,
+                            &this.app_state,
+                            &repo,
+                            &this.worktree_branch_input,
+                            &this.worktree_base_input,
+                            &this.worktree_folder_input,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        });
+
+        let worktree_folder_sub = cx.subscribe(&worktree_folder_input, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        submit_worktree_dialog(
+                            &this.overlay,
+                            &this.app_state,
+                            &repo,
+                            &this.worktree_branch_input,
+                            &this.worktree_base_input,
+                            &this.worktree_folder_input,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        });
+
         let shortcuts_search_sub = cx.subscribe(
             &shortcuts_search_input,
             |this, input, event: &InputEvent, cx| {
@@ -489,6 +566,9 @@ impl WorkspaceView {
             remote_url_input,
             clone_url_input,
             clone_name_input,
+            worktree_branch_input,
+            worktree_base_input,
+            worktree_folder_input,
             palette_input,
             branch_switcher_input,
             shortcuts_search_input,
@@ -515,6 +595,9 @@ impl WorkspaceView {
             _remote_url_subscription: remote_url_sub,
             _clone_url_subscription: clone_url_sub,
             _clone_name_subscription: clone_name_sub,
+            _worktree_branch_subscription: worktree_branch_sub,
+            _worktree_base_subscription: worktree_base_sub,
+            _worktree_folder_subscription: worktree_folder_sub,
             _palette_input_subscription: palette_sub,
             _branch_switcher_subscription: branch_switcher_sub,
             _shortcuts_search_subscription: shortcuts_search_sub,
@@ -713,6 +796,9 @@ impl Render for WorkspaceView {
                 &self.stash_msg_input,
                 &self.remote_name_input,
                 &self.remote_url_input,
+                &self.worktree_branch_input,
+                &self.worktree_base_input,
+                &self.worktree_folder_input,
                 viewport,
                 cx,
             )
@@ -720,9 +806,9 @@ impl Render for WorkspaceView {
         let modal_el = active_repo.as_ref().and_then(|repo| {
             render_input_modal_overlay(&self.overlay, repo, &self.modal_input, cx)
         });
-        let confirm_el = active_repo
-            .as_ref()
-            .and_then(|repo| render_confirm_modal_overlay(&self.overlay, repo, cx));
+        let confirm_el = active_repo.as_ref().and_then(|repo| {
+            render_confirm_modal_overlay(&self.overlay, &self.app_state, repo, cx)
+        });
         let fetch_el = active_repo
             .as_ref()
             .and_then(|repo| render_fetch_dialog_overlay(&self.overlay, repo, cx));
@@ -757,6 +843,18 @@ impl Render for WorkspaceView {
             &self.clone_name_input,
             cx,
         );
+        let worktree_branch_kb = self.worktree_branch_input.clone();
+        let worktree_base_kb = self.worktree_base_input.clone();
+        let worktree_folder_kb = self.worktree_folder_input.clone();
+        let worktree_dialog_el = render_worktree_dialog_overlay(
+            &self.overlay,
+            &self.app_state,
+            active_repo.as_ref(),
+            &self.worktree_branch_input,
+            &self.worktree_base_input,
+            &self.worktree_folder_input,
+            cx,
+        );
         let command_palette_el = render_command_palette_overlay(
             &self.overlay,
             &self.app_state,
@@ -782,6 +880,7 @@ impl Render for WorkspaceView {
 
         let app_kb = self.app_state.clone();
         let app_for_drop = self.app_state.clone();
+        let overlay_for_drop = self.overlay.clone();
         let app_for_welcome_init = self.app_state.clone();
         let overlay_kb = self.overlay.clone();
         let overlay_for_welcome_clone = self.overlay.clone();
@@ -828,40 +927,47 @@ impl Render for WorkspaceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_drop(move |paths: &ExternalPaths, _window, cx| {
+                if !overlay_for_drop.read(cx).can_accept_external_drop() {
+                    return;
+                }
                 app_for_drop.update(cx, |s, cx| s.open_dropped_paths(paths.paths(), cx));
             })
             .on_key_down(move |event, window, cx| {
                 let key = event.keystroke.key.as_str();
                 let mods = event.keystroke.modifiers;
                 let ctrl = mods.control || mods.platform;
-                // 命令面板（Ctrl+K / Ctrl+P）快捷开关与键盘导航
-                if ctrl
-                    && !mods.shift
-                    && (key.eq_ignore_ascii_case("k") || key.eq_ignore_ascii_case("p"))
-                {
-                    let is_open = overlay_kb.read(cx).command_palette.is_some();
-                    overlay_kb.update(cx, |o, cx| {
-                        if is_open {
-                            o.close_command_palette(cx);
-                        } else {
-                            o.open_command_palette(&palette_input_kb, window, cx);
-                        }
-                    });
-                    return;
-                }
-                // 快速切换分支弹窗（Ctrl+B）
-                if ctrl && !mods.shift && key.eq_ignore_ascii_case("b") {
-                    if repo_kb.is_some() {
-                        let is_open = overlay_kb.read(cx).branch_switcher.is_some();
+                let can_open_overlay_shortcut =
+                    overlay_kb.read(cx).can_open_overlay_from_shortcut();
+                if can_open_overlay_shortcut {
+                    // 命令面板（Ctrl+K / Ctrl+P）快捷开关与键盘导航
+                    if ctrl
+                        && !mods.shift
+                        && (key.eq_ignore_ascii_case("k") || key.eq_ignore_ascii_case("p"))
+                    {
+                        let is_open = overlay_kb.read(cx).command_palette.is_some();
                         overlay_kb.update(cx, |o, cx| {
                             if is_open {
-                                o.close_branch_switcher(cx);
+                                o.close_command_palette(cx);
                             } else {
-                                o.open_branch_switcher(&branch_switcher_kb, window, cx);
+                                o.open_command_palette(&palette_input_kb, window, cx);
                             }
                         });
+                        return;
                     }
-                    return;
+                    // 快速切换分支弹窗（Ctrl+B）
+                    if ctrl && !mods.shift && key.eq_ignore_ascii_case("b") {
+                        if repo_kb.is_some() {
+                            let is_open = overlay_kb.read(cx).branch_switcher.is_some();
+                            overlay_kb.update(cx, |o, cx| {
+                                if is_open {
+                                    o.close_branch_switcher(cx);
+                                } else {
+                                    o.open_branch_switcher(&branch_switcher_kb, window, cx);
+                                }
+                            });
+                        }
+                        return;
+                    }
                 }
                 if let Some(bs_state) = overlay_kb.read(cx).branch_switcher.clone() {
                     if key == "escape" {
@@ -958,6 +1064,11 @@ impl Render for WorkspaceView {
                         .clone_dialog
                         .as_ref()
                         .is_some_and(|d| d.is_cloning)
+                        || overlay_kb
+                            .read(cx)
+                            .worktree_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.is_creating)
                     {
                         return;
                     }
@@ -1011,6 +1122,19 @@ impl Render for WorkspaceView {
                         let view = repo.read(cx).active_view;
                         if !repo.read(cx).selected_diff_lines.is_empty() {
                             repo.update(cx, |r, cx| r.clear_selected_diff_lines(cx));
+                        } else if let Some(target) = escape_multi_selection_target(
+                            view,
+                            repo.read(cx).ordered_selected_commits().len() > 1,
+                            repo.read(cx).visible_selected_wt_count() > 1,
+                        ) {
+                            match target {
+                                EscapeMultiSelectionTarget::Commit => {
+                                    repo.update(cx, |r, cx| r.clear_commit_multi_selection(cx));
+                                }
+                                EscapeMultiSelectionTarget::WorkingTree => {
+                                    repo.update(cx, |r, cx| r.clear_wt_multi_selection(cx));
+                                }
+                            }
                         } else if matches!(view, MainViewMode::FileInspector | MainViewMode::Compare) {
                             repo.update(cx, |r, cx| match view {
                                 MainViewMode::FileInspector => r.close_file_inspector(cx),
@@ -1021,15 +1145,54 @@ impl Render for WorkspaceView {
                     }
                     return;
                 }
+                // 工作树弹窗内部支持回车提交、「已有分支」模式下 ↑/↓ 选择分支，拦截其余全局快捷键
+                if overlay_kb.read(cx).worktree_dialog.is_some() {
+                    if key == "enter" && !ctrl && !mods.shift && !mods.alt {
+                        if let Some(repo) = &repo_kb {
+                            submit_worktree_dialog(
+                                &overlay_kb,
+                                &app_kb,
+                                repo,
+                                &worktree_branch_kb,
+                                &worktree_base_kb,
+                                &worktree_folder_kb,
+                                cx,
+                            );
+                        }
+                    } else if (key == "up" || key == "down")
+                        && !ctrl
+                        && !worktree_folder_kb
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                    {
+                        let delta = if key == "up" { -1 } else { 1 };
+                        overlay_kb.update(cx, |o, cx| {
+                            if let Some(d) = o.worktree_dialog.as_mut()
+                                && !d.is_creating
+                                && d.mode == WorktreeCreateMode::ExistingBranch
+                            {
+                                d.move_existing_branch_selection(delta);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    return;
+                }
+                if overlay_kb.read(cx).has_any_open() {
+                    if ctrl && !mods.shift && key == "," && overlay_kb.read(cx).show_settings {
+                        overlay_kb.update(cx, |o, cx| o.toggle_settings(cx));
+                    } else if key == "f1" || (ctrl && !mods.shift && key == "/") {
+                        overlay_kb.update(cx, |o, cx| o.toggle_shortcuts(cx));
+                    }
+                    return;
+                }
                 if ctrl && !mods.shift && key == "," {
                     overlay_kb.update(cx, |o, cx| o.toggle_settings(cx));
                     return;
                 }
                 if key == "f1" || (ctrl && !mods.shift && key == "/") {
                     overlay_kb.update(cx, |o, cx| o.toggle_shortcuts(cx));
-                    return;
-                }
-                if overlay_kb.read(cx).has_any_open() {
                     return;
                 }
                 if ctrl && !mods.shift && key.eq_ignore_ascii_case("o") {
@@ -1767,6 +1930,7 @@ impl Render for WorkspaceView {
             .when_some(remote_el, |root, remote| root.child(remote))
             .when_some(merge_editor_el, |root, me| root.child(me))
             .when_some(clone_dialog_el, |root, cd| root.child(cd))
+            .when_some(worktree_dialog_el, |root, wd| root.child(wd))
             .when_some(command_palette_el, |root, cp| root.child(cp))
             .when_some(branch_switcher_el, |root, bs| root.child(bs))
             .when_some(settings_el, |root, st| root.child(st))

@@ -24,3 +24,4 @@ pub mod syntax;
 pub mod toolbar;
 pub mod win_theme;
 pub mod workspace;
+pub mod worktree_dialog;

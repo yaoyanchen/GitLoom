@@ -6,7 +6,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -214,6 +214,8 @@ fn render_tree_section(
     staged: bool,
     rows: Vec<FlatTreeRow>,
     selected_wt: &Option<(String, bool)>,
+    selected_wt_files: &HashSet<(String, bool)>,
+    visible_order: &[(String, bool)],
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
     cx: &App,
@@ -233,6 +235,16 @@ fn render_tree_section(
     } else {
         rgba(0xDBEAFEFF)
     };
+    let multi_bg = if is_dark {
+        rgba(0x1E3A8A4A)
+    } else {
+        rgba(0xEFF6FFFF)
+    };
+    let has_visible_multi = visible_order
+        .iter()
+        .filter(|item| selected_wt_files.contains(item))
+        .count()
+        > 1;
     let add_stat_color = if is_dark {
         rgb(0x4ADE80)
     } else {
@@ -492,17 +504,23 @@ fn render_tree_section(
                                 let is_untracked = kind == FileChangeKind::Untracked;
                                 let (badge_txt, badge_bg, badge_fg) =
                                     file_kind_badge(kind, is_dark);
-                                let is_sel =
-                                    selected_wt.as_ref() == Some(&(entry.path.clone(), staged));
+                                let key = (entry.path.clone(), staged);
+                                let is_primary = selected_wt.as_ref() == Some(&key);
+                                let is_multi_sel = has_visible_multi
+                                    && !is_primary
+                                    && selected_wt_files.contains(&key);
+                                let is_sel = is_primary || is_multi_sel;
 
                                 let path_sel = entry.path.clone();
                                 let path_dbl = entry.path.clone();
                                 let path_btn = entry.path.clone();
                                 let path_dis = entry.path.clone();
                                 let path_ctx = entry.path.clone();
+                                let vis_order_click = visible_order.to_vec();
                                 let repo_sel = repo.clone();
                                 let repo_dbl = repo.clone();
                                 let repo_btn = repo.clone();
+                                let repo_ctx = repo.clone();
                                 let overlay_dis = overlay.clone();
                                 let overlay_ctx = overlay.clone();
 
@@ -511,17 +529,23 @@ fn render_tree_section(
                                     .w_full()
                                     .pl(indent)
                                     .pr(px(4.0))
-                                    .py(px(2.0))
+                                    .py(px(1.5))
                                     .gap(px(4.0))
                                     .rounded(px(4.0))
                                     .items_center()
                                     .cursor_pointer()
-                                    .when(is_sel, |el| el.bg(active_bg))
+                                    .when(is_primary, |el| el.bg(active_bg))
+                                    .when(is_multi_sel, |el| {
+                                        el.bg(multi_bg).border_l_2().border_color(rgb(0x3B82F6))
+                                    })
                                     .when(!is_sel, |el| {
                                         el.hover(|h| h.bg(theme.secondary.opacity(0.7)))
                                     })
                                     .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                                        if event.click_count == 2 {
+                                        let ctrl = event.modifiers.control
+                                            || event.modifiers.platform;
+                                        let shift = event.modifiers.shift;
+                                        if event.click_count == 2 && !ctrl && !shift {
                                             if staged {
                                                 repo_dbl.update(cx, |r, cx| {
                                                     r.run_unstage_file(path_dbl.clone(), cx);
@@ -533,9 +557,12 @@ fn render_tree_section(
                                             }
                                         } else {
                                             repo_sel.update(cx, |r, cx| {
-                                                r.select_working_tree_file(
+                                                r.click_working_tree_file(
                                                     path_sel.clone(),
                                                     staged,
+                                                    ctrl,
+                                                    shift,
+                                                    &vis_order_click,
                                                     cx,
                                                 );
                                             });
@@ -543,18 +570,57 @@ fn render_tree_section(
                                     })
                                     .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                                         cx.stop_propagation();
-                                        overlay_ctx.update(cx, |o, cx| {
-                                            o.open_menu(
-                                                ContextMenuKind::WorkingTreeItem {
-                                                    position: event.position,
-                                                    rel_path: path_ctx.clone(),
-                                                    is_dir: false,
-                                                    staged,
-                                                    items: vec![(path_ctx.clone(), is_untracked)],
-                                                },
-                                                cx,
-                                            );
-                                        });
+                                        let in_multi = {
+                                            let r = repo_ctx.read(cx);
+                                            r.visible_selected_wt_count() > 1
+                                                && r.selected_wt_files
+                                                    .contains(&(path_ctx.clone(), staged))
+                                        };
+                                        if in_multi {
+                                            let (unstaged_items, staged_paths, all_paths) =
+                                                repo_ctx.read(cx).selected_wt_items_grouped();
+                                            overlay_ctx.update(cx, |o, cx| {
+                                                o.open_menu(
+                                                    ContextMenuKind::WorkingTreeMultiSelection {
+                                                        position: event.position,
+                                                        unstaged_items,
+                                                        staged_paths,
+                                                        all_paths,
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        } else {
+                                            let already_primary = repo_ctx
+                                                .read(cx)
+                                                .selected_wt_file
+                                                .as_ref()
+                                                == Some(&(path_ctx.clone(), staged));
+                                            if !already_primary {
+                                                repo_ctx.update(cx, |r, cx| {
+                                                    r.select_working_tree_file(
+                                                        path_ctx.clone(),
+                                                        staged,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                            overlay_ctx.update(cx, |o, cx| {
+                                                o.open_menu(
+                                                    ContextMenuKind::WorkingTreeItem {
+                                                        position: event.position,
+                                                        rel_path: path_ctx.clone(),
+                                                        is_dir: false,
+                                                        staged,
+                                                        items: vec![(
+                                                            path_ctx.clone(),
+                                                            is_untracked,
+                                                        )],
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                     })
                                     .child(
                                         div()
@@ -904,6 +970,17 @@ pub fn render_changes_view(
     let collapsed = state.collapsed_groups.clone();
     let flat_mode = state.changes_flat_mode;
     let selected_wt = state.selected_wt_file.clone();
+    let selected_wt_files = state.selected_wt_files.clone();
+    let (multi_unstaged, multi_staged, multi_all_paths) = state.selected_wt_items_grouped();
+    let visible_selected_wt_count = multi_unstaged.len() + multi_staged.len();
+    let visible_order = visible_wt_file_order(
+        &state.working_tree.conflicted,
+        &state.working_tree.unstaged,
+        &state.working_tree.staged,
+        &state.changes_filter,
+        flat_mode,
+        &collapsed,
+    );
     let wt_diff = state.selected_wt_diff.clone();
     let selected_diff_lines = state.selected_diff_lines.clone();
     let diff_mode = state.diff_mode;
@@ -970,6 +1047,8 @@ pub fn render_changes_view(
         false,
         unstaged_rows,
         &selected_wt,
+        &selected_wt_files,
+        &visible_order,
         repo,
         overlay,
         cx,
@@ -986,6 +1065,8 @@ pub fn render_changes_view(
         true,
         staged_rows,
         &selected_wt,
+        &selected_wt_files,
+        &visible_order,
         repo,
         overlay,
         cx,
@@ -1079,6 +1160,135 @@ pub fn render_changes_view(
                         }),
                 ),
         )
+        .when(visible_selected_wt_count > 1, |col| {
+            let sel_count = visible_selected_wt_count;
+            let unstaged_paths: Vec<String> =
+                multi_unstaged.iter().map(|(p, _)| p.clone()).collect();
+            let unstaged_cnt = unstaged_paths.len();
+            let staged_cnt = multi_staged.len();
+            let all_cnt = multi_all_paths.len();
+            let repo_stage = repo.clone();
+            let repo_unstage = repo.clone();
+            let repo_stash = repo.clone();
+            let repo_clr = repo.clone();
+            let ov_discard = overlay.clone();
+            let discard_items = multi_unstaged.clone();
+            let staged_list = multi_staged.clone();
+            let stash_list = multi_all_paths.clone();
+            col.child(
+                h_flex()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .gap(px(4.0))
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(if is_dark {
+                        rgba(0x1E3A8A44)
+                    } else {
+                        rgba(0xEFF6FFFF)
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_dark {
+                                rgb(0x93C5FD)
+                            } else {
+                                rgb(0x1D4ED8)
+                            })
+                            .child(format!("已选 {sel_count} 项")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(3.0))
+                            .items_center()
+                            .when(unstaged_cnt > 0, |bar| {
+                                let paths = unstaged_paths.clone();
+                                bar.child(
+                                    Button::new("wt-multi-stage")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(is_busy)
+                                        .label(format!("暂存 {unstaged_cnt}"))
+                                        .on_click(move |_, _, cx| {
+                                            let lbl = format!("批量暂存 {unstaged_cnt} 个文件");
+                                            repo_stage.update(cx, |r, cx| {
+                                                r.run_stage_paths(paths.clone(), lbl, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(staged_cnt > 0, |bar| {
+                                let paths = staged_list.clone();
+                                bar.child(
+                                    Button::new("wt-multi-unstage")
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(is_busy)
+                                        .label(format!("取消暂存 {staged_cnt}"))
+                                        .on_click(move |_, _, cx| {
+                                            let lbl = format!("批量取消暂存 {staged_cnt} 个文件");
+                                            repo_unstage.update(cx, |r, cx| {
+                                                r.run_unstage_paths(paths.clone(), lbl, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(all_cnt > 0, |bar| {
+                                let paths = stash_list.clone();
+                                bar.child(
+                                    Button::new("wt-multi-stash")
+                                        .outline()
+                                        .xsmall()
+                                        .disabled(is_busy)
+                                        .label("储藏")
+                                        .on_click(move |_, _, cx| {
+                                            let lbl = format!("储藏选中的 {all_cnt} 个文件");
+                                            repo_stash.update(cx, |r, cx| {
+                                                r.run_stash_paths(paths.clone(), lbl, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(unstaged_cnt > 0, |bar| {
+                                let items = discard_items.clone();
+                                bar.child(
+                                    Button::new("wt-multi-discard")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(is_busy)
+                                        .label("丢弃")
+                                        .on_click(move |_, _, cx| {
+                                            ov_discard.update(cx, |o, cx| {
+                                                o.open_confirm(
+                                                    ConfirmModalKind::DiscardPaths {
+                                                        label: format!("选中的 {unstaged_cnt} 个文件"),
+                                                        items: items.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("wt-multi-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("×")
+                                    .on_click(move |_, _, cx| {
+                                        repo_clr.update(cx, |r, cx| {
+                                            r.clear_wt_multi_selection(cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        })
         .child(div().flex_1().w_full().min_h_0().child(left_trees));
 
     let (diff_search_active_idx, diff_scroll_handle) = {

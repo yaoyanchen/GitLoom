@@ -80,6 +80,20 @@ pub fn render_sidebar(
         })
         .cloned()
         .collect();
+    let worktrees: Vec<_> = state
+        .worktrees
+        .iter()
+        .filter(|wt| {
+            filter.is_empty()
+                || wt.name.to_lowercase().contains(&filter)
+                || wt.path.to_lowercase().contains(&filter)
+                || wt
+                    .branch
+                    .as_deref()
+                    .is_some_and(|b| b.to_lowercase().contains(&filter))
+        })
+        .cloned()
+        .collect();
     let branch_sort = state.branch_sort;
     let tag_sort = state.tag_sort;
     let commit_order: std::collections::HashMap<&str, usize> = state
@@ -215,12 +229,12 @@ pub fn render_sidebar(
         h_flex()
             .id((id_prefix, idx))
             .pl(px(indent_px))
-            .pr(px(8.0))
-            .py(px(4.0))
-            .rounded(px(5.0))
+            .pr(px(6.0))
+            .py(px(1.5))
+            .rounded(px(4.0))
             .justify_between()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .cursor_pointer()
             .hover(|h| h.bg(theme.secondary))
             .on_click(move |_, _, cx| {
@@ -258,14 +272,14 @@ pub fn render_sidebar(
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(if is_head {
                         Icon::new(IconName::Check)
-                            .size(px(13.0))
+                            .size(px(12.0))
                             .text_color(rgb(0x16A34A))
                     } else {
                         Icon::new(IconName::GitBranch)
-                            .size(px(13.0))
+                            .size(px(12.0))
                             .text_color(theme.muted_foreground)
                     })
                     .child(
@@ -273,7 +287,7 @@ pub fn render_sidebar(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(12.0))
                             .when(is_head, |d| {
                                 d.font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
@@ -297,8 +311,8 @@ pub fn render_sidebar(
         .id("tine-sidebar")
         .size_full()
         .bg(theme.sidebar)
-        .p(px(10.0))
-        .gap(px(10.0))
+        .p(px(8.0))
+        .gap(px(6.0))
         .child(
             // 仓库标题行
             h_flex()
@@ -540,17 +554,17 @@ pub fn render_sidebar(
                                 let key_for_click = group_key.clone();
 
                                 v_flex()
-                                    .gap(px(1.0))
+                                    .gap(px(0.5))
                                     .child(
                                         h_flex()
                                             .id(("local-folder", g_idx))
                                             .px(px(6.0))
-                                            .py(px(4.0))
-                                            .gap(px(5.0))
-                                            .rounded(px(5.0))
+                                            .py(px(1.5))
+                                            .gap(px(4.0))
+                                            .rounded(px(4.0))
                                             .items_center()
                                             .cursor_pointer()
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.0))
                                             .text_color(theme.sidebar_foreground)
                                             .hover(|h| h.bg(theme.secondary))
                                             .on_click(move |_, _, cx| {
@@ -692,18 +706,18 @@ pub fn render_sidebar(
                                     let child_count = children.len();
 
                                     v_flex()
-                                        .gap(px(1.0))
+                                        .gap(px(0.5))
                                         .child(
                                             h_flex()
                                                 .id(("remote-folder", g_idx))
                                                 .px(px(6.0))
-                                                .py(px(4.0))
-                                                .gap(px(5.0))
-                                                .rounded(px(5.0))
+                                                .py(px(1.5))
+                                                .gap(px(4.0))
+                                                .rounded(px(4.0))
                                                 .items_center()
                                                 .justify_between()
                                                 .cursor_pointer()
-                                                .text_size(px(13.0))
+                                                .text_size(px(12.0))
                                                 .text_color(theme.sidebar_foreground)
                                                 .hover(|h| h.bg(theme.secondary))
                                                 .on_click(move |_, _, cx| {
@@ -876,12 +890,12 @@ pub fn render_sidebar(
                             h_flex()
                                 .id(("tag-item", idx))
                                 .px(px(10.0))
-                                .py(px(4.0))
-                                .gap(px(6.0))
-                                .rounded(px(5.0))
+                                .py(px(1.5))
+                                .gap(px(5.0))
+                                .rounded(px(4.0))
                                 .items_center()
                                 .cursor_pointer()
-                                .text_size(px(13.0))
+                                .text_size(px(12.0))
                                 .text_color(theme.sidebar_foreground)
                                 .hover(|h| h.bg(theme.secondary))
                                 .on_mouse_down(MouseButton::Right, move |event, _, cx| {
@@ -999,12 +1013,12 @@ pub fn render_sidebar(
                                 h_flex()
                                     .id(("stash-item", idx))
                                     .px(px(10.0))
-                                    .py(px(4.0))
-                                    .gap(px(6.0))
-                                    .rounded(px(5.0))
+                                    .py(px(1.5))
+                                    .gap(px(5.0))
+                                    .rounded(px(4.0))
                                     .items_center()
                                     .cursor_pointer()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.0))
                                     .when(is_active, |row| {
                                         row.bg(active_nav_bg)
                                             .text_color(active_nav_fg)
@@ -1141,13 +1155,13 @@ pub fn render_sidebar(
                                 h_flex()
                                     .id(("submodule-item", idx))
                                     .px(px(10.0))
-                                    .py(px(4.0))
-                                    .gap(px(6.0))
-                                    .rounded(px(5.0))
+                                    .py(px(1.5))
+                                    .gap(px(5.0))
+                                    .rounded(px(4.0))
                                     .items_center()
                                     .justify_between()
                                     .cursor_pointer()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.0))
                                     .text_color(theme.sidebar_foreground)
                                     .hover(|h| h.bg(theme.secondary))
                                     .on_mouse_down(MouseButton::Left, move |event, _, cx| {
@@ -1202,6 +1216,217 @@ pub fn render_sidebar(
                                                 .text_size(px(10.5))
                                                 .text_color(badge_fg)
                                                 .child(sm.status.label()),
+                                        )
+                                    })
+                            }))
+                        })
+                })
+                .child({
+                    // 工作树 (Worktrees)
+                    let wt_collapsed = collapsed.contains("section/worktrees");
+                    let wt_count = worktrees.len();
+                    let has_prunable = worktrees.iter().any(|w| w.is_prunable);
+                    let repo_toggle_wt = repo.clone();
+                    let ov_wt_hdr = overlay.clone();
+                    v_flex()
+                        .gap(px(1.0))
+                        .child(
+                            h_flex()
+                                .id("sidebar-hdr-worktrees")
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .gap(px(4.0))
+                                .rounded(px(4.0))
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|h| h.bg(theme.secondary))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted_foreground)
+                                .on_click(move |_, _, cx| {
+                                    repo_toggle_wt.update(cx, |r, cx| {
+                                        r.toggle_group("section/worktrees".to_string(), cx);
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                    cx.stop_propagation();
+                                    ov_wt_hdr.update(cx, |o, cx| {
+                                        o.open_menu(
+                                            ContextMenuKind::WorktreesHeader {
+                                                position: event.position,
+                                                has_prunable,
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            Icon::new(if wt_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .size(px(11.0)),
+                                        )
+                                        .child("工作树"),
+                                )
+                                .when(wt_count > 0, |hdr| {
+                                    hdr.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(wt_count.to_string()),
+                                    )
+                                }),
+                        )
+                        .when(!wt_collapsed && worktrees.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child("暂无工作树（右键标题可添加）"),
+                            )
+                        })
+                        .when(!wt_collapsed, |el| {
+                            el.children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
+                                let is_current = crate::git::cli::same_repo_path(
+                                    &repo_root,
+                                    std::path::Path::new(&wt.path),
+                                );
+                                let app_dbl = app_state.clone();
+                                let open_path = std::path::PathBuf::from(&wt.path);
+                                let ov_wt = overlay.clone();
+                                let wt_path_ctx = wt.path.clone();
+                                let wt_name_ctx = wt.name.clone();
+                                let wt_is_main = wt.is_main;
+                                let wt_is_locked = wt.is_locked;
+                                let wt_is_prunable = wt.is_prunable;
+                                let display_label = match &wt.branch {
+                                    Some(br) => format!("{} ({})", wt.name, br),
+                                    None if wt.is_detached => {
+                                        let short: String = wt
+                                            .head_oid
+                                            .as_deref()
+                                            .unwrap_or("")
+                                            .chars()
+                                            .take(7)
+                                            .collect();
+                                        if short.is_empty() {
+                                            format!("{} (分离头)", wt.name)
+                                        } else {
+                                            format!("{} ({short})", wt.name)
+                                        }
+                                    }
+                                    None => wt.name.clone(),
+                                };
+                                let badge_info = if wt.is_prunable {
+                                    Some(("缺失", amber_bg, amber_fg))
+                                } else if wt.is_locked {
+                                    Some(("锁定", amber_bg, amber_fg))
+                                } else if is_current {
+                                    Some(("当前", active_nav_bg, active_nav_fg))
+                                } else if wt.is_main {
+                                    let bg = if is_dark {
+                                        rgba(0x37415188)
+                                    } else {
+                                        rgba(0xF3F4F6FF)
+                                    };
+                                    let fg = if is_dark {
+                                        rgb(0x9CA3AF)
+                                    } else {
+                                        rgb(0x4B5563)
+                                    };
+                                    Some(("主", bg, fg))
+                                } else {
+                                    None
+                                };
+
+                                h_flex()
+                                    .id(("worktree-item", idx))
+                                    .px(px(10.0))
+                                    .py(px(1.5))
+                                    .gap(px(5.0))
+                                    .rounded(px(4.0))
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .when(is_current, |row| {
+                                        row.font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                    })
+                                    .when(!is_current, |row| {
+                                        row.text_color(theme.sidebar_foreground)
+                                    })
+                                    .hover(|h| h.bg(theme.secondary))
+                                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                        if event.click_count == 2
+                                            && !is_current
+                                            && !wt_is_prunable
+                                        {
+                                            app_dbl.update(cx, |s, cx| {
+                                                let _ = s.open_repo(open_path.clone(), cx);
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                        cx.stop_propagation();
+                                        ov_wt.update(cx, |o, cx| {
+                                            o.open_menu(
+                                                ContextMenuKind::WorktreeItem {
+                                                    position: event.position,
+                                                    path: wt_path_ctx.clone(),
+                                                    name: wt_name_ctx.clone(),
+                                                    is_main: wt_is_main,
+                                                    is_current,
+                                                    is_locked: wt_is_locked,
+                                                    is_prunable: wt_is_prunable,
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .size(px(12.0))
+                                                    .text_color(if is_current {
+                                                        rgb(0x16A34A).into()
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(display_label),
+                                            ),
+                                    )
+                                    .when_some(badge_info, |row, (lbl, bg, fg)| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.0))
+                                                .py(px(0.5))
+                                                .rounded(px(3.0))
+                                                .bg(bg)
+                                                .text_size(px(10.0))
+                                                .text_color(fg)
+                                                .child(lbl),
                                         )
                                     })
                             }))
