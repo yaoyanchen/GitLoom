@@ -1,5 +1,6 @@
 pub mod activity_log;
 pub mod avatar;
+pub mod branch_switcher;
 pub mod changes_view;
 pub mod clone_dialog;
 pub mod command_palette;

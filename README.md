@@ -103,6 +103,7 @@ cargo test               # 运行单元测试
 | `Ctrl + Shift + L` | 打开拉取（Pull）弹窗 |
 | `Ctrl + Shift + P` | 打开推送（Push）弹窗 |
 | `Ctrl + Shift + S` | 打开储藏（Stash）弹窗 |
+| `Ctrl + B` | 快速切换分支（模糊搜索检出） |
 | `Ctrl + Shift + B` | 新建分支 |
 | `Ctrl + Shift + G` | 新建标签 |
 | `Ctrl + Enter` | 在提交输入框中快速提交 |

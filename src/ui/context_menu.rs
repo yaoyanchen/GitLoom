@@ -11,6 +11,7 @@ use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, SortOrder, StatusBannerKind};
 use std::path::PathBuf;
 
+use crate::ui::branch_switcher::BranchSwitcherState;
 use crate::ui::clone_dialog::CloneDialogState;
 use crate::ui::command_palette::CommandPaletteState;
 use crate::ui::fetch_dialog::FetchDialogState;
@@ -118,6 +119,21 @@ pub enum InputModalKind {
 }
 
 #[derive(Clone, Debug)]
+pub enum CheckoutTarget {
+    Branch { name: String, is_remote: bool },
+    Commit { oid: String, short_oid: String },
+}
+
+impl CheckoutTarget {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Branch { name, .. } => format!("分支「{name}」"),
+            Self::Commit { short_oid, .. } => format!("提交 {short_oid}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum ConfirmModalKind {
     DiscardFile {
         path: String,
@@ -145,6 +161,14 @@ pub enum ConfirmModalKind {
     },
     DeleteBranch {
         branch_name: String,
+    },
+    ForceDeleteBranch {
+        branch_name: String,
+    },
+    DirtyCheckout {
+        target: CheckoutTarget,
+        changed_count: usize,
+        has_conflicts: bool,
     },
     DeleteRemoteBranch {
         remote: String,
@@ -179,6 +203,7 @@ pub struct UiOverlayState {
     pub remote: Option<RemoteDialogState>,
     pub clone_dialog: Option<CloneDialogState>,
     pub command_palette: Option<CommandPaletteState>,
+    pub branch_switcher: Option<BranchSwitcherState>,
     pub show_settings: bool,
     pub show_activity_log: bool,
     pub activity_log_only_errors: bool,
@@ -200,6 +225,23 @@ impl UiOverlayState {
             || self.remote.is_some()
             || self.clone_dialog.is_some()
             || self.command_palette.is_some()
+            || self.branch_switcher.is_some()
+            || self.show_settings
+            || self.show_shortcuts
+    }
+
+    /// 是否存在正在交互的模态业务弹窗（用于避免异步回调自动弹出确认框顶掉用户正在填写的弹窗）
+    pub fn has_blocking_modal(&self) -> bool {
+        self.modal.is_some()
+            || self.confirm.is_some()
+            || self.fetch.is_some()
+            || self.pull.is_some()
+            || self.push.is_some()
+            || self.rebase.is_some()
+            || self.stash.is_some()
+            || self.merge_editor.is_some()
+            || self.remote.is_some()
+            || self.clone_dialog.is_some()
             || self.show_settings
             || self.show_shortcuts
     }
@@ -497,6 +539,28 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_branch_switcher(
+        &mut self,
+        switcher_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all(cx);
+        self.branch_switcher = Some(BranchSwitcherState::default());
+        switcher_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+            inp.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_branch_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.branch_switcher.is_some() {
+            self.branch_switcher = None;
+            cx.notify();
+        }
+    }
+
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.close_all(cx);
         self.show_settings = true;
@@ -544,11 +608,73 @@ impl UiOverlayState {
             self.remote = None;
             self.clone_dialog = None;
             self.command_palette = None;
+            self.branch_switcher = None;
             self.show_settings = false;
             self.show_shortcuts = false;
             self._remote_test_task = None;
             cx.notify();
         }
+    }
+}
+
+/// 检出分支前的脏工作区检测：按路径去重统计变更文件，有未提交更改时弹出引导弹窗
+pub fn request_checkout_branch(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    branch_name: String,
+    is_remote: bool,
+    cx: &mut App,
+) {
+    let (changed_count, has_conflicts) = {
+        let wt = &repo.read(cx).working_tree;
+        (wt.unique_file_count(), wt.has_conflicts())
+    };
+    if changed_count > 0 {
+        overlay.update(cx, |o, cx| {
+            o.open_confirm(
+                ConfirmModalKind::DirtyCheckout {
+                    target: CheckoutTarget::Branch {
+                        name: branch_name,
+                        is_remote,
+                    },
+                    changed_count,
+                    has_conflicts,
+                },
+                cx,
+            );
+        });
+    } else {
+        repo.update(cx, |r, cx| {
+            r.run_checkout_branch(branch_name, is_remote, cx);
+        });
+    }
+}
+
+/// 检出提交前的脏工作区检测：按路径去重统计变更文件，有未提交更改时弹出引导弹窗
+pub fn request_checkout_commit(
+    overlay: &Entity<UiOverlayState>,
+    repo: &Entity<RepoState>,
+    oid: String,
+    cx: &mut App,
+) {
+    let (changed_count, has_conflicts) = {
+        let wt = &repo.read(cx).working_tree;
+        (wt.unique_file_count(), wt.has_conflicts())
+    };
+    if changed_count > 0 {
+        let short_oid: String = oid.chars().take(7).collect();
+        overlay.update(cx, |o, cx| {
+            o.open_confirm(
+                ConfirmModalKind::DirtyCheckout {
+                    target: CheckoutTarget::Commit { oid, short_oid },
+                    changed_count,
+                    has_conflicts,
+                },
+                cx,
+            );
+        });
+    } else {
+        repo.update(cx, |r, cx| r.run_checkout_commit(oid, cx));
     }
 }
 
@@ -698,7 +824,7 @@ pub fn render_context_menu_overlay(
                     theme,
                     move |_, _, cx| {
                         o1.update(cx, |s, cx| s.close_menu(cx));
-                        r1.update(cx, |r, cx| r.run_checkout_branch(bn1.clone(), is_remote, cx));
+                        request_checkout_branch(&o1, &r1, bn1.clone(), is_remote, cx);
                     },
                 )
                 .into_any_element(),
@@ -1326,7 +1452,7 @@ pub fn render_context_menu_overlay(
                     theme,
                     move |_, _, cx| {
                         o4.update(cx, |s, cx| s.close_menu(cx));
-                        r4.update(cx, |r, cx| r.run_checkout_commit(oid4.clone(), cx));
+                        request_checkout_commit(&o4, &r4, oid4.clone(), cx);
                     },
                 )
                 .into_any_element(),
@@ -1845,7 +1971,7 @@ pub fn render_context_menu_overlay(
                     theme,
                     move |_, _, cx| {
                         o1.update(cx, |s, cx| s.close_menu(cx));
-                        r1.update(cx, |r, cx| r.run_checkout_commit(oid1.clone(), cx));
+                        request_checkout_commit(&o1, &r1, oid1.clone(), cx);
                     },
                 )
                 .into_any_element(),
@@ -3111,6 +3237,36 @@ pub fn render_confirm_modal_overlay(
             format!("确定删除本地分支「{branch_name}」吗？"),
             "删除分支",
         ),
+        ConfirmModalKind::ForceDeleteBranch { branch_name, .. } => (
+            "分支尚未完全合并",
+            format!("分支「{branch_name}」包含尚未合并到当前分支的提交。是否强制删除 (-D)？强制删除后可尝试在 Reflog 中找回。"),
+            "强制删除 (-D)",
+        ),
+        ConfirmModalKind::DirtyCheckout {
+            target,
+            changed_count,
+            has_conflicts,
+        } => {
+            if *has_conflicts {
+                (
+                    "工作区存在未解决的合并冲突",
+                    format!(
+                        "当前工作区存在未解决的合并冲突（共 {changed_count} 个变更文件），无法自动储藏。请先解决冲突后再切换到{}。",
+                        target.display_label()
+                    ),
+                    "直接切换",
+                )
+            } else {
+                (
+                    "工作区存在未提交更改",
+                    format!(
+                        "当前工作区有 {changed_count} 个未提交的文件更改，直接切换到{}可能产生冲突。推荐先自动储藏再切换（切换后可在「储藏列表」恢复）。",
+                        target.display_label()
+                    ),
+                    "储藏并切换",
+                )
+            }
+        }
         ConfirmModalKind::DeleteRemoteBranch { full_name, .. } => (
             "确认删除远端分支",
             format!("确定删除远端分支「{full_name}」吗？此操作将直接删除远程仓库上的分支。"),
@@ -3185,7 +3341,29 @@ pub fn render_confirm_modal_overlay(
                                     .child(message),
                             ),
                     )
-                    .child(
+                    .child({
+                        let is_dirty_stash_primary = matches!(
+                            confirm,
+                            ConfirmModalKind::DirtyCheckout {
+                                has_conflicts: false,
+                                ..
+                            }
+                        );
+                        let dirty_target_for_direct = match &confirm {
+                            ConfirmModalKind::DirtyCheckout {
+                                target,
+                                has_conflicts: false,
+                                ..
+                            } => Some(target.clone()),
+                            _ => None,
+                        };
+                        let overlay_direct = overlay.clone();
+                        let repo_direct = repo.clone();
+                        let ok_btn = if is_dirty_stash_primary {
+                            Button::new("confirm-danger-ok").primary()
+                        } else {
+                            Button::new("confirm-danger-ok").danger()
+                        };
                         h_flex()
                             .w_full()
                             .justify_end()
@@ -3199,9 +3377,34 @@ pub fn render_confirm_modal_overlay(
                                         overlay_cancel.update(cx, |s, cx| s.close_confirm(cx));
                                     }),
                             )
+                            .when_some(dirty_target_for_direct, |row, target| {
+                                row.child(
+                                    Button::new("confirm-dirty-direct")
+                                        .outline()
+                                        .small()
+                                        .label("直接切换")
+                                        .on_click(move |_, _, cx| {
+                                            overlay_direct.update(cx, |s, cx| s.close_confirm(cx));
+                                            match &target {
+                                                CheckoutTarget::Branch { name, is_remote } => {
+                                                    let n = name.clone();
+                                                    let rem = *is_remote;
+                                                    repo_direct.update(cx, |r, cx| {
+                                                        r.run_checkout_branch(n, rem, cx)
+                                                    });
+                                                }
+                                                CheckoutTarget::Commit { oid, .. } => {
+                                                    let o = oid.clone();
+                                                    repo_direct.update(cx, |r, cx| {
+                                                        r.run_checkout_commit(o, cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                            })
                             .child(
-                                Button::new("confirm-danger-ok")
-                                    .danger()
+                                ok_btn
                                     .small()
                                     .label(confirm_label)
                                     .on_click(move |_, _, cx| {
@@ -3252,6 +3455,50 @@ pub fn render_confirm_modal_overlay(
                                                     r.run_delete_branch(b, false, cx)
                                                 });
                                             }
+                                            ConfirmModalKind::ForceDeleteBranch {
+                                                branch_name,
+                                                ..
+                                            } => {
+                                                let b = branch_name.clone();
+                                                repo_ok.update(cx, |r, cx| {
+                                                    r.run_delete_branch(b, true, cx)
+                                                });
+                                            }
+                                            ConfirmModalKind::DirtyCheckout {
+                                                target,
+                                                has_conflicts,
+                                                ..
+                                            } => {
+                                                match target {
+                                                    CheckoutTarget::Branch { name, is_remote } => {
+                                                        let n = name.clone();
+                                                        let rem = *is_remote;
+                                                        let conflict = *has_conflicts;
+                                                        repo_ok.update(cx, |r, cx| {
+                                                            if conflict {
+                                                                r.run_checkout_branch(n, rem, cx);
+                                                            } else {
+                                                                r.run_stash_and_checkout_branch(
+                                                                    n, rem, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                    CheckoutTarget::Commit { oid, .. } => {
+                                                        let o = oid.clone();
+                                                        let conflict = *has_conflicts;
+                                                        repo_ok.update(cx, |r, cx| {
+                                                            if conflict {
+                                                                r.run_checkout_commit(o, cx);
+                                                            } else {
+                                                                r.run_stash_and_checkout_commit(
+                                                                    o, cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }
                                             ConfirmModalKind::DeleteRemoteBranch {
                                                 remote,
                                                 branch,
@@ -3281,8 +3528,8 @@ pub fn render_confirm_modal_overlay(
                                             }
                                         }
                                     }),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .into_any_element(),
     )
@@ -3302,6 +3549,8 @@ mod tests {
             ahead: 0,
             behind: 0,
             upstream: upstream.map(str::to_string),
+            tip_time: None,
+            tip_summary: None,
         }
     }
 

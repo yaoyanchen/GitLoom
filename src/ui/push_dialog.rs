@@ -654,6 +654,8 @@ mod tests {
             ahead: 0,
             behind: 0,
             upstream: upstream.map(str::to_string),
+            tip_time: None,
+            tip_summary: None,
         }
     }
 

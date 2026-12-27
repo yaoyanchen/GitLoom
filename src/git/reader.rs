@@ -80,11 +80,14 @@ impl GitReader {
                 if kind == BranchType::Remote && name.ends_with("/HEAD") {
                     continue;
                 }
-                let target_oid = branch
-                    .get()
-                    .peel_to_commit()
-                    .map(|c| c.id().to_string())
-                    .unwrap_or_default();
+                let (target_oid, tip_time, tip_summary) = match branch.get().peel_to_commit() {
+                    Ok(c) => (
+                        c.id().to_string(),
+                        Some(c.time().seconds()),
+                        c.summary().map(ToOwned::to_owned),
+                    ),
+                    Err(_) => (String::new(), None, None),
+                };
                 let is_head = kind == BranchType::Local && branch.is_head();
 
                 let (ahead, behind) = if kind == BranchType::Local {
@@ -110,6 +113,8 @@ impl GitReader {
                     ahead,
                     behind,
                     upstream,
+                    tip_time,
+                    tip_summary,
                 });
             }
         }
@@ -788,6 +793,15 @@ impl GitReader {
     }
 
     /// 读取仓库全部储藏（Stash）列表（按 stash@{0}, stash@{1}... 顺序）
+    /// 只读获取 `refs/stash` 指向的提交 OID（仓库无储藏时为 None），用于判断本次是否新建了储藏
+    pub fn stash_ref_oid(&self) -> Option<String> {
+        self.repo
+            .find_reference("refs/stash")
+            .ok()
+            .and_then(|r| r.target())
+            .map(|oid| oid.to_string())
+    }
+
     pub fn load_stashes(&mut self) -> Result<Vec<StashEntry>> {
         let mut raw: Vec<(usize, String, Oid)> = Vec::new();
         self.repo.stash_foreach(|index, message, oid| {

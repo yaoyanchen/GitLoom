@@ -28,6 +28,7 @@ pub enum PaletteAction {
     Pull,
     Push,
     Stash,
+    SwitchBranch,
     NewBranch,
     NewTag,
     RefreshRepo,
@@ -126,6 +127,13 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 keywords: "push 推送 上传".to_string(),
                 shortcut: Some("Ctrl+Shift+P"),
                 action: PaletteAction::Push,
+            },
+            PaletteItem {
+                title: "快速切换分支 (Switch Branch)".to_string(),
+                category: "Git",
+                keywords: "switch checkout branch 切换分支 检出分支".to_string(),
+                shortcut: Some("Ctrl+B"),
+                action: PaletteAction::SwitchBranch,
             },
             PaletteItem {
                 title: "新建分支 (New Branch)".to_string(),
@@ -329,6 +337,7 @@ pub fn execute_palette_action(
     stash_msg_input: &Entity<InputState>,
     clone_url_input: &Entity<InputState>,
     clone_name_input: &Entity<InputState>,
+    branch_switcher_input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -373,6 +382,13 @@ pub fn execute_palette_action(
             if active_repo.is_some() {
                 overlay.update(cx, |o, cx| {
                     o.open_stash_dialog(stash_msg_input, window, cx);
+                });
+            }
+        }
+        PaletteAction::SwitchBranch => {
+            if active_repo.is_some() {
+                overlay.update(cx, |o, cx| {
+                    o.open_branch_switcher(branch_switcher_input, window, cx);
                 });
             }
         }
@@ -533,6 +549,7 @@ pub fn render_command_palette_overlay(
     stash_msg_input: &Entity<InputState>,
     clone_url_input: &Entity<InputState>,
     clone_name_input: &Entity<InputState>,
+    branch_switcher_input: &Entity<InputState>,
     cx: &App,
 ) -> Option<AnyElement> {
     let state = overlay.read(cx).command_palette.clone()?;
@@ -626,6 +643,7 @@ pub fn render_command_palette_overlay(
                                 let stash_c = stash_msg_input.clone();
                                 let clone_url_c = clone_url_input.clone();
                                 let clone_name_c = clone_name_input.clone();
+                                let branch_sw_c = branch_switcher_input.clone();
                                 h_flex()
                                     .id(("palette-item", idx))
                                     .w_full()
@@ -647,6 +665,7 @@ pub fn render_command_palette_overlay(
                                             &stash_c,
                                             &clone_url_c,
                                             &clone_name_c,
+                                            &branch_sw_c,
                                             window,
                                             cx,
                                         );

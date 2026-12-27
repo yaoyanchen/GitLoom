@@ -701,7 +701,7 @@ pub fn submit_commit_from_inputs(
     repo: &Entity<RepoState>,
     commit_subject_input: &Entity<InputState>,
     commit_body_input: &Entity<EditorState>,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut App,
 ) {
     let (staged_count, amend_mode) = {
@@ -730,14 +730,9 @@ pub fn submit_commit_from_inputs(
         });
         return;
     }
+    // 提交成功后由 RepoState 清空该仓库草稿并通知 WorkspaceView 清空输入框，避免提交失败丢失草稿
     repo.update(cx, |r, cx| {
         r.run_commit_with_amend(subject, body, amend_mode, cx)
-    });
-    commit_subject_input.update(cx, |inp, cx| {
-        inp.set_value(String::new(), window, cx);
-    });
-    commit_body_input.update(cx, |ed, cx| {
-        ed.set_value(String::new(), window, cx);
     });
 }
 
@@ -903,25 +898,25 @@ pub fn render_changes_view(
         .size_full()
         .bg(theme.sidebar)
         .child(
-            // 顶部紧凑过滤栏 + 树状/扁平切换（28px）
+            // 顶部过滤栏 + 树状/扁平切换（34px）
             h_flex()
                 .w_full()
-                .h(px(28.0))
-                .px(px(6.0))
-                .gap(px(4.0))
+                .h(px(34.0))
+                .px(px(8.0))
+                .gap(px(6.0))
                 .items_center()
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.title_bar)
-                .child(div().flex_1().min_w_0().child(Input::new(changes_filter_input).xsmall()))
+                .child(div().flex_1().min_w_0().child(Input::new(changes_filter_input).small()))
                 .when(!filter_q.is_empty(), |bar| {
                     bar.child(
                         div()
                             .id("wt-filter-clear")
-                            .px(px(4.0))
-                            .rounded(px(3.0))
+                            .px(px(5.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(theme.muted_foreground)
                             .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
                             .on_click(move |_, window, cx| {
@@ -937,7 +932,7 @@ pub fn render_changes_view(
                 })
                 .child(
                     Button::new("wt-toggle-flat-mode")
-                        .xsmall()
+                        .small()
                         .with_variant(if flat_mode {
                             ButtonVariant::Primary
                         } else {
@@ -970,8 +965,8 @@ pub fn render_changes_view(
                 .child(
                     h_flex()
                         .w_full()
-                        .h(px(28.0))
-                        .px(px(8.0))
+                        .h(px(34.0))
+                        .px(px(10.0))
                         .gap(px(6.0))
                         .items_center()
                         .justify_between()
@@ -984,7 +979,7 @@ pub fn render_changes_view(
                                 .min_w_0()
                                 .truncate()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_size(px(12.0))
+                                .text_size(px(12.5))
                                 .text_color(theme.foreground)
                                 .child(match &selected_wt {
                                     Some((path, true)) => format!("[已暂存] {path}"),
@@ -1004,7 +999,7 @@ pub fn render_changes_view(
                                     bar.child(
                                         Button::new("wt-file-history")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label("历史")
                                             .on_click(move |_, _, cx| {
                                                 r_hist.update(cx, |r, cx| {
@@ -1020,7 +1015,7 @@ pub fn render_changes_view(
                                     .child(
                                         Button::new("wt-file-blame")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label("Blame")
                                             .on_click(move |_, _, cx| {
                                                 r_blame.update(cx, |r, cx| {
@@ -1034,7 +1029,7 @@ pub fn render_changes_view(
                                             }),
                                     )
                                     .child(
-                                        div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border),
+                                        div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(theme.border),
                                     )
                                 })
                                 .child(render_diff_controls(
@@ -1234,10 +1229,12 @@ pub fn render_changes_view(
                                             .text_color(theme.foreground)
                                             .hover(|h| h.bg(theme.secondary))
                                             .on_click(move |_, window, cx| {
+                                                let draft = msg_fill.clone();
                                                 subj_c.update(cx, |inp, cx| {
                                                     inp.set_value(msg_fill.clone(), window, cx);
                                                 });
                                                 repo_c.update(cx, |r, cx| {
+                                                    r.set_commit_draft_subject(draft);
                                                     r.close_commit_history_menu(cx);
                                                 });
                                             })
@@ -1252,19 +1249,19 @@ pub fn render_changes_view(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(commit_subject_input).xsmall()),
+                                .child(Input::new(commit_subject_input).small()),
                         )
                         .child(
                             div()
                                 .flex_none()
                                 .px(px(4.0))
                                 .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.0))
+                                .text_size(px(12.0))
                                 .text_color(if subject_char_count > 72 {
                                     Hsla::from(rgb(0xEF4444))
                                 } else if subject_char_count > 50 {
@@ -1276,7 +1273,7 @@ pub fn render_changes_view(
                         )
                         .child(
                             Button::new("btn-commit-history-menu")
-                                .xsmall()
+                                .small()
                                 .with_variant(if show_history_menu {
                                     ButtonVariant::Primary
                                 } else {
@@ -1292,7 +1289,7 @@ pub fn render_changes_view(
                 .child(
                     div()
                         .w_full()
-                        .h(px(62.0))
+                        .h(px(72.0))
                         .rounded(px(5.0))
                         .bg(theme.background)
                         .border_1()
@@ -1320,7 +1317,7 @@ pub fn render_changes_view(
                                 .gap(px(10.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.0))
                                         .text_color(if conflicted_count > 0 {
                                             Hsla::from(rgb(0xEF4444))
                                         } else {
@@ -1353,6 +1350,8 @@ pub fn render_changes_view(
                                                     r.set_amend_mode(next, cx);
                                                 });
                                                 if let Some((s, b)) = prefill {
+                                                    let s_draft = s.clone();
+                                                    let b_draft = b.clone();
                                                     subj_amend.update(cx, |inp, cx| {
                                                         inp.set_value(s, window, cx);
                                                     });
@@ -1361,6 +1360,12 @@ pub fn render_changes_view(
                                                             ed.set_value(b, window, cx);
                                                         });
                                                     }
+                                                    repo_amend.update(cx, |r, _| {
+                                                        r.set_commit_draft_subject(s_draft);
+                                                        if !b_draft.is_empty() {
+                                                            r.set_commit_draft_body(b_draft);
+                                                        }
+                                                    });
                                                 }
                                             }),
                                     )
@@ -1383,14 +1388,14 @@ pub fn render_changes_view(
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .text_color(theme.muted_foreground)
                                         .child("Ctrl+Enter"),
                                 )
                                 .child(
                                     Button::new("btn-commit-submit")
                                         .primary()
-                                        .xsmall()
+                                        .small()
                                         .label(if is_busy {
                                             "处理中...".to_string()
                                         } else if amend_mode && commit_and_push {

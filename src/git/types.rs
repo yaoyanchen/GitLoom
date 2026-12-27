@@ -97,6 +97,12 @@ pub struct BranchInfo {
     pub behind: usize,
     /// 本地分支的上游跟踪分支（如 `origin/main`），未设置时为 None
     pub upstream: Option<String>,
+    /// 分支最新提交的 Unix 时间戳（秒）
+    #[serde(default)]
+    pub tip_time: Option<i64>,
+    /// 分支最新提交的标题摘要
+    #[serde(default)]
+    pub tip_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,7 +152,7 @@ pub enum RepoOperationState {
     Reverting,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub old_lineno: Option<u32>,
     pub new_lineno: Option<u32>,
@@ -154,7 +160,7 @@ pub struct DiffLine {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffHunk {
     pub header: String,
     pub old_start: u32,
@@ -202,6 +208,24 @@ pub struct WorkingTreeStatus {
 impl WorkingTreeStatus {
     pub fn total_count(&self) -> usize {
         self.conflicted.len() + self.staged.len() + self.unstaged.len()
+    }
+
+    /// 按路径去重后的未提交变更文件总数（避免同一文件同时在暂存/未暂存区被重复计数）
+    pub fn unique_file_count(&self) -> usize {
+        let mut paths = std::collections::HashSet::new();
+        for f in self
+            .conflicted
+            .iter()
+            .chain(self.staged.iter())
+            .chain(self.unstaged.iter())
+        {
+            paths.insert(f.path.as_str());
+        }
+        paths.len()
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicted.is_empty()
     }
 }
 

@@ -519,17 +519,17 @@ pub(crate) fn render_diff_controls(
     h_flex()
         .flex_none()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .child(
             h_flex()
                 .items_center()
                 .gap(px(2.0))
-                .child(div().w(px(120.0)).child(Input::new(diff_search_input).xsmall()))
+                .child(div().w(px(100.0)).child(Input::new(diff_search_input).small()))
                 .when(!search_q.trim().is_empty(), |row| {
                     row.child(
                         div()
-                            .px(px(3.0))
-                            .text_size(px(10.5))
+                            .px(px(4.0))
+                            .text_size(px(11.5))
                             .text_color(if hit_count > 0 {
                                 Hsla::from(rgb(0xD97706))
                             } else {
@@ -540,10 +540,10 @@ pub(crate) fn render_diff_controls(
                     .child(
                         div()
                             .id((id_prefix, 901usize))
-                            .px(px(4.0))
-                            .rounded(px(3.0))
+                            .px(px(5.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(theme.muted_foreground)
                             .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
                             .on_click(move |_, window, cx| {
@@ -558,10 +558,10 @@ pub(crate) fn render_diff_controls(
                     )
                 }),
         )
-        .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+        .child(div().w(px(1.0)).h(px(16.0)).mx(px(1.0)).bg(theme.border))
         .child(
             Button::new((id_prefix, 1usize))
-                .xsmall()
+                .small()
                 .with_variant(if ignore_ws {
                     ButtonVariant::Primary
                 } else {
@@ -575,7 +575,7 @@ pub(crate) fn render_diff_controls(
         .child(
             Button::new((id_prefix, 2usize))
                 .ghost()
-                .xsmall()
+                .small()
                 .label(format!("上下文:{ctx_label}"))
                 .on_click(move |_, _, cx| {
                     repo_ctx.update(cx, |r, cx| r.cycle_context_lines(cx));
@@ -583,7 +583,7 @@ pub(crate) fn render_diff_controls(
         )
         .child(
             Button::new((id_prefix, 6usize))
-                .xsmall()
+                .small()
                 .with_variant(if auto_split {
                     ButtonVariant::Primary
                 } else {
@@ -596,7 +596,7 @@ pub(crate) fn render_diff_controls(
         )
         .child(
             Button::new((id_prefix, 3usize))
-                .xsmall()
+                .small()
                 .with_variant(if wrap_lines {
                     ButtonVariant::Primary
                 } else {
@@ -607,10 +607,10 @@ pub(crate) fn render_diff_controls(
                     repo_wrap.update(cx, |r, cx| r.toggle_diff_wrap(cx));
                 }),
         )
-        .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(theme.border))
+        .child(div().w(px(1.0)).h(px(16.0)).mx(px(1.0)).bg(theme.border))
         .child(
             Button::new((id_prefix, 4usize))
-                .xsmall()
+                .small()
                 .with_variant(if diff_mode == DiffViewMode::Unified {
                     ButtonVariant::Primary
                 } else {
@@ -623,7 +623,7 @@ pub(crate) fn render_diff_controls(
         )
         .child(
             Button::new((id_prefix, 5usize))
-                .xsmall()
+                .small()
                 .with_variant(if diff_mode == DiffViewMode::SideBySide {
                     ButtonVariant::Primary
                 } else {
@@ -893,20 +893,7 @@ fn render_hunk_header(
         .join("\n");
     let copy_repo = repo_for_copy.cloned();
 
-    let mut actions = h_flex().flex_none().gap(px(4.0)).child(
-        Button::new(("hunk-copy", hunk_idx))
-            .ghost()
-            .xsmall()
-            .label("复制块")
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(hunk_code.clone()));
-                if let Some(r) = &copy_repo {
-                    r.update(cx, |s, cx| {
-                        s.show_feedback(StatusBannerKind::Success, "✓ 已复制当前代码块", cx);
-                    });
-                }
-            }),
-    );
+    let mut actions = h_flex().flex_none().items_center().gap(px(4.0));
 
     if let Some(ctx) = interactive {
         let staged = ctx.staged;
@@ -914,6 +901,19 @@ fn render_hunk_header(
         let overlay_discard = ctx.overlay.clone();
         let path_for_discard = file_path.to_string();
         actions = actions
+            .child(
+                Button::new(("hunk-stage-toggle", hunk_idx))
+                    .outline()
+                    .xsmall()
+                    .label(if staged { "取消暂存" } else { "暂存块" })
+                    .on_click(move |_, _, cx| {
+                        if staged {
+                            repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
+                        } else {
+                            repo_stage.update(cx, |r, cx| r.run_stage_hunk(hunk_idx, cx));
+                        }
+                    }),
+            )
             .when(!staged, |row| {
                 row.child(
                     Button::new(("hunk-discard", hunk_idx))
@@ -932,30 +932,34 @@ fn render_hunk_header(
                             });
                         }),
                 )
-            })
-            .child(
-                Button::new(("hunk-stage-toggle", hunk_idx))
-                    .outline()
-                    .xsmall()
-                    .label(if staged { "取消暂存" } else { "暂存块" })
-                    .on_click(move |_, _, cx| {
-                        if staged {
-                            repo_stage.update(cx, |r, cx| r.run_unstage_hunk(hunk_idx, cx));
-                        } else {
-                            repo_stage.update(cx, |r, cx| r.run_stage_hunk(hunk_idx, cx));
-                        }
-                    }),
-            );
+            });
     }
 
+    actions = actions.child(
+        Button::new(("hunk-copy", hunk_idx))
+            .ghost()
+            .xsmall()
+            .label("复制块")
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(hunk_code.clone()));
+                if let Some(r) = &copy_repo {
+                    r.update(cx, |s, cx| {
+                        s.show_feedback(StatusBannerKind::Success, "✓ 已复制当前代码块", cx);
+                    });
+                }
+            }),
+    );
+
+    // 操作按钮靠左紧贴块头放置，确保非全屏横向滚动未右移时也能直接看到每个块的按钮
     h_flex()
         .w_full()
         .px(px(8.0))
-        .py(px(2.0))
+        .py(px(2.5))
         .gap(px(8.0))
         .items_center()
-        .justify_between()
+        .justify_start()
         .bg(hunk_bg)
+        .child(actions)
         .child(
             div()
                 .flex_1()
@@ -965,7 +969,6 @@ fn render_hunk_header(
                 .text_color(theme.muted_foreground)
                 .child(hunk.header.clone()),
         )
-        .child(actions)
         .into_any_element()
 }
 
@@ -1044,17 +1047,16 @@ fn render_unified_diff_impl(
     let diff_content = scroll.children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
         let intraline = compute_hunk_intraline_maps(&hunk.lines);
         let hunk_line_count = hunk.lines.len();
-        v_flex()
+        let hunk_lines_box = v_flex()
+            .id(("unified-hunk-box", hunk_idx))
+            .relative()
             .w_full()
-            .child(render_hunk_header(
-                hunk_idx,
-                hunk,
-                &file.path,
-                hunk_bg,
-                interactive.as_ref(),
-                copy_repo,
-                cx,
-            ))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .when(interactive.is_some() && selection_count == 0, |b| {
+                b.hover(move |h| h.border_color(sel_border))
+            })
             .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
                 let is_selectable = interactive.is_some() && matches!(line.origin, '+' | '-');
                 let is_selected = interactive
@@ -1193,11 +1195,25 @@ fn render_unified_diff_impl(
                             .text_color(theme.foreground)
                             .child(styled),
                     )
-            }))
+            }));
+
+        v_flex()
+            .w_full()
+            .child(render_hunk_header(
+                hunk_idx,
+                hunk,
+                &file.path,
+                hunk_bg,
+                interactive.as_ref(),
+                copy_repo,
+                cx,
+            ))
+            .child(hunk_lines_box)
     }));
 
-    // 浮动暂存/丢弃操作条固定在可视视口右上角，确保小窗口或横向/纵向滚动时始终可见
+    // 浮动按行暂存/丢弃操作条固定在可视视口右上角，确保非全屏小窗口或横向/纵向滚动时始终可见
     div()
+        .id("unified-diff-viewport")
         .relative()
         .size_full()
         .child(diff_content)
@@ -1216,6 +1232,7 @@ fn render_unified_diff_impl(
                     .absolute()
                     .top(px(6.0))
                     .right(px(14.0))
+                    .items_center()
                     .gap(px(4.0))
                     .px(px(6.0))
                     .py(px(3.0))
@@ -1231,7 +1248,7 @@ fn render_unified_diff_impl(
                     .child(
                         Button::new("diff-float-stage-lines")
                             .primary()
-                            .xsmall()
+                            .small()
                             .label(if staged {
                                 format!("取消暂存 ({selection_count})")
                             } else {
@@ -1251,7 +1268,7 @@ fn render_unified_diff_impl(
                         bar.child(
                             Button::new("diff-float-discard-lines")
                                 .outline()
-                                .xsmall()
+                                .small()
                                 .label("丢弃...")
                                 .on_click(move |_, _, cx| {
                                     overlay_discard.update(cx, |o, cx| {
@@ -1269,7 +1286,7 @@ fn render_unified_diff_impl(
                     .child(
                         Button::new("diff-float-clear-lines")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .label("×")
                             .on_click(move |_, _, cx| {
                                 repo_clear.update(cx, |r, cx| {
@@ -1347,6 +1364,8 @@ fn render_split_diff_impl(
             .into_any_element();
     }
 
+    let sel_border = if is_dark { rgb(0x60A5FA) } else { rgb(0x3B82F6) };
+
     v_flex()
         .id("split-diff-scroll")
         .size_full()
@@ -1356,17 +1375,20 @@ fn render_split_diff_impl(
         .line_height(px(18.0))
         .children(file.hunks.iter().enumerate().map(|(hunk_idx, hunk)| {
             let split_rows = build_split_rows(&hunk.lines);
-            v_flex()
+            let split_selection_count = interactive
+                .as_ref()
+                .map(|ctx| ctx.selected_lines.len())
+                .unwrap_or(0);
+            let split_lines_box = v_flex()
+                .id(("split-hunk-box", hunk_idx))
+                .relative()
                 .w_full()
-                .child(render_hunk_header(
-                    hunk_idx,
-                    hunk,
-                    &file.path,
-                    hunk_bg,
-                    interactive.as_ref(),
-                    copy_repo,
-                    cx,
-                ))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .when(interactive.is_some() && split_selection_count == 0, |b| {
+                    b.hover(move |h| h.border_color(sel_border))
+                })
                 .children(split_rows.into_iter().map(|row| {
                     let left_bg = match row.left {
                         Some(l) if l.origin == '-' => Some(del_bg),
@@ -1473,7 +1495,19 @@ fn render_split_diff_impl(
                                         .when_some(right_styled, |d, st| d.child(st)),
                                 ),
                         )
-                }))
+                }));
+            v_flex()
+                .w_full()
+                .child(render_hunk_header(
+                    hunk_idx,
+                    hunk,
+                    &file.path,
+                    hunk_bg,
+                    interactive.as_ref(),
+                    copy_repo,
+                    cx,
+                ))
+                .child(split_lines_box)
         }))
         .into_any_element()
 }

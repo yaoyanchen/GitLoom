@@ -196,6 +196,7 @@ pub fn render_sidebar(
                               theme: &gpui_kit::component::theme::Theme| {
         let repo_jump = repo.clone();
         let repo_dbl = repo.clone();
+        let overlay_dbl = overlay.clone();
         let overlay_ctx = overlay.clone();
         let ab_text = match (entry.ahead, entry.behind) {
             (0, 0) => String::new(),
@@ -225,13 +226,17 @@ pub fn render_sidebar(
             .on_click(move |_, _, cx| {
                 repo_jump.update(cx, |r, cx| r.jump_to_oid(oid.clone(), cx));
             })
-            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-                if event.click_count == 2 && !is_head {
-                    repo_dbl.update(cx, |r, cx| {
-                        r.run_checkout_branch(full_name_dbl.clone(), is_remote, cx);
-                    });
-                }
-            })
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        if event.click_count == 2 && !is_head {
+                            crate::ui::context_menu::request_checkout_branch(
+                                &overlay_dbl,
+                                &repo_dbl,
+                                full_name_dbl.clone(),
+                                is_remote,
+                                cx,
+                            );
+                        }
+                    })
             .on_mouse_down(MouseButton::Right, move |event, _, cx| {
                 cx.stop_propagation();
                 overlay_ctx.update(cx, |o, cx| {

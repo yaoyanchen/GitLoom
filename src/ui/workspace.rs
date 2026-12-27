@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
@@ -12,6 +14,10 @@ use crate::git::types::{MainViewMode, RepoOperationState};
 use crate::state::app_state::AppState;
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::activity_log::render_activity_log_drawer;
+use crate::ui::branch_switcher::{
+    build_branch_switcher_items, execute_branch_switch, filter_branch_switcher_items,
+    render_branch_switcher_overlay,
+};
 use crate::ui::changes_view::{render_changes_view, submit_commit_from_inputs};
 use crate::ui::clone_dialog::{render_clone_dialog_overlay, submit_clone_dialog};
 use crate::ui::command_palette::{
@@ -21,8 +27,8 @@ use crate::ui::command_palette::{
 use crate::ui::commit_graph::render_commit_graph;
 use crate::ui::compare_view::render_compare_view;
 use crate::ui::context_menu::{
-    InputModalKind, UiOverlayState, render_confirm_modal_overlay, render_context_menu_overlay,
-    render_input_modal_overlay, submit_input_modal,
+    ConfirmModalKind, InputModalKind, UiOverlayState, render_confirm_modal_overlay,
+    render_context_menu_overlay, render_input_modal_overlay, submit_input_modal,
 };
 use crate::ui::diff_view::render_diff_view;
 use crate::ui::fetch_dialog::{FetchDialogState, render_fetch_dialog_overlay};
@@ -61,11 +67,13 @@ pub struct WorkspaceView {
     clone_url_input: Entity<InputState>,
     clone_name_input: Entity<InputState>,
     palette_input: Entity<InputState>,
+    branch_switcher_input: Entity<InputState>,
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
     last_synced_repo_id: Option<EntityId>,
     _app_subscription: Subscription,
     _overlay_subscription: Subscription,
+    _window_activation_subscription: Subscription,
     _search_subscription: Subscription,
     _search_author_subscription: Subscription,
     _search_path_subscription: Subscription,
@@ -74,6 +82,7 @@ pub struct WorkspaceView {
     _changes_filter_subscription: Subscription,
     _diff_search_subscription: Subscription,
     _commit_subject_subscription: Subscription,
+    _commit_body_subscription: Subscription,
     _modal_input_subscription: Subscription,
     _rebase_msg_subscription: Subscription,
     _stash_msg_subscription: Subscription,
@@ -82,6 +91,7 @@ pub struct WorkspaceView {
     _clone_url_subscription: Subscription,
     _clone_name_subscription: Subscription,
     _palette_input_subscription: Subscription,
+    _branch_switcher_subscription: Subscription,
     _merge_result_subscription: Subscription,
     _repo_subscription: Option<Subscription>,
 }
@@ -122,6 +132,8 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder("可选：自定义目录名..."));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令、视图或仓库名称..."));
+        let branch_switcher_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入分支名模糊搜索（回车检出）..."));
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
         let app_sub = cx.observe(&app_state, |this, app_state, cx| {
@@ -131,6 +143,15 @@ impl WorkspaceView {
         });
 
         let overlay_sub = cx.observe(&overlay, |_, _, cx| cx.notify());
+
+        // 窗口重新获得焦点时若距上次刷新超过 3 秒则静默重载当前仓库（不触发网络 fetch）
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                if let Some(repo) = this.app_state.read(cx).active_repo() {
+                    repo.update(cx, |r, cx| r.reload_if_stale(Duration::from_secs(3), cx));
+                }
+            }
+        });
 
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -213,12 +234,30 @@ impl WorkspaceView {
             },
         );
 
-        let commit_subject_sub =
-            cx.subscribe(&commit_subject_input, |_, _, event: &InputEvent, cx| {
+        let commit_subject_sub = cx.subscribe(
+            &commit_subject_input,
+            |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, _| r.set_commit_draft_subject(val));
+                    }
                     cx.notify();
                 }
-            });
+            },
+        );
+
+        let commit_body_sub = cx.subscribe(
+            &commit_body_input,
+            |this, editor, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = editor.read(cx).value().to_string();
+                    if let Some(repo) = this.app_state.read(cx).active_repo() {
+                        repo.update(cx, |r, _| r.set_commit_draft_body(val));
+                    }
+                }
+            },
+        );
 
         let modal_sub = cx.subscribe(&modal_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -366,9 +405,40 @@ impl WorkspaceView {
                                 &this.stash_msg_input,
                                 &this.clone_url_input,
                                 &this.clone_name_input,
+                                &this.branch_switcher_input,
                                 window,
                                 cx,
                             );
+                        }
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let branch_switcher_sub = cx.subscribe(
+            &branch_switcher_input,
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.overlay.update(cx, |o, cx| {
+                        if let Some(bs) = o.branch_switcher.as_mut() {
+                            bs.query = q;
+                            // 选中项归 0 的同时把列表滚回顶部，避免高亮落在滚动区域之外
+                            bs.move_selection(0);
+                            cx.notify();
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(bs_state) = this.overlay.read(cx).branch_switcher.clone() {
+                        if let Some(repo) = this.app_state.read(cx).active_repo() {
+                            let all = build_branch_switcher_items(&repo, cx);
+                            let filtered = filter_branch_switcher_items(all, &bs_state.query);
+                            if !filtered.is_empty() {
+                                let idx = bs_state.selected_index.min(filtered.len() - 1);
+                                execute_branch_switch(&filtered[idx], &this.overlay, &repo, cx);
+                            }
                         }
                     }
                 }
@@ -397,11 +467,13 @@ impl WorkspaceView {
             clone_url_input,
             clone_name_input,
             palette_input,
+            branch_switcher_input,
             merge_result_editor,
             observed_repo: None,
             last_synced_repo_id: None,
             _app_subscription: app_sub,
             _overlay_subscription: overlay_sub,
+            _window_activation_subscription: window_activation_sub,
             _search_subscription: search_sub,
             _search_author_subscription: search_author_sub,
             _search_path_subscription: search_path_sub,
@@ -410,6 +482,7 @@ impl WorkspaceView {
             _changes_filter_subscription: changes_filter_sub,
             _diff_search_subscription: diff_search_sub,
             _commit_subject_subscription: commit_subject_sub,
+            _commit_body_subscription: commit_body_sub,
             _modal_input_subscription: modal_sub,
             _rebase_msg_subscription: rebase_msg_sub,
             _stash_msg_subscription: stash_msg_sub,
@@ -418,6 +491,7 @@ impl WorkspaceView {
             _clone_url_subscription: clone_url_sub,
             _clone_name_subscription: clone_name_sub,
             _palette_input_subscription: palette_sub,
+            _branch_switcher_subscription: branch_switcher_sub,
             _merge_result_subscription: merge_result_sub,
             _repo_subscription: None,
         };
@@ -448,7 +522,7 @@ impl Render for WorkspaceView {
         let current_repo_id = active_repo.as_ref().map(|r| r.entity_id());
         if current_repo_id != self.last_synced_repo_id {
             self.last_synced_repo_id = current_repo_id;
-            let (sq, bf, cf, ds, sa, sp, sc) = active_repo
+            let (sq, bf, cf, ds, sa, sp, sc, draft_subj, draft_body) = active_repo
                 .as_ref()
                 .map(|r| {
                     let st = r.read(cx);
@@ -460,6 +534,8 @@ impl Render for WorkspaceView {
                         st.search_author_filter.clone(),
                         st.search_path_filter.clone(),
                         st.search_code_filter.clone(),
+                        st.commit_draft_subject.clone(),
+                        st.commit_draft_body.clone(),
                     )
                 })
                 .unwrap_or_default();
@@ -484,6 +560,51 @@ impl Render for WorkspaceView {
             self.search_code_input.update(cx, |inp, cx| {
                 inp.set_value(sc, window, cx);
             });
+            self.commit_subject_input.update(cx, |inp, cx| {
+                inp.set_value(draft_subj, window, cx);
+            });
+            self.commit_body_input.update(cx, |ed, cx| {
+                ed.set_value(draft_body, window, cx);
+            });
+        }
+
+        // 提交成功后仅清空仍与本次提交快照一致的输入框，避免吞掉用户新输入的下一笔提交信息
+        if let Some(repo) = &active_repo {
+            let clear_snapshot = repo.read(cx).pending_clear_commit_snapshot.clone();
+            if let Some((submitted_subj, submitted_body)) = clear_snapshot {
+                repo.update(cx, |r, _| r.pending_clear_commit_snapshot = None);
+                let cur_subj = self.commit_subject_input.read(cx).value().to_string();
+                let cur_body = self.commit_body_input.read(cx).value().to_string();
+                let (clear_subj, clear_body) = crate::state::repo_state::should_clear_commit_draft(
+                    &cur_subj,
+                    &cur_body,
+                    &submitted_subj,
+                    &submitted_body,
+                );
+                if clear_subj {
+                    self.commit_subject_input.update(cx, |inp, cx| {
+                        inp.set_value(String::new(), window, cx);
+                    });
+                }
+                if clear_body {
+                    self.commit_body_input.update(cx, |ed, cx| {
+                        ed.set_value(String::new(), window, cx);
+                    });
+                }
+            }
+            // 若删除未合并分支失败，且当前没有其他业务弹窗打开时，自动弹出「强制删除 (-D)」二次确认弹窗
+            if !self.overlay.read(cx).has_blocking_modal() {
+                let pending_force_del = repo.read(cx).pending_force_delete_branch.clone();
+                if let Some(branch_name) = pending_force_del {
+                    repo.update(cx, |r, _| r.pending_force_delete_branch = None);
+                    self.overlay.update(cx, |o, cx| {
+                        o.open_confirm(
+                            ConfirmModalKind::ForceDeleteBranch { branch_name },
+                            cx,
+                        );
+                    });
+                }
+            }
         }
 
         // 将三方合并编辑器待同步的文本写入底部代码编辑器
@@ -599,8 +720,12 @@ impl Render for WorkspaceView {
             &self.stash_msg_input,
             &self.clone_url_input,
             &self.clone_name_input,
+            &self.branch_switcher_input,
             cx,
         );
+        let branch_switcher_el = active_repo.as_ref().and_then(|repo| {
+            render_branch_switcher_overlay(&self.overlay, repo, &self.branch_switcher_input, cx)
+        });
         let activity_log_el = render_activity_log_drawer(&self.overlay, cx);
         let settings_el = render_settings_dialog_overlay(&self.overlay, &self.app_state, cx);
         let shortcuts_el = render_shortcuts_dialog_overlay(&self.overlay, cx);
@@ -630,6 +755,7 @@ impl Render for WorkspaceView {
         let clone_url_kb = self.clone_url_input.clone();
         let clone_name_kb = self.clone_name_input.clone();
         let palette_input_kb = self.palette_input.clone();
+        let branch_switcher_kb = self.branch_switcher_input.clone();
 
         let recent_paths_for_welcome = self.app_state.read(cx).recent_paths.clone();
         let app_for_recent = self.app_state.clone();
@@ -669,6 +795,59 @@ impl Render for WorkspaceView {
                             o.open_command_palette(&palette_input_kb, window, cx);
                         }
                     });
+                    return;
+                }
+                // 快速切换分支弹窗（Ctrl+B）
+                if ctrl && !mods.shift && key.eq_ignore_ascii_case("b") {
+                    if repo_kb.is_some() {
+                        let is_open = overlay_kb.read(cx).branch_switcher.is_some();
+                        overlay_kb.update(cx, |o, cx| {
+                            if is_open {
+                                o.close_branch_switcher(cx);
+                            } else {
+                                o.open_branch_switcher(&branch_switcher_kb, window, cx);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if let Some(bs_state) = overlay_kb.read(cx).branch_switcher.clone() {
+                    if key == "escape" {
+                        overlay_kb.update(cx, |o, cx| o.close_branch_switcher(cx));
+                        return;
+                    }
+                    if let Some(repo) = &repo_kb {
+                        let all = build_branch_switcher_items(repo, cx);
+                        let filtered = filter_branch_switcher_items(all, &bs_state.query);
+                        if !filtered.is_empty() {
+                            if key == "down" {
+                                let next = (bs_state.selected_index + 1) % filtered.len();
+                                overlay_kb.update(cx, |o, cx| {
+                                    if let Some(bs) = o.branch_switcher.as_mut() {
+                                        bs.move_selection(next);
+                                    }
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            if key == "up" {
+                                let prev = (bs_state.selected_index + filtered.len() - 1)
+                                    % filtered.len();
+                                overlay_kb.update(cx, |o, cx| {
+                                    if let Some(bs) = o.branch_switcher.as_mut() {
+                                        bs.move_selection(prev);
+                                    }
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            if key == "enter" {
+                                let idx = bs_state.selected_index.min(filtered.len() - 1);
+                                execute_branch_switch(&filtered[idx], &overlay_kb, repo, cx);
+                                return;
+                            }
+                        }
+                    }
                     return;
                 }
                 if let Some(palette_state) = overlay_kb.read(cx).command_palette.clone() {
@@ -711,6 +890,7 @@ impl Render for WorkspaceView {
                                 &stash_msg_input_kb,
                                 &clone_url_kb,
                                 &clone_name_kb,
+                                &branch_switcher_kb,
                                 window,
                                 cx,
                             );
@@ -987,6 +1167,10 @@ impl Render for WorkspaceView {
                     || palette_input_kb
                         .read(cx)
                         .focus_handle(cx)
+                        .is_focused(window)
+                    || branch_switcher_kb
+                        .read(cx)
+                        .focus_handle(cx)
                         .is_focused(window);
                 if !any_input_focused {
                     match repo.read(cx).active_view {
@@ -1021,6 +1205,7 @@ impl Render for WorkspaceView {
                 &self.stash_msg_input,
                 &self.clone_url_input,
                 &self.clone_name_input,
+                &self.branch_switcher_input,
                 cx,
             ))
             .when_some(app_error, |el, err| {
@@ -1516,6 +1701,7 @@ impl Render for WorkspaceView {
             .when_some(merge_editor_el, |root, me| root.child(me))
             .when_some(clone_dialog_el, |root, cd| root.child(cd))
             .when_some(command_palette_el, |root, cp| root.child(cp))
+            .when_some(branch_switcher_el, |root, bs| root.child(bs))
             .when_some(settings_el, |root, st| root.child(st))
             .when_some(shortcuts_el, |root, sc| root.child(sc))
     }
@@ -1544,6 +1730,7 @@ fn render_status_bar(
     let filtered_commits = state.filtered_indices.len();
     let is_filtered = !state.search_query.trim().is_empty() || filtered_commits != total_commits;
     let is_loading = state.is_loading;
+    let last_auto_fetch_time = state.last_auto_fetch_time.clone();
 
     let repo_for_changes = repo.clone();
     let app_for_af = app_state.clone();
@@ -1644,6 +1831,8 @@ fn render_status_bar(
                         })
                         .child(if auto_fetch_mins == 0 {
                             "自动抓取: 关闭".to_string()
+                        } else if let Some(ref ts) = last_auto_fetch_time {
+                            format!("自动抓取: {auto_fetch_mins}分 · {ts}")
                         } else {
                             format!("自动抓取: {auto_fetch_mins}分钟")
                         }),

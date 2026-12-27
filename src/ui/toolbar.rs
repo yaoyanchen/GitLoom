@@ -454,6 +454,7 @@ pub fn render_toolbar(
     stash_msg_input: &Entity<InputState>,
     clone_url_input: &Entity<InputState>,
     clone_name_input: &Entity<InputState>,
+    branch_switcher_input: &Entity<InputState>,
     cx: &App,
 ) -> impl IntoElement {
     let state = app_state.read(cx);
@@ -501,6 +502,8 @@ pub fn render_toolbar(
         .as_ref()
         .is_some_and(|r| !r.read(cx).search_query.is_empty());
     let overlay_for_branch = overlay.clone();
+    let overlay_for_branch_pill = overlay.clone();
+    let switcher_input_for_pill = branch_switcher_input.clone();
     let overlay_for_fetch = overlay.clone();
     let overlay_for_pull = overlay.clone();
     let overlay_for_push = overlay.clone();
@@ -672,8 +675,9 @@ pub fn render_toolbar(
                         )),
                 )
                 .child(
-                    // 中间：当前仓库名 + HEAD 分支胶囊（居中展示）
+                    // 中间：当前仓库名 + HEAD 分支胶囊（点击打开快速分支切换弹窗 Ctrl+B）
                     v_flex()
+                        .id("toolbar-branch-pill")
                         .px(px(16.0))
                         .py(px(4.0))
                         .rounded(px(7.0))
@@ -682,6 +686,15 @@ pub fn render_toolbar(
                         .border_color(theme.border)
                         .items_center()
                         .justify_center()
+                        .when(has_active_repo, |el| {
+                            el.cursor_pointer()
+                                .hover(|h| h.bg(theme.secondary).border_color(theme.ring))
+                                .on_click(move |_, window, cx| {
+                                    overlay_for_branch_pill.update(cx, |o, cx| {
+                                        o.open_branch_switcher(&switcher_input_for_pill, window, cx);
+                                    });
+                                })
+                        })
                         .child(
                             div()
                                 .text_size(px(13.5))
@@ -701,6 +714,11 @@ pub fn render_toolbar(
                                         div()
                                             .text_color(theme.muted_foreground)
                                             .child(branch),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.0))
+                                            .text_color(theme.muted_foreground),
                                     ),
                             )
                         }),

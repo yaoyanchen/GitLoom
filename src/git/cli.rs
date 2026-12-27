@@ -706,6 +706,27 @@ pub fn delete_branch(repo_path: &Path, name: &str, force: bool) -> Result<String
     run_git(repo_path, &["branch", flag, name])
 }
 
+/// 语言无关地检查某本地分支是否已合并到 HEAD（`git merge-base --is-ancestor <branch> HEAD`）
+/// 返回 `Some(true)` 表示已合并，`Some(false)` 表示存在未合并提交，`None` 表示分支不存在或无法判定
+pub fn is_branch_merged_into_head(repo_path: &Path, name: &str) -> Option<bool> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .args(["merge-base", "--is-ancestor", name, "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd.status().ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 fn delete_remote_branch_args(remote: &str, branch: &str) -> Vec<String> {
     vec![
         "push".to_string(),

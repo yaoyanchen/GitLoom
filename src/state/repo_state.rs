@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
@@ -153,6 +153,12 @@ pub struct RepoState {
     pub diff_drag_anchor: Option<(usize, usize)>,
     /// 当前是否处于鼠标拖拽选行中
     pub diff_drag_active: bool,
+    /// 按仓库隔离的提交标题草稿
+    pub commit_draft_subject: String,
+    /// 按仓库隔离的提交正文草稿
+    pub commit_draft_body: String,
+    /// 提交成功后待比对清空的 `(submitted_subject, submitted_body)` 快照（仅在输入框未改写时清空）
+    pub pending_clear_commit_snapshot: Option<(String, String)>,
     /// 提交区「修改上次提交 (Amend)」开关
     pub amend_mode: bool,
     /// 提交区「提交并推送」开关
@@ -202,8 +208,21 @@ pub struct RepoState {
     pub status_banner: Option<StatusBanner>,
     banner_seq: u64,
     pending_jump_to_head: bool,
+    /// 上次后台自动抓取完成时间（本地 HH:MM）
+    pub last_auto_fetch_time: Option<String>,
+    /// 后台自动抓取前记录的 behind 基准（绑定分支名与重载代次，避免串用或失败残留）
+    pending_auto_fetch_check: Option<AutoFetchBehindCheck>,
+    /// 删除未合并分支失败后，待弹出「强制删除 (-D)」确认弹窗的分支名
+    pub pending_force_delete_branch: Option<String>,
+    /// 上次触发 reload 的时间点（用于窗口重新激活时的防抖刷新）
+    last_reload_at: Instant,
+    /// 每次 reload 递增的代次，用于关联异步回调归属
+    reload_gen: u64,
+    /// 上次 reload 时的轻量仓库指纹（分支 tip + 工作区状态/文件修改时间 + 暂停操作态）
+    last_repo_fingerprint: Option<String>,
     pub list_scroll_handle: UniformListScrollHandle,
     _load_task: Option<Task<()>>,
+    _stale_check_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _tree_task: Option<Task<()>>,
     _tree_dir_tasks: HashMap<String, Task<()>>,
@@ -273,6 +292,9 @@ impl RepoState {
             selected_diff_lines: HashSet::new(),
             diff_drag_anchor: None,
             diff_drag_active: false,
+            commit_draft_subject: String::new(),
+            commit_draft_body: String::new(),
+            pending_clear_commit_snapshot: None,
             amend_mode: false,
             commit_and_push: false,
             show_commit_history_menu: false,
@@ -313,8 +335,15 @@ impl RepoState {
             status_banner: None,
             banner_seq: 0,
             pending_jump_to_head: false,
+            last_auto_fetch_time: None,
+            pending_auto_fetch_check: None,
+            pending_force_delete_branch: None,
+            last_reload_at: Instant::now(),
+            reload_gen: 0,
+            last_repo_fingerprint: None,
             list_scroll_handle: UniformListScrollHandle::new(),
             _load_task: None,
+            _stale_check_task: None,
             _diff_task: None,
             _tree_task: None,
             _tree_dir_tasks: HashMap::new(),
@@ -427,9 +456,41 @@ impl RepoState {
         cx.notify();
     }
 
+    /// 窗口重新获得焦点时的轻量变更检测 + 防抖静默刷新：
+    /// 先在后台快速比对仓库指纹（HEAD/分支/工作区状态与文件修改时间），无变动时直接跳过全量 reload，避免清空选区和重复扫描万级提交。
+    pub fn reload_if_stale(&mut self, min_interval: Duration, cx: &mut Context<Self>) {
+        if self.is_loading || self.is_busy || self.last_reload_at.elapsed() < min_interval {
+            return;
+        }
+        let path = self.repo_path.clone();
+        let prev_fp = self.last_repo_fingerprint.clone();
+        let bg = cx.background_executor().clone();
+        self._stale_check_task = Some(cx.spawn(async move |this, cx| {
+            let current_fp = bg
+                .spawn(async move { compute_repo_fingerprint(&path) })
+                .await;
+            let changed = match (&prev_fp, &current_fp) {
+                (Some(old), Some(new)) => old != new,
+                _ => true,
+            };
+            let _ = this.update(cx, |state, cx| {
+                if changed {
+                    if !state.is_loading && !state.is_busy {
+                        state.reload(cx);
+                    }
+                } else {
+                    state.last_reload_at = Instant::now();
+                }
+            });
+        }));
+    }
+
     /// 后台线程异步加载仓库分支、Tag、提交历史、泳道与工作区状态
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.is_loading = true;
+        self.last_reload_at = Instant::now();
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let this_gen = self.reload_gen;
         self.last_error = None;
         cx.notify();
 
@@ -438,7 +499,7 @@ impl RepoState {
         let bg = cx.background_executor().clone();
 
         self._load_task = Some(cx.spawn(async move |this, cx| {
-            let result: anyhow::Result<RepoSnapshot> = bg
+            let result: anyhow::Result<(RepoSnapshot, Option<String>)> = bg
                 .spawn(async move {
                     let mut reader = GitReader::open(&path)?;
                     let branches = reader.load_branches()?;
@@ -466,27 +527,36 @@ impl RepoState {
                     let head_ancestors = compute_head_ancestors(&commits, head_oid.as_deref());
                     let repo_operation = reader.operation_state();
                     let working_tree = reader.load_working_tree_status()?;
-                    Ok(RepoSnapshot {
-                        branches,
-                        tags,
-                        remotes,
-                        remote_urls,
-                        stashes,
-                        submodules,
-                        commits,
-                        graph_rows,
-                        head_oid,
-                        head_ancestors,
+                    let fingerprint = Some(build_repo_fingerprint(
+                        &path,
+                        &branches,
+                        &working_tree,
                         repo_operation,
-                        working_tree,
-                    })
+                    ));
+                    Ok((
+                        RepoSnapshot {
+                            branches,
+                            tags,
+                            remotes,
+                            remote_urls,
+                            stashes,
+                            submodules,
+                            commits,
+                            graph_rows,
+                            head_oid,
+                            head_ancestors,
+                            repo_operation,
+                            working_tree,
+                        },
+                        fingerprint,
+                    ))
                 })
                 .await;
 
             let _ = this.update(cx, |state, cx| {
                 state.is_loading = false;
                 match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, fingerprint)) => {
                         state.branches = snapshot.branches;
                         state.tags = snapshot.tags;
                         state.remotes = snapshot.remotes;
@@ -500,9 +570,26 @@ impl RepoState {
                         state.repo_operation = snapshot.repo_operation;
                         state.is_rebasing = snapshot.repo_operation == RepoOperationState::Rebasing;
                         state.working_tree = snapshot.working_tree;
-                        state.selected_diff_lines.clear();
+                        state.last_repo_fingerprint = fingerprint;
                         state.last_error = None;
                         state.recompute_filtered_indices();
+
+                        // 若本次重载源自后台自动抓取，仅在代次与分支均匹配时对比 behind 增量并提示
+                        let cur_branch = state.current_branch_name().map(str::to_string);
+                        let new_behind = state.head_ahead_behind().1;
+                        if let Some(delta) = evaluate_auto_fetch_behind(
+                            &mut state.pending_auto_fetch_check,
+                            this_gen,
+                            cur_branch.as_deref(),
+                            new_behind,
+                            true,
+                        ) {
+                            state.show_feedback(
+                                StatusBannerKind::Success,
+                                format!("↓ 远端新增 {delta} 个提交，可点击「拉取」同步"),
+                                cx,
+                            );
+                        }
 
                         // 后台按去重邮箱预取真实头像
                         state.trigger_avatar_prefetch(cx);
@@ -527,14 +614,22 @@ impl RepoState {
                                 })
                                 .or_else(|| state.commits.first().map(|c| c.oid.clone()));
                             if let Some(oid) = next_oid {
-                                state.select_commit(oid, cx);
+                                let same_commit_loaded = state.selected_commit.as_deref()
+                                    == Some(oid.as_str())
+                                    && state
+                                        .selected_diff
+                                        .as_ref()
+                                        .is_some_and(|d| d.oid == oid);
+                                if !same_commit_loaded {
+                                    state.select_commit(oid, cx);
+                                }
                             } else {
                                 state.selected_commit = None;
                                 state.selected_diff = None;
                             }
                         }
 
-                        // 若当前在「本地更改」视图，同步刷新选中的工作区文件 Diff
+                        // 若当前在「本地更改」视图，同步刷新选中的工作区文件 Diff（内容未变时保留按行选区）
                         if let Some((wt_path, staged)) = state.selected_wt_file.clone() {
                             let still_exists = if staged {
                                 state.working_tree.staged.iter().any(|f| f.path == wt_path)
@@ -543,11 +638,14 @@ impl RepoState {
                                     || state.working_tree.conflicted.iter().any(|f| f.path == wt_path)
                             };
                             if still_exists {
-                                state.select_working_tree_file(wt_path, staged, cx);
+                                state.load_working_tree_file_diff_internal(wt_path, staged, true, cx);
                             } else {
                                 state.selected_wt_file = None;
                                 state.selected_wt_diff = None;
+                                state.selected_diff_lines.clear();
                             }
+                        } else {
+                            state.selected_diff_lines.clear();
                         }
 
                         // 同步刷新当前选中的 Stash 详情
@@ -566,6 +664,13 @@ impl RepoState {
                         }
                     }
                     Err(err) => {
+                        let _ = evaluate_auto_fetch_behind(
+                            &mut state.pending_auto_fetch_check,
+                            this_gen,
+                            None,
+                            0,
+                            false,
+                        );
                         state.last_error = Some(format!("{err:#}"));
                     }
                 }
@@ -693,8 +798,21 @@ impl RepoState {
         staged: bool,
         cx: &mut Context<Self>,
     ) {
+        self.load_working_tree_file_diff_internal(file_path, staged, false, cx);
+    }
+
+    fn load_working_tree_file_diff_internal(
+        &mut self,
+        file_path: String,
+        staged: bool,
+        preserve_selection_if_unchanged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let same_target = self.selected_wt_file.as_ref() == Some(&(file_path.clone(), staged));
         self.selected_wt_file = Some((file_path.clone(), staged));
-        self.selected_diff_lines.clear();
+        if !(preserve_selection_if_unchanged && same_target) {
+            self.selected_diff_lines.clear();
+        }
         cx.notify();
 
         let repo_path = self.repo_path.clone();
@@ -715,8 +833,20 @@ impl RepoState {
                     return;
                 }
                 match result {
-                    Ok(diff) => state.selected_wt_diff = diff,
+                    Ok(diff) => {
+                        let unchanged = preserve_selection_if_unchanged
+                            && match (state.selected_wt_diff.as_ref(), diff.as_ref()) {
+                                (Some(old), Some(new)) => old.hunks == new.hunks,
+                                (None, None) => true,
+                                _ => false,
+                            };
+                        if !unchanged {
+                            state.selected_diff_lines.clear();
+                        }
+                        state.selected_wt_diff = diff;
+                    }
                     Err(err) => {
+                        state.selected_diff_lines.clear();
                         state.selected_wt_diff = None;
                         state.show_feedback(
                             StatusBannerKind::Error,
@@ -796,9 +926,9 @@ impl RepoState {
         });
     }
 
-    /// 后台静默自动抓取（仅在存在远程仓库且当前空闲时执行，失败不弹出干扰性错误横幅）
+    /// 后台静默自动抓取（仅在存在远程仓库且当前空闲时执行，记录完成时间并在发现远端新提交时给出轻量提示）
     pub fn run_silent_auto_fetch(&mut self, cx: &mut Context<Self>) {
-        if self.remotes.is_empty() || self.is_loading {
+        if self.remotes.is_empty() || self.is_loading || self.is_busy {
             return;
         }
         let repo_path = self.repo_path.clone();
@@ -808,7 +938,15 @@ impl RepoState {
                 .spawn(async move { cli::fetch(&repo_path) })
                 .await;
             if res.is_ok() {
+                let now_str = chrono::Local::now().format("%H:%M").to_string();
                 let _ = this.update(cx, |state, cx| {
+                    state.last_auto_fetch_time = Some(now_str);
+                    let expected_gen = state.reload_gen.wrapping_add(1);
+                    state.pending_auto_fetch_check = Some(AutoFetchBehindCheck {
+                        branch: state.current_branch_name().map(str::to_string),
+                        prev_behind: state.head_ahead_behind().1,
+                        expected_gen,
+                    });
                     state.reload(cx);
                 });
             }
@@ -970,6 +1108,14 @@ impl RepoState {
             .map(|c| (c.summary.clone(), String::new()))
     }
 
+    pub fn set_commit_draft_subject(&mut self, value: String) {
+        self.commit_draft_subject = value;
+    }
+
+    pub fn set_commit_draft_body(&mut self, value: String) {
+        self.commit_draft_body = value;
+    }
+
     pub fn run_commit_with_amend(
         &mut self,
         subject: String,
@@ -980,6 +1126,8 @@ impl RepoState {
         let push_after = self.commit_and_push;
         self.amend_mode = false;
         self.show_commit_history_menu = false;
+        let submitted_subject = subject.clone();
+        let submitted_body = body.clone();
         let current_branch = self.current_branch_name().map(str::to_string);
         let upstream = self
             .branches
@@ -993,24 +1141,82 @@ impl RepoState {
             (false, true) => "提交并推送 (Commit & Push)",
             (false, false) => "提交 (Commit)",
         };
-        self.run_git_action(label, cx, move |p| {
-            let commit_out = cli::commit_with_amend(&p, &subject, &body, amend)?;
-            if !push_after {
-                return Ok(commit_out);
-            }
-            if let Some(up) = upstream {
-                let (remote, target) = up
-                    .split_once('/')
-                    .map(|(r, b)| (r.to_string(), b.to_string()))
-                    .unwrap_or_else(|| ("origin".to_string(), up.clone()));
-                let local_branch = current_branch.unwrap_or_else(|| target.clone());
-                cli::push_with_options(&p, &local_branch, &remote, &target, false, false, amend)
-            } else if let (Some(remote), Some(branch)) = (default_remote, current_branch) {
-                cli::push_with_options(&p, &branch, &remote, &branch, true, false, amend)
-            } else {
-                Ok(format!("{commit_out}（未配置远程仓库，已跳过推送）"))
-            }
-        });
+        self.is_busy = true;
+        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+
+        let path = self.repo_path.clone();
+        let bg = cx.background_executor().clone();
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let commit_out = cli::commit_with_amend(&path, &subject, &body, amend)?;
+                    if !push_after {
+                        return Ok(commit_out);
+                    }
+                    if let Some(up) = upstream {
+                        let (remote, target) = up
+                            .split_once('/')
+                            .map(|(r, b)| (r.to_string(), b.to_string()))
+                            .unwrap_or_else(|| ("origin".to_string(), up.clone()));
+                        let local_branch = current_branch.unwrap_or_else(|| target.clone());
+                        cli::push_with_options(
+                            &path,
+                            &local_branch,
+                            &remote,
+                            &target,
+                            false,
+                            false,
+                            amend,
+                        )
+                    } else if let (Some(remote), Some(branch)) = (default_remote, current_branch) {
+                        cli::push_with_options(&path, &branch, &remote, &branch, true, false, amend)
+                    } else {
+                        Ok(format!("{commit_out}（未配置远程仓库，已跳过推送）"))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_busy = false;
+                match result {
+                    Ok(output) => {
+                        let (clear_subj, clear_body) = should_clear_commit_draft(
+                            &state.commit_draft_subject,
+                            &state.commit_draft_body,
+                            &submitted_subject,
+                            &submitted_body,
+                        );
+                        if clear_subj {
+                            state.commit_draft_subject.clear();
+                        }
+                        if clear_body {
+                            state.commit_draft_body.clear();
+                        }
+                        state.pending_clear_commit_snapshot =
+                            Some((submitted_subject, submitted_body));
+                        let brief = output
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| l.trim())
+                            .unwrap_or("");
+                        let msg = if brief.is_empty() || brief.len() > 80 {
+                            format!("✓ {label}完成")
+                        } else {
+                            format!("✓ {label}完成：{brief}")
+                        };
+                        state.show_feedback(StatusBannerKind::Success, msg, cx);
+                        state.reload(cx);
+                    }
+                    Err(err) => {
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            format!("{label}失败：{err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// 切换 Diff 忽略空白字符选项并立即重载当前 Diff
@@ -1197,6 +1403,24 @@ impl RepoState {
         self.run_git_action(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
     }
 
+    /// 先自动储藏工作区更改（含未跟踪文件），再检出目标分支；检出失败时自动尝试回滚储藏并明确告知状态
+    pub fn run_stash_and_checkout_branch(
+        &mut self,
+        branch: String,
+        is_remote: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_jump_to_head = true;
+        let label = format!("储藏并检出分支 {branch}");
+        let stash_msg = format!("切换至 {branch} 前自动储藏");
+        let target_label = format!("分支 {branch}");
+        self.run_git_action(label, cx, move |p| {
+            stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
+                cli::checkout_branch(repo, &branch, is_remote)
+            })
+        });
+    }
+
     pub fn run_create_branch(
         &mut self,
         name: String,
@@ -1211,8 +1435,67 @@ impl RepoState {
     }
 
     pub fn run_delete_branch(&mut self, name: String, force: bool, cx: &mut Context<Self>) {
+        if force {
+            let label = format!("强制删除分支 {name}");
+            self.run_git_action(label, cx, move |p| cli::delete_branch(&p, &name, true));
+            return;
+        }
         let label = format!("删除分支 {name}");
-        self.run_git_action(label, cx, move |p| cli::delete_branch(&p, &name, force));
+        self.is_busy = true;
+        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+
+        let path = self.repo_path.clone();
+        let branch_name = name.clone();
+        let bg = cx.background_executor().clone();
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    match cli::delete_branch(&path, &branch_name, false) {
+                        Ok(out) => Ok(out),
+                        Err(err) => {
+                            let err_str = format!("{err}");
+                            let is_unmerged = is_unmerged_branch_delete_error(
+                                &err_str,
+                                cli::is_branch_merged_into_head(&path, &branch_name),
+                            );
+                            Err((err_str, is_unmerged))
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_busy = false;
+                match result {
+                    Ok(output) => {
+                        let brief = output
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| l.trim())
+                            .unwrap_or("");
+                        let msg = if brief.is_empty() || brief.len() > 80 {
+                            format!("✓ {label}完成")
+                        } else {
+                            format!("✓ {label}完成：{brief}")
+                        };
+                        state.show_feedback(StatusBannerKind::Success, msg, cx);
+                        state.reload(cx);
+                    }
+                    Err((err_str, is_unmerged)) => {
+                        if is_unmerged {
+                            state.clear_banner(cx);
+                            state.pending_force_delete_branch = Some(name);
+                        } else {
+                            state.show_feedback(
+                                StatusBannerKind::Error,
+                                format!("{label}失败：{err_str}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn run_delete_remote_branch(
@@ -1408,6 +1691,20 @@ impl RepoState {
         let short: String = oid.chars().take(7).collect();
         let label = format!("检出提交 {short}");
         self.run_git_action(label, cx, move |p| cli::checkout_commit(&p, &oid));
+    }
+
+    /// 先自动储藏工作区更改（含未跟踪文件），再检出目标提交；检出失败时自动尝试回滚储藏并明确告知状态
+    pub fn run_stash_and_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        self.pending_jump_to_head = true;
+        let short: String = oid.chars().take(7).collect();
+        let label = format!("储藏并检出提交 {short}");
+        let stash_msg = format!("检出 {short} 前自动储藏");
+        let target_label = format!("提交 {short}");
+        self.run_git_action(label, cx, move |p| {
+            stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
+                cli::checkout_commit(repo, &oid)
+            })
+        });
     }
 
     pub fn run_cherry_pick(&mut self, oid: String, cx: &mut Context<Self>) {
@@ -2534,9 +2831,171 @@ impl RepoState {
     }
 }
 
+/// 后台自动抓取前记录的 behind 基准（绑定分支与重载代次，避免串用或失败残留）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoFetchBehindCheck {
+    pub branch: Option<String>,
+    pub prev_behind: usize,
+    pub expected_gen: u64,
+}
+
+/// 判定异步提交完成后是否应清空草稿/输入框：仅当当前内容仍等于本次提交的快照时才清空，
+/// 防止用户在提交/推送耗时期间已开始编写下一笔提交信息时被静默吞掉。
+/// 两侧统一按 `.trim()` 比较，因为提交传给 git 的是 trim 后的值而输入框保留原文（正文末尾常带换行）。
+pub fn should_clear_commit_draft(
+    current_subject: &str,
+    current_body: &str,
+    submitted_subject: &str,
+    submitted_body: &str,
+) -> (bool, bool) {
+    (
+        current_subject.trim() == submitted_subject.trim(),
+        current_body.trim() == submitted_body.trim(),
+    )
+}
+
+/// 消费并评估自动抓取后的 behind 增量；无论 reload 成功与否都会清除 pending 标记，
+/// 仅在重载成功、代次匹配、当前分支未切换且 behind 确实增长时返回增量值。
+pub fn evaluate_auto_fetch_behind(
+    pending: &mut Option<AutoFetchBehindCheck>,
+    reload_gen: u64,
+    current_branch: Option<&str>,
+    new_behind: usize,
+    reload_ok: bool,
+) -> Option<usize> {
+    let check = pending.take()?;
+    if !reload_ok || check.expected_gen != reload_gen {
+        return None;
+    }
+    if check.branch.as_deref() != current_branch {
+        return None;
+    }
+    if new_behind > check.prev_behind {
+        Some(new_behind - check.prev_behind)
+    } else {
+        None
+    }
+}
+
+/// 判定 `git branch -d` 失败是否源于分支尚未完全合并（优先信任语言无关的 `merge-base --is-ancestor` 结果）
+pub fn is_unmerged_branch_delete_error(err_str: &str, merged_into_head: Option<bool>) -> bool {
+    let lower = err_str.to_lowercase();
+    // 分支正被其他 worktree 检出时即使 -D 也会被 git 拒绝，不引导强删
+    if lower.contains("used by worktree") {
+        return false;
+    }
+    // merged_into_head 为 None（如分支不存在）时不因字符串误判以外的因素报错；
+    // 已合并到 HEAD 但未合并到上游分支时 git branch -d 同样以 not fully merged 拒绝。
+    merged_into_head == Some(false)
+        || lower.contains("not fully merged")
+        || lower.contains("is not merged")
+        || err_str.contains("尚未完全合并")
+}
+
+/// 先自动储藏工作区更改再执行检出；若检出失败，自动尝试 `stash pop` 回滚，回滚失败时显式告知储藏位置。
+fn stash_then_checkout<F>(
+    repo_path: &std::path::Path,
+    stash_msg: &str,
+    target_label: &str,
+    checkout_op: F,
+) -> anyhow::Result<String>
+where
+    F: FnOnce(&std::path::Path) -> anyhow::Result<String>,
+{
+    let prev_stash_oid = current_stash_oid(repo_path);
+    cli::stash_save(repo_path, Some(stash_msg), true)?;
+    let new_stash_oid = current_stash_oid(repo_path);
+    // git stash push 在无可储藏内容时返回成功但不创建记录，必须校验 refs/stash 确实变化
+    let stashed_new = new_stash_oid.is_some() && new_stash_oid != prev_stash_oid;
+    match checkout_op(repo_path) {
+        Ok(_) if stashed_new => Ok("已储藏原更改，可在「储藏列表」恢复".to_string()),
+        Ok(_) => Ok("已切换分支（工作区没有需要自动储藏的新更改）".to_string()),
+        Err(err) if !stashed_new => {
+            anyhow::bail!("检出{target_label}失败：{err}（未产生新的储藏记录，工作区状态未变）")
+        }
+        Err(err) => {
+            // 只有刚创建的储藏仍位于 stash@{0} 时才自动回滚，避免误弹用户更早的历史储藏
+            if current_stash_oid(repo_path) != new_stash_oid {
+                anyhow::bail!(
+                    "检出{target_label}失败：{err}；原本地更改已保存在储藏列表最新一条中，请前往「储藏列表」恢复"
+                );
+            }
+            match cli::stash_pop(repo_path, 0) {
+                Ok(_) => anyhow::bail!(
+                    "检出{target_label}失败：{err}（已自动恢复刚才储藏的本地更改）"
+                ),
+                Err(_) => anyhow::bail!(
+                    "检出{target_label}失败：{err}；原本地更改已保存在 stash@{{0}}，请前往「储藏列表」恢复"
+                ),
+            }
+        }
+    }
+}
+
+/// 只读查询当前 `refs/stash` 的 OID（不走 git.exe，避免污染活动日志的错误计数）
+fn current_stash_oid(repo_path: &std::path::Path) -> Option<String> {
+    crate::git::reader::GitReader::open(repo_path)
+        .ok()
+        .and_then(|r| r.stash_ref_oid())
+}
+
+/// 从已读取的分支、工作区状态（含文件 mtime/size）与仓库操作态构造轻量指纹
+fn build_repo_fingerprint(
+    repo_path: &std::path::Path,
+    branches: &[BranchInfo],
+    working_tree: &WorkingTreeStatus,
+    operation: RepoOperationState,
+) -> String {
+    use std::fmt::Write as _;
+    let mut fp = String::with_capacity(512);
+    let _ = write!(&mut fp, "op={:?};", operation);
+    for b in branches {
+        let _ = write!(
+            &mut fp,
+            "b:{}:{}:{}:{}:{}:{};",
+            b.name, b.is_head as u8, b.is_remote as u8, b.target_oid, b.ahead, b.behind
+        );
+    }
+    for (tag, list) in [
+        ("c", &working_tree.conflicted),
+        ("s", &working_tree.staged),
+        ("u", &working_tree.unstaged),
+    ] {
+        for f in list {
+            let meta = std::fs::metadata(repo_path.join(&f.path)).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let _ = write!(&mut fp, "{tag}:{}:{:?}:{size}:{mtime};", f.path, f.kind);
+        }
+    }
+    fp
+}
+
+/// 后台快速计算仓库轻量指纹（不遍历提交历史、不算泳道、不拉头像）
+fn compute_repo_fingerprint(repo_path: &std::path::Path) -> Option<String> {
+    let reader = GitReader::open(repo_path).ok()?;
+    let branches = reader.load_branches().ok()?;
+    let working_tree = reader.load_working_tree_status().ok()?;
+    let operation = reader.operation_state();
+    Some(build_repo_fingerprint(
+        repo_path,
+        &branches,
+        &working_tree,
+        operation,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compute_head_ancestors;
+    use super::{
+        AutoFetchBehindCheck, compute_head_ancestors, evaluate_auto_fetch_behind,
+        is_unmerged_branch_delete_error, should_clear_commit_draft, stash_then_checkout,
+    };
+    use crate::git::cli;
     use crate::git::types::CommitSummary;
 
     fn commit(oid: &str, parents: &[&str]) -> CommitSummary {
@@ -2568,5 +3027,219 @@ mod tests {
         assert!(ancestors.contains("c_mid"));
         assert!(ancestors.contains("c_base"));
         assert!(!ancestors.contains("c_other"));
+    }
+
+    #[test]
+    fn test_should_clear_commit_draft_preserves_new_input() {
+        // 未改写：标题与正文均清空
+        assert_eq!(
+            should_clear_commit_draft("feat: init", "body1", "feat: init", "body1"),
+            (true, true)
+        );
+        // 提交耗时期间用户已开始写下一笔标题：仅保留新标题，未改动的正文清空
+        assert_eq!(
+            should_clear_commit_draft("fix: next commit", "body1", "feat: init", "body1"),
+            (false, true)
+        );
+        // 两者均已改写：都不清空
+        assert_eq!(
+            should_clear_commit_draft("fix: next", "new body", "feat: init", "body1"),
+            (false, false)
+        );
+        // 正文末尾带换行 / 首尾空白（与 trim 后提交快照一致）仍应正常清空
+        assert_eq!(
+            should_clear_commit_draft("feat: init\n", "body1\n\n", "feat: init", "body1"),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn test_evaluate_auto_fetch_behind_gen_branch_and_error_cleanup() {
+        // 正常增长：返回增量且消费标记
+        let mut pending = Some(AutoFetchBehindCheck {
+            branch: Some("main".to_string()),
+            prev_behind: 1,
+            expected_gen: 5,
+        });
+        assert_eq!(
+            evaluate_auto_fetch_behind(&mut pending, 5, Some("main"), 4, true),
+            Some(3)
+        );
+        assert!(pending.is_none());
+
+        // 无增长：返回 None
+        let mut pending = Some(AutoFetchBehindCheck {
+            branch: Some("main".to_string()),
+            prev_behind: 2,
+            expected_gen: 6,
+        });
+        assert_eq!(
+            evaluate_auto_fetch_behind(&mut pending, 6, Some("main"), 2, true),
+            None
+        );
+
+        // reload 失败：清除残留标记并返回 None
+        let mut pending = Some(AutoFetchBehindCheck {
+            branch: Some("main".to_string()),
+            prev_behind: 0,
+            expected_gen: 7,
+        });
+        assert_eq!(
+            evaluate_auto_fetch_behind(&mut pending, 7, None, 0, false),
+            None
+        );
+        assert!(pending.is_none());
+
+        // 中途切换了分支或代次不匹配：不误报
+        let mut pending = Some(AutoFetchBehindCheck {
+            branch: Some("main".to_string()),
+            prev_behind: 0,
+            expected_gen: 8,
+        });
+        assert_eq!(
+            evaluate_auto_fetch_behind(&mut pending, 8, Some("dev"), 5, true),
+            None
+        );
+    }
+
+    #[test]
+    fn test_unmerged_branch_delete_detection_and_real_git_flow() {
+        assert!(is_unmerged_branch_delete_error("error: localized msg", Some(false)));
+        // 已合并到 HEAD 但未推送到上游分支时，git branch -d 同样报 not fully merged
+        assert!(is_unmerged_branch_delete_error("not fully merged", Some(true)));
+        assert!(is_unmerged_branch_delete_error("error: branch 'x' is not fully merged", None));
+        // 被其他 worktree 占用时不引导强删
+        assert!(!is_unmerged_branch_delete_error(
+            "error: cannot delete branch 'x' used by worktree at '/tmp/wt'",
+            Some(false),
+        ));
+
+        // 真实临时仓库端到端验证：-d 拒绝未合并分支 -> is_branch_merged_into_head 返回 Some(false) -> -D 成功删除
+        let dir = std::env::temp_dir().join(format!(
+            "tine_test_unmerged_del_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tine Test"]);
+        run(&["config", "user.email", "test@tine.local"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+
+        run(&["checkout", "-b", "feature/unmerged"]);
+        std::fs::write(dir.join("b.txt"), "wip\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "wip"]);
+        run(&["checkout", "main"]);
+
+        // -d 应当失败且语言无关判定为未合并
+        let del_err = cli::delete_branch(&dir, "feature/unmerged", false).unwrap_err();
+        let merged = cli::is_branch_merged_into_head(&dir, "feature/unmerged");
+        assert_eq!(merged, Some(false));
+        assert!(is_unmerged_branch_delete_error(&format!("{del_err}"), merged));
+
+        // 强删 -D 应当成功
+        assert!(cli::delete_branch(&dir, "feature/unmerged", true).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stash_then_checkout_rollback_never_pops_preexisting_stash() {
+        let dir = std::env::temp_dir().join(format!(
+            "tine_test_stash_checkout_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tine Test"]);
+        run(&["config", "user.email", "test@tine.local"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+
+        // 预先制造一条历史 stash，工作区保持干净
+        std::fs::write(dir.join("a.txt"), "old-stash\n").unwrap();
+        cli::stash_save(&dir, Some("历史储藏"), true).unwrap();
+        let read_txt = || {
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
+        assert_eq!(read_txt(), "base\n");
+
+        // 场景 1：工作区干净（stash push 不会产生新记录）且 checkout 失败 → 绝不能弹出历史 stash
+        let err1 = stash_then_checkout(&dir, "自动储藏", "分支不存在分支", |p| {
+            cli::checkout_branch(p, "no_such_branch_xyz_123", false)
+        })
+        .unwrap_err();
+        assert!(format!("{err1}").contains("未产生新的储藏记录"));
+        assert_eq!(read_txt(), "base\n");
+        {
+            let mut reader = crate::git::reader::GitReader::open(&dir).unwrap();
+            assert_eq!(reader.load_stashes().unwrap().len(), 1);
+        }
+
+        // 场景 2：工作区有改动但 checkout 失败 → 自动回滚本次储藏恢复工作区，且保留历史 stash
+        std::fs::write(dir.join("a.txt"), "local-wip\n").unwrap();
+        let err2 = stash_then_checkout(&dir, "自动储藏", "分支不存在分支", |p| {
+            cli::checkout_branch(p, "no_such_branch_xyz_123", false)
+        })
+        .unwrap_err();
+        assert!(format!("{err2}").contains("已自动恢复刚才储藏的本地更改"));
+        assert_eq!(read_txt(), "local-wip\n");
+        {
+            let mut reader = crate::git::reader::GitReader::open(&dir).unwrap();
+            let stashes = reader.load_stashes().unwrap();
+            assert_eq!(stashes.len(), 1);
+            assert!(stashes[0].message.contains("历史储藏"));
+        }
+
+        // 场景 3：工作区有改动且 checkout 成功 → 新建目标分支，改动保留在最新 stash 中
+        std::fs::write(dir.join("a.txt"), "to-be-stashed\n").unwrap();
+        let ok3 = stash_then_checkout(&dir, "切换自动储藏", "分支 feature/ok", |p| {
+            cli::create_branch(p, "feature/ok", None)
+        })
+        .unwrap();
+        assert!(ok3.contains("已储藏原更改"));
+        assert_eq!(read_txt(), "base\n");
+        {
+            let mut reader = crate::git::reader::GitReader::open(&dir).unwrap();
+            assert_eq!(reader.load_stashes().unwrap().len(), 2);
+            assert_eq!(reader.load_branches().unwrap().iter().filter(|b| b.is_head).count(), 1);
+            assert!(reader.load_branches().unwrap().iter().any(|b| b.is_head && b.name == "feature/ok"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
