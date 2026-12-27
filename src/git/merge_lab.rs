@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 
 use crate::git::cli;
+use crate::i18n::{Strings, fmt1};
 
 const LAB_PARENT_NAME: &str = "TineMergeLab";
 const LAB_DIR_NAME: &str = "merge-conflict-lab";
@@ -46,7 +47,7 @@ pub fn create_merge_conflict_lab() -> Result<PathBuf> {
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        bail!("三方合并冲突测试仓库正在生成中，请稍候再试");
+        bail!("{}", crate::i18n::s().merge_lab_err_building);
     }
     let _guard = DefaultLabBuildGuard;
     let dir = merge_conflict_lab_dir();
@@ -56,14 +57,16 @@ pub fn create_merge_conflict_lab() -> Result<PathBuf> {
 
 /// 在指定空目录或已带测试标记的测试仓库中生成合并冲突
 pub fn prepare_merge_conflict_lab(dir: &Path) -> Result<()> {
-    prepare_empty_or_marked_dir(dir)?;
+    prepare_merge_conflict_lab_with(dir, crate::i18n::s())
+}
+
+/// 使用指定语言词表生成合并冲突测试仓库（保证单次生成全流程词表一致，也便于单测并行覆盖多语言）
+fn prepare_merge_conflict_lab_with(dir: &Path, t: &Strings) -> Result<()> {
+    prepare_empty_or_marked_dir(dir, t)?;
     if !dir.join(".git").is_dir() {
-        cli::run_git(dir, &["init", "-b", "main"]).context("初始化冲突测试仓库失败")?;
-        fs::write(
-            dir.join(LAB_MARKER),
-            "Tine 三方合并冲突测试专用仓库，可安全重复生成。\n",
-        )
-        .context("写入测试仓库标记失败")?;
+        cli::run_git(dir, &["init", "-b", "main"]).context(t.merge_lab_err_init_failed)?;
+        fs::write(dir.join(LAB_MARKER), t.merge_lab_marker_content)
+            .context(t.merge_lab_err_write_marker)?;
     }
 
     for (key, value) in [
@@ -75,54 +78,54 @@ pub fn prepare_merge_conflict_lab(dir: &Path) -> Result<()> {
         ("merge.conflictStyle", "merge"),
     ] {
         cli::run_git(dir, &["config", key, value])
-            .with_context(|| format!("配置测试仓库 {key} 失败"))?;
+            .with_context(|| fmt1(t.merge_lab_err_config_fmt, key))?;
     }
 
     reset_previous_lab_state(dir)?;
 
     // 1. 共同祖先提交
-    write_base_files(dir)?;
-    commit_all(dir, "base: 共同祖先")?;
+    write_base_files(dir, t)?;
+    commit_all(dir, t.merge_lab_commit_base)?;
     cli::run_git(dir, &["tag", "-f", BASE_TAG])?;
 
     // 2. 传入分支（Theirs）修改
     cli::run_git(dir, &["checkout", "-B", INCOMING_BRANCH, "main"])?;
-    write_incoming_files(dir)?;
+    write_incoming_files(dir, t)?;
     cli::run_git(dir, &["rm", "-f", "--", "04-deleted-by-them.txt"])?;
-    commit_all(dir, "theirs: 传入分支修改")?;
+    commit_all(dir, t.merge_lab_commit_theirs)?;
 
     // 3. 当前分支（Ours）修改
     cli::run_git(dir, &["checkout", "-B", "main", BASE_TAG])?;
-    write_ours_files(dir)?;
+    write_ours_files(dir, t)?;
     cli::run_git(dir, &["rm", "-f", "--", "03-deleted-by-us.txt"])?;
-    commit_all(dir, "ours: 当前分支修改")?;
+    commit_all(dir, t.merge_lab_commit_ours)?;
 
     // 4. 合并并验证确实因冲突停下，而不是其他 Git 错误
     if let Ok(output) = cli::merge_branch(dir, INCOMING_BRANCH) {
-        bail!("测试仓库合并未触发预期冲突：{output}");
+        bail!("{}", fmt1(t.merge_lab_err_no_conflict_fmt, output));
     }
     if !dir.join(".git").join("MERGE_HEAD").is_file() {
-        bail!("测试合并失败，但未进入 Git 合并冲突状态（未找到 MERGE_HEAD）");
+        bail!("{}", t.merge_lab_err_no_merge_head);
     }
 
     Ok(())
 }
 
-fn prepare_empty_or_marked_dir(dir: &Path) -> Result<()> {
+fn prepare_empty_or_marked_dir(dir: &Path, t: &Strings) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)
-            .with_context(|| format!("创建测试仓库目录失败：{}", dir.display()))?;
+            .with_context(|| fmt1(t.merge_lab_err_create_repo_dir_fmt, dir.display()))?;
         return Ok(());
     }
     if dir.join(LAB_MARKER).is_file() {
         return Ok(());
     }
     let mut entries =
-        fs::read_dir(dir).with_context(|| format!("读取目录失败：{}", dir.display()))?;
+        fs::read_dir(dir).with_context(|| fmt1(t.merge_lab_err_read_dir_fmt, dir.display()))?;
     if entries.next().is_some() {
         bail!(
-            "目录非空且不是 Tine 三方合并测试仓库，拒绝清理：{}",
-            dir.display()
+            "{}",
+            fmt1(t.merge_lab_err_dir_not_empty_fmt, dir.display())
         );
     }
     Ok(())
@@ -162,66 +165,49 @@ fn commit_all(dir: &Path, message: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_file(dir: &Path, rel_path: &str, content: impl AsRef<[u8]>) -> Result<()> {
+fn write_file(dir: &Path, rel_path: &str, content: impl AsRef<[u8]>, t: &Strings) -> Result<()> {
     let full = dir.join(rel_path);
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败：{}", parent.display()))?;
+            .with_context(|| fmt1(t.merge_lab_err_create_dir_fmt, parent.display()))?;
     }
     fs::write(&full, content.as_ref())
-        .with_context(|| format!("写入测试文件失败：{}", full.display()))
+        .with_context(|| fmt1(t.merge_lab_err_write_file_fmt, full.display()))
 }
 
-fn multi_hunk_source(side_label: &str) -> String {
-    format!(
-        "// 三方合并测试文件：{side_label}\n\
-         // 本文件包含 3 个相互独立的冲突块，中间保留公共上下文。\n\
-         \n\
-         pub fn section_one() -> &'static str {{\n\
-         \x20   \"{side_label}-第一段实现\"\n\
-         }}\n\
-         // 公共上下文 1-1\n\
-         // 公共上下文 1-2\n\
-         // 公共上下文 1-3\n\
-         // 公共上下文 1-4\n\
-         // 公共上下文 1-5\n\
-         // 公共上下文 1-6\n\
-         \n\
-         pub fn section_two() -> &'static str {{\n\
-         \x20   \"{side_label}-第二段实现\"\n\
-         }}\n\
-         // 公共上下文 2-1\n\
-         // 公共上下文 2-2\n\
-         // 公共上下文 2-3\n\
-         // 公共上下文 2-4\n\
-         // 公共上下文 2-5\n\
-         // 公共上下文 2-6\n\
-         \n\
-         pub fn section_three() -> &'static str {{\n\
-         \x20   \"{side_label}-第三段实现\"\n\
-         }}\n\
-         // 文件末尾公共注释\n"
-    )
+fn multi_hunk_source(t: &Strings, side_label: &str) -> String {
+    let p1 = fmt1(t.merge_lab_impl_part1_fmt, side_label);
+    let p2 = fmt1(t.merge_lab_impl_part2_fmt, side_label);
+    let p3 = fmt1(t.merge_lab_impl_part3_fmt, side_label);
+    let mut lines = vec![
+        fmt1(t.merge_lab_hunk_file_header_fmt, side_label),
+        t.merge_lab_hunk_file_desc.to_string(),
+        String::new(),
+        "pub fn section_one() -> &'static str {".to_string(),
+        format!("    \"{p1}\""),
+        "}".to_string(),
+    ];
+    for i in 1..=6 {
+        lines.push(fmt1(t.merge_lab_common_context_fmt, format!("1-{i}")));
+    }
+    lines.extend([
+        String::new(),
+        "pub fn section_two() -> &'static str {".to_string(),
+        format!("    \"{p2}\""),
+        "}".to_string(),
+    ]);
+    for i in 1..=6 {
+        lines.push(fmt1(t.merge_lab_common_context_fmt, format!("2-{i}")));
+    }
+    lines.extend([
+        String::new(),
+        "pub fn section_three() -> &'static str {".to_string(),
+        format!("    \"{p3}\""),
+        "}".to_string(),
+        t.merge_lab_eof_comment.to_string(),
+    ]);
+    lines.join("\n") + "\n"
 }
-
-const EMPTY_SIDE_BASE: &str = "// 空侧冲突测试：当前分支删除整段，传入分支修改整段\n\
-fn keep_before() {\n\
-    println!(\"before-1\");\n\
-    println!(\"before-2\");\n\
-}\n\
-\n\
-// 段开始\n\
-let value = \"base\";\n\
-// 段结束\n\
-\n\
-fn keep_after() {\n\
-    println!(\"after-1\");\n\
-    println!(\"after-2\");\n\
-}\n";
-
-const EMPTY_SIDE_BLOCK_BASE: &str = "// 段开始\nlet value = \"base\";\n// 段结束\n";
-const EMPTY_SIDE_BLOCK_THEIRS: &str =
-    "// 段开始\nlet value = \"theirs-1\";\nlet extra = \"theirs-2\";\n// 段结束\n";
 
 fn auto_merge_base() -> String {
     (1..=14)
@@ -231,110 +217,82 @@ fn auto_merge_base() -> String {
         + "\n"
 }
 
-fn write_base_files(dir: &Path) -> Result<()> {
-    write_file(dir, ".gitattributes", "* -text\n*.bin binary\n")?;
+fn write_base_files(dir: &Path, t: &Strings) -> Result<()> {
+    write_file(dir, ".gitattributes", "* -text\n*.bin binary\n", t)?;
+    write_file(dir, "MERGE_LAB.md", t.merge_lab_readme, t)?;
     write_file(
         dir,
-        "MERGE_LAB.md",
-        "# Tine 三方合并冲突测试仓库\n\n\
-         本仓库由 Tine 命令「生成三方合并冲突测试仓库」自动创建，可反复重置。\n\n\
-         - `01-multi-hunks.rs`：双方修改，3 个独立冲突块\n\
-         - `02-both-added.txt`：双方新增（无 Base）\n\
-         - `03-deleted-by-us.txt`：当前删除 / 传入修改\n\
-         - `04-deleted-by-them.txt`：当前修改 / 传入删除\n\
-         - `05-binary.bin`：二进制冲突\n\
-         - `06-crlf.txt`：CRLF 换行冲突\n\
-         - `07-empty-side.txt`：当前侧为空的冲突块\n\
-         - `08-auto-merged.txt`：自动合并成功并进入暂存区的对照文件\n",
+        "01-multi-hunks.rs",
+        multi_hunk_source(t, t.merge_lab_side_base),
+        t,
     )?;
-    write_file(dir, "01-multi-hunks.rs", multi_hunk_source("共同祖先"))?;
-    write_file(
-        dir,
-        "03-deleted-by-us.txt",
-        "删除修改冲突文件\nvalue = base\n",
-    )?;
-    write_file(
-        dir,
-        "04-deleted-by-them.txt",
-        "修改删除冲突文件\nvalue = base\n",
-    )?;
+    write_file(dir, "03-deleted-by-us.txt", t.merge_lab_deleted_by_us_base, t)?;
+    write_file(dir, "04-deleted-by-them.txt", t.merge_lab_deleted_by_them_base, t)?;
     write_file(
         dir,
         "05-binary.bin",
         b"TINE-BIN\0base-payload-0001\xff\xfe" as &[u8],
+        t,
     )?;
-    write_file(
-        dir,
-        "06-crlf.txt",
-        "首行注释（CRLF）\r\n共享配置项 = base\r\n末尾注释\r\n".as_bytes(),
-    )?;
-    write_file(dir, "07-empty-side.txt", EMPTY_SIDE_BASE)?;
-    write_file(dir, "08-auto-merged.txt", auto_merge_base())?;
+    write_file(dir, "06-crlf.txt", t.merge_lab_crlf_base.as_bytes(), t)?;
+    write_file(dir, "07-empty-side.txt", t.merge_lab_empty_side_base, t)?;
+    write_file(dir, "08-auto-merged.txt", auto_merge_base(), t)?;
     Ok(())
 }
 
-fn write_incoming_files(dir: &Path) -> Result<()> {
-    write_file(dir, "01-multi-hunks.rs", multi_hunk_source("传入分支"))?;
+fn write_incoming_files(dir: &Path, t: &Strings) -> Result<()> {
     write_file(
         dir,
-        "02-both-added.txt",
-        "双方同时新增的文件（传入分支）\n传入分支第 1 行\n传入分支第 2 行\n相同结尾\n",
+        "01-multi-hunks.rs",
+        multi_hunk_source(t, t.merge_lab_side_theirs),
+        t,
     )?;
-    write_file(
-        dir,
-        "03-deleted-by-us.txt",
-        "删除修改冲突文件\nvalue = base\nincoming = 传入分支修改了此行\n",
-    )?;
+    write_file(dir, "02-both-added.txt", t.merge_lab_both_added_theirs, t)?;
+    write_file(dir, "03-deleted-by-us.txt", t.merge_lab_deleted_by_us_theirs, t)?;
     write_file(
         dir,
         "05-binary.bin",
         b"TINE-BIN\0theirs-payload-9876543210\x00\x01" as &[u8],
+        t,
     )?;
-    write_file(
-        dir,
-        "06-crlf.txt",
-        "首行注释（CRLF）\r\n共享配置项 = theirs（传入分支）\r\n传入新增行\r\n末尾注释\r\n"
-            .as_bytes(),
-    )?;
+    write_file(dir, "06-crlf.txt", t.merge_lab_crlf_theirs.as_bytes(), t)?;
     write_file(
         dir,
         "07-empty-side.txt",
-        EMPTY_SIDE_BASE.replace(EMPTY_SIDE_BLOCK_BASE, EMPTY_SIDE_BLOCK_THEIRS),
+        t.merge_lab_empty_side_base
+            .replace(t.merge_lab_empty_side_block_base, t.merge_lab_empty_side_block_theirs),
+        t,
     )?;
-    let theirs_auto = auto_merge_base().replacen("line-12-common", "line-12-theirs 修改", 1);
-    write_file(dir, "08-auto-merged.txt", theirs_auto)?;
+    let theirs_auto = auto_merge_base().replacen("line-12-common", t.merge_lab_auto_theirs_line, 1);
+    write_file(dir, "08-auto-merged.txt", theirs_auto, t)?;
     Ok(())
 }
 
-fn write_ours_files(dir: &Path) -> Result<()> {
-    write_file(dir, "01-multi-hunks.rs", multi_hunk_source("当前分支"))?;
+fn write_ours_files(dir: &Path, t: &Strings) -> Result<()> {
     write_file(
         dir,
-        "02-both-added.txt",
-        "双方同时新增的文件（当前分支）\n当前分支第 1 行\n相同结尾\n",
+        "01-multi-hunks.rs",
+        multi_hunk_source(t, t.merge_lab_side_ours),
+        t,
     )?;
-    write_file(
-        dir,
-        "04-deleted-by-them.txt",
-        "修改删除冲突文件\nvalue = ours（当前分支修改）\n",
-    )?;
+    write_file(dir, "02-both-added.txt", t.merge_lab_both_added_ours, t)?;
+    write_file(dir, "04-deleted-by-them.txt", t.merge_lab_deleted_by_them_ours, t)?;
     write_file(
         dir,
         "05-binary.bin",
         b"TINE-BIN\0ours-payload-42\x99" as &[u8],
+        t,
     )?;
-    write_file(
-        dir,
-        "06-crlf.txt",
-        "首行注释（CRLF）\r\n共享配置项 = ours（当前分支）\r\n末尾注释\r\n".as_bytes(),
-    )?;
+    write_file(dir, "06-crlf.txt", t.merge_lab_crlf_ours.as_bytes(), t)?;
     write_file(
         dir,
         "07-empty-side.txt",
-        EMPTY_SIDE_BASE.replace(EMPTY_SIDE_BLOCK_BASE, ""),
+        t.merge_lab_empty_side_base
+            .replace(t.merge_lab_empty_side_block_base, ""),
+        t,
     )?;
-    let ours_auto = auto_merge_base().replacen("line-02-common", "line-02-ours 修改", 1);
-    write_file(dir, "08-auto-merged.txt", ours_auto)?;
+    let ours_auto = auto_merge_base().replacen("line-02-common", t.merge_lab_auto_ours_line, 1);
+    write_file(dir, "08-auto-merged.txt", ours_auto, t)?;
     Ok(())
 }
 
@@ -412,14 +370,15 @@ mod tests {
         assert_eq!(multi.kind, crate::git::merge::ConflictKind::BothModified);
         assert_eq!(multi.conflict_count(), 3);
         assert_eq!(multi.unresolved_count(), 3);
-        assert!(multi.base_content.as_deref().unwrap().contains("共同祖先"));
-        assert!(multi.ours_content.as_deref().unwrap().contains("当前分支"));
+        let t = crate::i18n::s();
+        assert!(multi.base_content.as_deref().unwrap().contains(t.merge_lab_side_base));
+        assert!(multi.ours_content.as_deref().unwrap().contains(t.merge_lab_side_ours));
         assert!(
             multi
                 .theirs_content
                 .as_deref()
                 .unwrap()
-                .contains("传入分支")
+                .contains(t.merge_lab_side_theirs)
         );
 
         let both_added = reader.load_conflict_file("02-both-added.txt").unwrap();
@@ -483,7 +442,9 @@ mod tests {
 
         let err = prepare_merge_conflict_lab(&dir).unwrap_err();
 
-        assert!(err.to_string().contains("拒绝清理"));
+        let t = crate::i18n::s();
+        let prefix = t.merge_lab_err_dir_not_empty_fmt.split("{0}").next().unwrap_or("");
+        assert!(!prefix.is_empty() && err.to_string().contains(prefix));
         assert_eq!(
             fs::read_to_string(dir.join("keep-me.txt")).unwrap(),
             "重要用户文件"
@@ -523,8 +484,59 @@ mod tests {
         assert!(
             fs::read_to_string(dir.join("MERGE_LAB.md"))
                 .unwrap()
-                .contains("Tine 三方合并冲突测试仓库")
+                == crate::i18n::s().merge_lab_readme
         );
+    }
+
+    #[test]
+    fn merge_lab_generates_fully_localized_files_for_zh_and_en() {
+        use crate::i18n::Language;
+
+        for (name, lang) in [("zh-content", Language::ZhCn), ("en-content", Language::EnUs)] {
+            let dir = unique_test_dir(name);
+            let _guard = TempDirGuard(dir.clone());
+            let t = lang.strings();
+            prepare_merge_conflict_lab_with(&dir, t).unwrap();
+
+            assert_eq!(
+                fs::read_to_string(dir.join("MERGE_LAB.md")).unwrap(),
+                t.merge_lab_readme
+            );
+            let base_07 = cli::run_git(&dir, &["show", &format!("{BASE_TAG}:07-empty-side.txt")]).unwrap();
+            assert!(base_07.contains(t.merge_lab_empty_side_block_base.trim_end()));
+
+            let reader = crate::git::reader::GitReader::open(&dir).unwrap();
+            let multi = reader.load_conflict_file("01-multi-hunks.rs").unwrap();
+            assert_eq!(multi.conflict_count(), 3);
+            let base = multi.base_content.as_deref().unwrap();
+            let ours = multi.ours_content.as_deref().unwrap();
+            assert!(base.contains(t.merge_lab_side_base));
+            assert!(ours.contains(t.merge_lab_side_ours));
+            assert!(base.contains(&fmt1(t.merge_lab_common_context_fmt, "1-1")));
+
+            let empty_side = reader.load_conflict_file("07-empty-side.txt").unwrap();
+            assert_eq!(empty_side.kind, crate::git::merge::ConflictKind::BothModified);
+            assert!(
+                empty_side.segments.iter().any(|seg| matches!(
+                    seg,
+                    crate::git::merge::MergeSegment::Conflict(b)
+                        if b.ours_lines.is_empty() && !b.theirs_lines.is_empty()
+                ))
+            );
+
+            match lang {
+                Language::ZhCn => {
+                    assert!(base.contains("// 公共上下文 1-1"));
+                    assert!(!base.contains("// common context"));
+                    assert!(base_07.contains("// 段开始"));
+                }
+                Language::EnUs => {
+                    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                    assert!(!has_cjk(base), "英文 01-multi-hunks.rs 不应残留中文：{base}");
+                    assert!(!has_cjk(&base_07), "英文 07-empty-side.txt 不应残留中文：{base_07}");
+                }
+            }
+        }
     }
 
     #[test]

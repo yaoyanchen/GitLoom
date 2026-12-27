@@ -120,7 +120,7 @@ fn render_hunk(
 
 fn assemble_patch(file: &DiffFile, hunks: &[RenderedHunk]) -> Result<String> {
     if hunks.is_empty() {
-        bail!("未选中任何可应用的变更行");
+        bail!("{}", crate::i18n::s().patch_err_no_selected_lines);
     }
 
     let total_old: usize = hunks.iter().map(|h| h.old_count).sum();
@@ -163,11 +163,11 @@ fn assemble_patch(file: &DiffFile, hunks: &[RenderedHunk]) -> Result<String> {
 /// 构造单个 Diff Hunk 的完整 Unified Patch（用于按块暂存 / 取消暂存 / 丢弃）
 pub fn build_hunk_patch(file: &DiffFile, hunk_idx: usize, mode: PatchMode) -> Result<String> {
     let Some(hunk) = file.hunks.get(hunk_idx) else {
-        bail!("找不到指定的变更块 #{hunk_idx}");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().patch_err_hunk_not_found_fmt, hunk_idx));
     };
     let rendered = render_hunk(hunk, None, mode);
     if !rendered.has_changes {
-        bail!("该变更块没有可应用的增删行");
+        bail!("{}", crate::i18n::s().patch_err_hunk_no_changes);
     }
     assemble_patch(file, &[rendered])
 }

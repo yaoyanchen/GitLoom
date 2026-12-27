@@ -886,7 +886,9 @@ pub fn render_file_inspector_view(
                                                                 .child(if bl.is_group_start {
                                                                     div()
                                                                         .id(("blame-sha", idx))
-                                                                        .w(px(56.0))
+                                                                        .w(px(68.0))
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .flex_none()
                                                                         .text_size(px(11.0))
                                                                         .text_color(if can_jump {
@@ -919,7 +921,8 @@ pub fn render_file_inspector_view(
                                                                         .into_any_element()
                                                                 } else {
                                                                     div()
-                                                                        .w(px(56.0))
+                                                                        .w(px(68.0))
+                                                                        .min_w_0()
                                                                         .flex_none()
                                                                         .into_any_element()
                                                                 })
@@ -946,7 +949,8 @@ pub fn render_file_inspector_view(
                                                                 })
                                                                 .child(if bl.is_group_start {
                                                                     div()
-                                                                        .w(px(68.0))
+                                                                        .w(px(62.0))
+                                                                        .min_w_0()
                                                                         .flex_none()
                                                                         .text_right()
                                                                         .text_size(px(10.5))
@@ -957,7 +961,8 @@ pub fn render_file_inspector_view(
                                                                         .into_any_element()
                                                                 } else {
                                                                     div()
-                                                                        .w(px(68.0))
+                                                                        .w(px(62.0))
+                                                                        .min_w_0()
                                                                         .flex_none()
                                                                         .into_any_element()
                                                                 }),

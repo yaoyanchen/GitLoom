@@ -23,12 +23,13 @@ pub enum ConflictKind {
 
 impl ConflictKind {
     pub fn label(self) -> &'static str {
+        let t = crate::i18n::s();
         match self {
-            Self::BothModified => "双方修改冲突",
-            Self::BothAdded => "双方新增冲突",
-            Self::DeletedByUs => "当前已删除 / 传入已修改",
-            Self::DeletedByThem => "当前已修改 / 传入已删除",
-            Self::Binary => "二进制文件冲突",
+            Self::BothModified => t.conflict_kind_both_modified,
+            Self::BothAdded => t.conflict_kind_both_added,
+            Self::DeletedByUs => t.conflict_kind_deleted_by_us,
+            Self::DeletedByThem => t.conflict_kind_deleted_by_them,
+            Self::Binary => t.conflict_kind_binary,
         }
     }
 }
@@ -59,14 +60,15 @@ impl ConflictResolution {
     }
 
     pub fn label(&self) -> &'static str {
+        let t = crate::i18n::s();
         match self {
-            Self::Unresolved => "未解决",
-            Self::Ours => "已采用当前",
-            Self::Theirs => "已采用传入",
-            Self::BothOursFirst => "已保留双方（当前在前）",
-            Self::BothTheirsFirst => "已保留双方（传入在前）",
-            Self::Base => "已恢复祖先",
-            Self::None => "已忽略清空",
+            Self::Unresolved => t.conflict_res_unresolved,
+            Self::Ours => t.conflict_res_ours,
+            Self::Theirs => t.conflict_res_theirs,
+            Self::BothOursFirst => t.conflict_res_both_ours_first,
+            Self::BothTheirsFirst => t.conflict_res_both_theirs_first,
+            Self::Base => t.conflict_res_base,
+            Self::None => t.conflict_res_none,
         }
     }
 }
@@ -454,7 +456,7 @@ fn fill_missing_base_lines(segments: &mut [MergeSegment], base_text: &str) {
         if start <= end && end <= base_lines.len() {
             if let MergeSegment::Conflict(block) = &mut segments[idx] {
                 block.base_lines = Some(base_lines[start..end].to_vec());
-                block.base_label = Some("共同祖先 (Base)".to_string());
+                block.base_label = Some(crate::i18n::s().merge_base_label.to_string());
             }
             search_cursor = end;
         }

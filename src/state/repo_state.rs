@@ -733,7 +733,7 @@ impl RepoState {
                         ) {
                             state.show_feedback(
                                 StatusBannerKind::Success,
-                                format!("↓ 远端新增 {delta} 个提交，可点击「拉取」同步"),
+                                crate::i18n::fmt1(crate::i18n::s().repo_auto_fetch_new_commits_fmt, delta),
                                 cx,
                             );
                         }
@@ -1014,7 +1014,7 @@ impl RepoState {
                         }
                     }
                     Err(err) => {
-                        state.last_error = Some(format!("加载提交详情失败: {err:#}"));
+                        state.last_error = Some(crate::i18n::fmt1(crate::i18n::s().repo_err_load_commit_detail_fmt, format!("{err:#}")));
                     }
                 }
                 cx.notify();
@@ -1295,7 +1295,7 @@ impl RepoState {
                         state.selected_wt_diff = None;
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("读取工作区 Diff 失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_read_workdir_diff_fmt, err),
                             cx,
                         );
                     }
@@ -1346,7 +1346,7 @@ impl RepoState {
         if self.is_busy {
             self.show_feedback(
                 StatusBannerKind::Info,
-                "已有 Git 操作正在执行，请稍后再试",
+                crate::i18n::s().repo_git_busy,
                 cx,
             );
             return;
@@ -1354,7 +1354,7 @@ impl RepoState {
         let label = label.into();
         self.pending_jump_to_head = jump_to_head;
         self.is_busy = true;
-        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+        self.show_feedback(StatusBannerKind::Info, crate::i18n::fmt1(crate::i18n::s().repo_action_running_fmt, &label), cx);
 
         let path = self.repo_path.clone();
         let bg = cx.background_executor().clone();
@@ -1370,9 +1370,9 @@ impl RepoState {
                             .map(|l| l.trim())
                             .unwrap_or("");
                         let msg = if brief.is_empty() || brief.len() > 80 {
-                            format!("✓ {label}完成")
+                            crate::i18n::fmt1(crate::i18n::s().repo_action_done_fmt, &label)
                         } else {
-                            format!("✓ {label}完成：{brief}")
+                            crate::i18n::fmt2(crate::i18n::s().repo_action_done_brief_fmt, &label, brief)
                         };
                         state.show_feedback(StatusBannerKind::Success, msg, cx);
                         if let Some(cb) = on_success {
@@ -1384,7 +1384,7 @@ impl RepoState {
                         state.pending_jump_to_head = false;
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("{label}失败：{err}"),
+                            crate::i18n::fmt2(crate::i18n::s().repo_action_failed_fmt, &label, err),
                             cx,
                         );
                         // 失败命令也可能已部分修改索引/工作区，或进入拣选/回滚/合并冲突暂停态；
@@ -1398,7 +1398,7 @@ impl RepoState {
     }
 
     pub fn run_fetch(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("抓取 (Fetch)", cx, |p| cli::fetch(&p));
+        self.run_git_action(crate::i18n::s().repo_act_fetch, cx, |p| cli::fetch(&p));
     }
 
     pub fn run_fetch_with_options(
@@ -1408,11 +1408,11 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let label = if fetch_all {
-            "抓取全部远端 (Fetch All)".to_string()
+            crate::i18n::s().repo_act_fetch_all.to_string()
         } else if let Some(ref r) = remote {
-            format!("从 {r} 抓取 (Fetch)")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_fetch_remote_fmt, r)
         } else {
-            "抓取 (Fetch)".to_string()
+            crate::i18n::s().repo_act_fetch.to_string()
         };
         self.run_git_action(label, cx, move |p| {
             cli::fetch_with_options(&p, remote.as_deref(), fetch_all)
@@ -1456,9 +1456,9 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let label = if rebase {
-            format!("变基拉取 {remote}/{remote_branch}")
+            crate::i18n::fmt2(crate::i18n::s().repo_act_pull_rebase_fmt, &remote, &remote_branch)
         } else {
-            format!("拉取 {remote}/{remote_branch}")
+            crate::i18n::fmt2(crate::i18n::s().repo_act_pull_fmt, &remote, &remote_branch)
         };
         self.run_git_action(label, cx, move |p| {
             cli::pull_with_options(&p, &remote, &remote_branch, rebase, autostash)
@@ -1475,7 +1475,7 @@ impl RepoState {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("推送 {local_branch} 到 {remote}/{remote_branch}");
+        let label = crate::i18n::fmt3(crate::i18n::s().repo_act_push_fmt, &local_branch, &remote, &remote_branch);
         self.run_git_action(label, cx, move |p| {
             cli::push_with_options(
                 &p,
@@ -1490,12 +1490,12 @@ impl RepoState {
     }
 
     pub fn run_fast_forward(&mut self, target_ref: String, cx: &mut Context<Self>) {
-        let label = format!("快进到 {target_ref}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_fast_forward_fmt, &target_ref);
         self.run_git_action(label, cx, move |p| cli::fast_forward(&p, &target_ref));
     }
 
     pub fn run_stage_file(&mut self, file: String, cx: &mut Context<Self>) {
-        let label = format!("暂存 {file}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_stage_file_fmt, &file);
         self.run_git_action(label, cx, move |p| cli::stage_file(&p, &file));
     }
 
@@ -1504,11 +1504,11 @@ impl RepoState {
     }
 
     pub fn run_stage_all(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("全部暂存", cx, |p| cli::stage_all(&p));
+        self.run_git_action(crate::i18n::s().repo_act_stage_all, cx, |p| cli::stage_all(&p));
     }
 
     pub fn run_unstage_file(&mut self, file: String, cx: &mut Context<Self>) {
-        let label = format!("取消暂存 {file}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_unstage_file_fmt, &file);
         self.run_git_action(label, cx, move |p| cli::unstage_file(&p, &file));
     }
 
@@ -1517,11 +1517,11 @@ impl RepoState {
     }
 
     pub fn run_unstage_all(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("全部取消暂存", cx, |p| cli::unstage_all(&p));
+        self.run_git_action(crate::i18n::s().repo_act_unstage_all, cx, |p| cli::unstage_all(&p));
     }
 
     pub fn run_discard_file(&mut self, file: String, is_untracked: bool, cx: &mut Context<Self>) {
-        let label = format!("丢弃更改 {file}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_discard_file_fmt, &file);
         self.run_git_action(label, cx, move |p| cli::discard_file(&p, &file, is_untracked));
     }
 
@@ -1539,7 +1539,7 @@ impl RepoState {
     }
 
     pub fn run_add_to_gitignore(&mut self, pattern: String, cx: &mut Context<Self>) {
-        let label = format!("忽略 {pattern}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_ignore_fmt, &pattern);
         self.run_git_action(label, cx, move |p| cli::add_to_gitignore(&p, &pattern));
     }
 
@@ -1584,12 +1584,12 @@ impl RepoState {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     state.show_feedback(
                         StatusBannerKind::Success,
-                        format!("✓ 已复制文件内容：{file_path}"),
+                        crate::i18n::fmt1(crate::i18n::s().repo_ok_copied_file_content_fmt, &file_path),
                         cx,
                     );
                 }
                 Err(err) => {
-                    state.show_feedback(StatusBannerKind::Error, format!("复制内容失败：{err}"), cx);
+                    state.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_copy_content_fmt, err), cx);
                 }
             });
         })
@@ -1622,11 +1622,11 @@ impl RepoState {
             let tmp_path = dest_bg.with_file_name(tmp_name);
             if let Err(e) = std::fs::write(&tmp_path, &bytes) {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(anyhow::anyhow!("写入临时文件失败（{}）：{e}", tmp_path.display()));
+                return Err(anyhow::anyhow!("{}", crate::i18n::fmt2(crate::i18n::s().repo_err_write_tmp_file_fmt, tmp_path.display(), e)));
             }
             if let Err(e) = std::fs::rename(&tmp_path, &dest_bg) {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(anyhow::anyhow!("保存目标文件失败（{}）：{e}", dest_bg.display()));
+                return Err(anyhow::anyhow!("{}", crate::i18n::fmt2(crate::i18n::s().repo_err_save_dest_file_fmt, dest_bg.display(), e)));
             }
             Ok::<_, anyhow::Error>(())
         });
@@ -1636,12 +1636,12 @@ impl RepoState {
                 Ok(()) => {
                     state.show_feedback(
                         StatusBannerKind::Success,
-                        format!("✓ 已另存为：{}", dest_path.display()),
+                        crate::i18n::fmt1(crate::i18n::s().repo_ok_saved_as_fmt, dest_path.display()),
                         cx,
                     );
                 }
                 Err(err) => {
-                    state.show_feedback(StatusBannerKind::Error, format!("另存为失败：{err}"), cx);
+                    state.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_save_as_fmt, err), cx);
                 }
             });
         })
@@ -1720,13 +1720,13 @@ impl RepoState {
             .and_then(|b| b.upstream.clone());
         let default_remote = self.remotes.first().cloned();
         let label = match (amend, push_after) {
-            (true, true) => "修改上次提交并推送 (Amend & Push)",
-            (true, false) => "修改上次提交 (Commit --amend)",
-            (false, true) => "提交并推送 (Commit & Push)",
-            (false, false) => "提交 (Commit)",
+            (true, true) => crate::i18n::s().repo_act_amend_and_push,
+            (true, false) => crate::i18n::s().repo_act_amend,
+            (false, true) => crate::i18n::s().repo_act_commit_and_push,
+            (false, false) => crate::i18n::s().repo_act_commit,
         };
         self.is_busy = true;
-        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+        self.show_feedback(StatusBannerKind::Info, crate::i18n::fmt1(crate::i18n::s().repo_action_running_fmt, label), cx);
 
         let path = self.repo_path.clone();
         let bg = cx.background_executor().clone();
@@ -1755,7 +1755,7 @@ impl RepoState {
                     } else if let (Some(remote), Some(branch)) = (default_remote, current_branch) {
                         cli::push_with_options(&path, &branch, &remote, &branch, true, false, amend)
                     } else {
-                        Ok(format!("{commit_out}（未配置远程仓库，已跳过推送）"))
+                        Ok(crate::i18n::fmt1(crate::i18n::s().repo_ok_commit_skip_push_fmt, commit_out))
                     }
                 })
                 .await;
@@ -1783,9 +1783,9 @@ impl RepoState {
                             .map(|l| l.trim())
                             .unwrap_or("");
                         let msg = if brief.is_empty() || brief.len() > 80 {
-                            format!("✓ {label}完成")
+                            crate::i18n::fmt1(crate::i18n::s().repo_action_done_fmt, label)
                         } else {
-                            format!("✓ {label}完成：{brief}")
+                            crate::i18n::fmt2(crate::i18n::s().repo_action_done_brief_fmt, label, brief)
                         };
                         state.show_feedback(StatusBannerKind::Success, msg, cx);
                         state.reload(cx);
@@ -1793,7 +1793,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("{label}失败：{err}"),
+                            crate::i18n::fmt2(crate::i18n::s().repo_action_failed_fmt, label, err),
                             cx,
                         );
                     }
@@ -2085,9 +2085,9 @@ impl RepoState {
             if let Some((do_stage, paths)) = plan_multi_space_stage(&unstaged_items, &staged_paths) {
                 let count = paths.len();
                 if do_stage {
-                    self.run_stage_paths(paths, format!("暂存 {count} 个文件"), cx);
+                    self.run_stage_paths(paths, crate::i18n::fmt1(crate::i18n::s().repo_act_stage_n_files_fmt, count), cx);
                 } else {
-                    self.run_unstage_paths(paths, format!("取消暂存 {count} 个文件"), cx);
+                    self.run_unstage_paths(paths, crate::i18n::fmt1(crate::i18n::s().repo_act_unstage_n_files_fmt, count), cx);
                 }
             }
             return;
@@ -2103,7 +2103,7 @@ impl RepoState {
     }
 
     pub fn run_checkout_branch(&mut self, branch: String, is_remote: bool, cx: &mut Context<Self>) {
-        let label = format!("检出分支 {branch}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_checkout_branch_fmt, &branch);
         self.run_git_action_jump(label, cx, move |p| cli::checkout_branch(&p, &branch, is_remote));
     }
 
@@ -2114,9 +2114,9 @@ impl RepoState {
         is_remote: bool,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("储藏并检出分支 {branch}");
-        let stash_msg = format!("切换至 {branch} 前自动储藏");
-        let target_label = format!("分支 {branch}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_stash_checkout_branch_fmt, &branch);
+        let stash_msg = crate::i18n::fmt1(crate::i18n::s().repo_auto_stash_branch_msg_fmt, &branch);
+        let target_label = crate::i18n::fmt1(crate::i18n::s().repo_target_branch_fmt, &branch);
         self.run_git_action_jump(label, cx, move |p| {
             stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
                 cli::checkout_branch(repo, &branch, is_remote)
@@ -2130,7 +2130,7 @@ impl RepoState {
         start_point: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("新建分支 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_create_branch_fmt, &name);
         self.run_git_action_jump(label, cx, move |p| {
             cli::create_branch(&p, &name, start_point.as_deref())
         });
@@ -2138,13 +2138,13 @@ impl RepoState {
 
     pub fn run_delete_branch(&mut self, name: String, force: bool, cx: &mut Context<Self>) {
         if force {
-            let label = format!("强制删除分支 {name}");
+            let label = crate::i18n::fmt1(crate::i18n::s().repo_act_force_delete_branch_fmt, &name);
             self.run_git_action(label, cx, move |p| cli::delete_branch(&p, &name, true));
             return;
         }
-        let label = format!("删除分支 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_delete_branch_fmt, &name);
         self.is_busy = true;
-        self.show_feedback(StatusBannerKind::Info, format!("正在执行 {label}..."), cx);
+        self.show_feedback(StatusBannerKind::Info, crate::i18n::fmt1(crate::i18n::s().repo_action_running_fmt, &label), cx);
 
         let path = self.repo_path.clone();
         let branch_name = name.clone();
@@ -2175,9 +2175,9 @@ impl RepoState {
                             .map(|l| l.trim())
                             .unwrap_or("");
                         let msg = if brief.is_empty() || brief.len() > 80 {
-                            format!("✓ {label}完成")
+                            crate::i18n::fmt1(crate::i18n::s().repo_action_done_fmt, &label)
                         } else {
-                            format!("✓ {label}完成：{brief}")
+                            crate::i18n::fmt2(crate::i18n::s().repo_action_done_brief_fmt, &label, brief)
                         };
                         state.show_feedback(StatusBannerKind::Success, msg, cx);
                         state.reload(cx);
@@ -2189,7 +2189,7 @@ impl RepoState {
                         } else {
                             state.show_feedback(
                                 StatusBannerKind::Error,
-                                format!("{label}失败：{err_str}"),
+                                crate::i18n::fmt2(crate::i18n::s().repo_action_failed_fmt, &label, err_str),
                                 cx,
                             );
                         }
@@ -2206,24 +2206,24 @@ impl RepoState {
         branch: String,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("删除远端分支 {remote}/{branch}");
+        let label = crate::i18n::fmt2(crate::i18n::s().repo_act_delete_remote_branch_fmt, &remote, &branch);
         self.run_git_action(label, cx, move |p| {
             cli::delete_remote_branch(&p, &remote, &branch)
         });
     }
 
     pub fn run_rename_branch(&mut self, old_name: String, new_name: String, cx: &mut Context<Self>) {
-        let label = format!("重命名分支 {old_name} → {new_name}");
+        let label = crate::i18n::fmt2(crate::i18n::s().repo_act_rename_branch_fmt, &old_name, &new_name);
         self.run_git_action(label, cx, move |p| cli::rename_branch(&p, &old_name, &new_name));
     }
 
     pub fn run_merge_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        let label = format!("合并分支 {branch}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_merge_branch_fmt, &branch);
         self.run_git_action(label, cx, move |p| cli::merge_branch(&p, &branch));
     }
 
     pub fn run_rebase_branch(&mut self, onto: String, cx: &mut Context<Self>) {
-        let label = format!("变基到 {onto}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_rebase_onto_fmt, &onto);
         self.run_git_action(label, cx, move |p| cli::rebase_branch(&p, &onto));
     }
 
@@ -2234,66 +2234,66 @@ impl RepoState {
         entries: Vec<cli::RebaseTodoEntry>,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("交互式变基到 {onto_label}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_interactive_rebase_fmt, &onto_label);
         self.run_git_action_jump(label, cx, move |p| {
             cli::interactive_rebase(&p, onto.as_deref(), &entries)
         });
     }
 
     pub fn run_rebase_continue(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("继续变基 (Rebase Continue)", cx, |p| cli::rebase_continue(&p));
+        self.run_git_action(crate::i18n::s().repo_act_rebase_continue, cx, |p| cli::rebase_continue(&p));
     }
 
     pub fn run_rebase_skip(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("跳过当前提交 (Rebase Skip)", cx, |p| cli::rebase_skip(&p));
+        self.run_git_action(crate::i18n::s().repo_act_rebase_skip, cx, |p| cli::rebase_skip(&p));
     }
 
     pub fn run_rebase_abort(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("中止变基 (Rebase Abort)", cx, |p| cli::rebase_abort(&p));
+        self.run_git_action_jump(crate::i18n::s().repo_act_rebase_abort, cx, |p| cli::rebase_abort(&p));
     }
 
     pub fn run_merge_continue(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("完成合并 (Merge Continue)", cx, |p| cli::merge_continue(&p));
+        self.run_git_action_jump(crate::i18n::s().repo_act_merge_continue, cx, |p| cli::merge_continue(&p));
     }
 
     pub fn run_merge_abort(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("中止合并 (Merge Abort)", cx, |p| cli::merge_abort(&p));
+        self.run_git_action_jump(crate::i18n::s().repo_act_merge_abort, cx, |p| cli::merge_abort(&p));
     }
 
     pub fn run_cherry_pick_continue(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("继续拣选 (Cherry-pick Continue)", cx, |p| {
+        self.run_git_action_jump(crate::i18n::s().repo_act_cherry_pick_continue, cx, |p| {
             cli::cherry_pick_continue(&p)
         });
     }
 
     pub fn run_cherry_pick_abort(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("中止拣选 (Cherry-pick Abort)", cx, |p| {
+        self.run_git_action_jump(crate::i18n::s().repo_act_cherry_pick_abort, cx, |p| {
             cli::cherry_pick_abort(&p)
         });
     }
 
     pub fn run_revert_continue(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("继续回滚 (Revert Continue)", cx, |p| {
+        self.run_git_action_jump(crate::i18n::s().repo_act_revert_continue, cx, |p| {
             cli::revert_continue(&p)
         });
     }
 
     pub fn run_revert_abort(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action_jump("中止回滚 (Revert Abort)", cx, |p| cli::revert_abort(&p));
+        self.run_git_action_jump(crate::i18n::s().repo_act_revert_abort, cx, |p| cli::revert_abort(&p));
     }
 
     pub fn run_resolve_conflict_ours(&mut self, path: String, cx: &mut Context<Self>) {
-        let label = format!("采用当前版本解决冲突 {path}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_resolve_ours_fmt, &path);
         self.run_git_action(label, cx, move |p| cli::resolve_conflict_ours(&p, &path));
     }
 
     pub fn run_resolve_conflict_theirs(&mut self, path: String, cx: &mut Context<Self>) {
-        let label = format!("采用传入版本解决冲突 {path}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_resolve_theirs_fmt, &path);
         self.run_git_action(label, cx, move |p| cli::resolve_conflict_theirs(&p, &path));
     }
 
     pub fn run_resolve_conflict_delete(&mut self, path: String, cx: &mut Context<Self>) {
-        let label = format!("删除冲突文件 {path}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_delete_conflict_fmt, &path);
         self.run_git_action(label, cx, move |p| cli::resolve_conflict_delete(&p, &path));
     }
 
@@ -2305,9 +2305,9 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let label = if stage_after {
-            format!("保存并标记已解决 {path}")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_save_resolve_merge_fmt, &path)
         } else {
-            format!("保存合并结果 {path}")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_save_merge_fmt, &path)
         };
         self.run_git_action(label, cx, move |p| {
             cli::save_resolved_conflict(&p, &path, &content, stage_after)
@@ -2320,24 +2320,24 @@ impl RepoState {
         target: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("创建标签 {tag_name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_create_tag_fmt, &tag_name);
         self.run_git_action(label, cx, move |p| {
             cli::create_tag(&p, &tag_name, target.as_deref())
         });
     }
 
     pub fn run_delete_tag(&mut self, tag_name: String, cx: &mut Context<Self>) {
-        let label = format!("删除标签 {tag_name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_delete_tag_fmt, &tag_name);
         self.run_git_action(label, cx, move |p| cli::delete_tag(&p, &tag_name));
     }
 
     pub fn run_push_tag(&mut self, remote: String, tag_name: String, cx: &mut Context<Self>) {
-        let label = format!("推送标签 {tag_name} 到 {remote}");
+        let label = crate::i18n::fmt2(crate::i18n::s().repo_act_push_tag_fmt, &tag_name, &remote);
         self.run_git_action(label, cx, move |p| cli::push_tag(&p, &remote, &tag_name));
     }
 
     pub fn run_add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
-        let label = format!("添加远程仓库 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_add_remote_fmt, &name);
         self.run_git_action(label, cx, move |p| cli::add_remote(&p, &name, &url));
     }
 
@@ -2349,9 +2349,9 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let label = if old_name == new_name {
-            format!("编辑远程仓库 {new_name}")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_edit_remote_fmt, &new_name)
         } else {
-            format!("重命名并编辑远程仓库 {old_name} → {new_name}")
+            crate::i18n::fmt2(crate::i18n::s().repo_act_rename_edit_remote_fmt, &old_name, &new_name)
         };
         self.run_git_action(label, cx, move |p| {
             cli::update_remote(&p, &old_name, &new_name, &new_url)
@@ -2359,7 +2359,7 @@ impl RepoState {
     }
 
     pub fn run_delete_remote(&mut self, name: String, cx: &mut Context<Self>) {
-        let label = format!("删除远程仓库 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_delete_remote_fmt, &name);
         self.run_git_action(label, cx, move |p| cli::delete_remote(&p, &name));
     }
 
@@ -2382,16 +2382,16 @@ impl RepoState {
 
     pub fn run_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
-        let label = format!("检出提交 {short}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_checkout_commit_fmt, &short);
         self.run_git_action_jump(label, cx, move |p| cli::checkout_commit(&p, &oid));
     }
 
     /// 先自动储藏工作区更改（含未跟踪文件），再检出目标提交；检出失败时自动尝试回滚储藏并明确告知状态
     pub fn run_stash_and_checkout_commit(&mut self, oid: String, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
-        let label = format!("储藏并检出提交 {short}");
-        let stash_msg = format!("检出 {short} 前自动储藏");
-        let target_label = format!("提交 {short}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_stash_checkout_commit_fmt, &short);
+        let stash_msg = crate::i18n::fmt1(crate::i18n::s().repo_auto_stash_commit_msg_fmt, &short);
+        let target_label = crate::i18n::fmt1(crate::i18n::s().repo_target_commit_fmt, &short);
         self.run_git_action_jump(label, cx, move |p| {
             stash_then_checkout(&p, &stash_msg, &target_label, |repo| {
                 cli::checkout_commit(repo, &oid)
@@ -2401,27 +2401,27 @@ impl RepoState {
 
     pub fn run_cherry_pick(&mut self, oid: String, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
-        let label = format!("遴选提交 {short}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_cherry_pick_fmt, &short);
         self.run_git_action(label, cx, move |p| cli::cherry_pick(&p, &oid));
     }
 
     /// 批量 Cherry-pick 多个提交（传入的 `oids` 为从旧到新顺序）
     pub fn run_cherry_pick_commits(&mut self, oids: Vec<String>, cx: &mut Context<Self>) {
         let count = oids.len();
-        let label = format!("批量遴选 {count} 个提交");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_batch_cherry_pick_fmt, count);
         self.run_git_action(label, cx, move |p| cli::cherry_pick_commits(&p, &oids));
     }
 
     pub fn run_revert_commit(&mut self, oid: String, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
-        let label = format!("撤销提交 {short}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_revert_fmt, &short);
         self.run_git_action(label, cx, move |p| cli::revert_commit(&p, &oid));
     }
 
     /// 批量撤销多个提交（传入的 `oids` 为从新到旧顺序）
     pub fn run_revert_commits(&mut self, oids: Vec<String>, cx: &mut Context<Self>) {
         let count = oids.len();
-        let label = format!("批量撤销 {count} 个提交");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_batch_revert_fmt, count);
         self.run_git_action(label, cx, move |p| cli::revert_commits(&p, &oids));
     }
 
@@ -2435,9 +2435,9 @@ impl RepoState {
         cx: &mut Context<Self>,
     ) {
         let label = if force {
-            format!("强制移除工作树 {name}")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_force_remove_wt_fmt, &name)
         } else {
-            format!("移除工作树 {name}")
+            crate::i18n::fmt1(crate::i18n::s().repo_act_remove_wt_fmt, &name)
         };
         let removed_path = worktree_path.clone();
         self.run_git_action_with_success(
@@ -2460,7 +2460,7 @@ impl RepoState {
         reason: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("锁定工作树 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_lock_wt_fmt, &name);
         self.run_git_action(label, cx, move |p| {
             cli::worktree_lock(&p, &worktree_path, reason.as_deref())
         });
@@ -2473,18 +2473,18 @@ impl RepoState {
         name: String,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("解锁工作树 {name}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_unlock_wt_fmt, &name);
         self.run_git_action(label, cx, move |p| cli::worktree_unlock(&p, &worktree_path));
     }
 
     /// 清理已失效的工作树元数据（git worktree prune）
     pub fn run_worktree_prune(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("清理无效工作树 (Prune)", cx, |p| cli::worktree_prune(&p));
+        self.run_git_action(crate::i18n::s().repo_act_prune_wt, cx, |p| cli::worktree_prune(&p));
     }
 
     pub fn run_reset_to_commit(&mut self, oid: String, mode: &'static str, cx: &mut Context<Self>) {
         let short: String = oid.chars().take(7).collect();
-        let label = format!("重置到 {short} (--{mode})");
+        let label = crate::i18n::fmt2(crate::i18n::s().repo_act_reset_fmt, &short, mode);
         self.run_git_action(label, cx, move |p| cli::reset_to_commit(&p, &oid, mode));
     }
 
@@ -2580,7 +2580,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载提交文件树失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_commit_tree_fmt, err),
                             cx,
                         );
                     }
@@ -2636,7 +2636,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载目录失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_dir_fmt, err),
                             cx,
                         );
                     }
@@ -2696,7 +2696,7 @@ impl RepoState {
                         state.selected_tree_preview_lines = Arc::new(Vec::new());
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("读取文件内容失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_read_file_content_fmt, err),
                             cx,
                         );
                     }
@@ -2743,11 +2743,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_stage_hunk_fmt, hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, false)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2759,11 +2759,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("取消暂存变更块 #{}", hunk_idx + 1), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_unstage_hunk_fmt, hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, true)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2775,11 +2775,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("丢弃变更块 #{}", hunk_idx + 1), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_discard_hunk_fmt, hunk_idx + 1), cx, move |p| {
                     cli::apply_patch(&p, &patch, false, true)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2801,11 +2801,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("暂存选中的 {count} 行"), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_stage_lines_fmt, count), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, false)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2819,11 +2819,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("取消暂存选中的 {count} 行"), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_unstage_lines_fmt, count), cx, move |p| {
                     cli::apply_patch(&p, &patch, true, true)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2837,11 +2837,11 @@ impl RepoState {
             Ok(patch) => {
                 self.selected_diff_lines.clear();
                 self.hovered_diff_hunk = None;
-                self.run_git_action(format!("丢弃选中的 {count} 行"), cx, move |p| {
+                self.run_git_action(crate::i18n::fmt1(crate::i18n::s().repo_act_discard_lines_fmt, count), cx, move |p| {
                     cli::apply_patch(&p, &patch, false, true)
                 });
             }
-            Err(err) => self.show_feedback(StatusBannerKind::Error, format!("构造补丁失败：{err}"), cx),
+            Err(err) => self.show_feedback(StatusBannerKind::Error, crate::i18n::fmt1(crate::i18n::s().repo_err_build_patch_fmt, err), cx),
         }
     }
 
@@ -2892,7 +2892,7 @@ impl RepoState {
                         state.selected_stash_detail = None;
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载储藏详情失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_stash_detail_fmt, err),
                             cx,
                         );
                     }
@@ -2916,28 +2916,28 @@ impl RepoState {
         include_untracked: bool,
         cx: &mut Context<Self>,
     ) {
-        self.run_git_action("创建储藏 (Stash)", cx, move |p| {
+        self.run_git_action(crate::i18n::s().repo_act_create_stash, cx, move |p| {
             cli::stash_save(&p, message.as_deref(), include_untracked)
         });
     }
 
     pub fn run_stash_apply(&mut self, index: usize, cx: &mut Context<Self>) {
-        let label = format!("应用储藏 stash@{{{index}}}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_apply_stash_fmt, index);
         self.run_git_action(label, cx, move |p| cli::stash_apply(&p, index));
     }
 
     pub fn run_stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
-        let label = format!("弹出储藏 stash@{{{index}}}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_pop_stash_fmt, index);
         self.run_git_action(label, cx, move |p| cli::stash_pop(&p, index));
     }
 
     pub fn run_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
-        let label = format!("删除储藏 stash@{{{index}}}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_drop_stash_fmt, index);
         self.run_git_action(label, cx, move |p| cli::stash_drop(&p, index));
     }
 
     pub fn run_stash_clear(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("清空全部储藏", cx, |p| cli::stash_clear(&p));
+        self.run_git_action(crate::i18n::s().repo_act_clear_stashes, cx, |p| cli::stash_clear(&p));
     }
 
     pub fn run_stash_rename(
@@ -2946,7 +2946,7 @@ impl RepoState {
         new_message: String,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("重命名储藏 stash@{{{index}}}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_rename_stash_fmt, index);
         self.run_git_action(label, cx, move |p| {
             cli::stash_rename(&p, index, &new_message)
         });
@@ -2958,35 +2958,35 @@ impl RepoState {
         dest_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let label = format!("导出储藏补丁 stash@{{{index}}}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_export_stash_patch_fmt, index);
         self.run_git_action(label, cx, move |p| {
             let patch = cli::stash_show_patch(&p, index)?;
             std::fs::write(&dest_path, patch).map_err(|e| {
-                anyhow::anyhow!("写入补丁文件失败 ({}): {e}", dest_path.display())
+                anyhow::anyhow!("{}", crate::i18n::fmt2(crate::i18n::s().repo_err_write_patch_file_fmt, dest_path.display(), e))
             })?;
-            Ok(format!("已保存到 {}", dest_path.display()))
+            Ok(crate::i18n::fmt1(crate::i18n::s().repo_ok_saved_to_fmt, dest_path.display()))
         });
     }
 
     // ================= Submodules 管理 =================
 
     pub fn run_submodule_update_all(&mut self, recursive: bool, cx: &mut Context<Self>) {
-        self.run_git_action("初始化并更新子模块", cx, move |p| {
+        self.run_git_action(crate::i18n::s().repo_act_submod_init_update, cx, move |p| {
             cli::submodule_update_all(&p, recursive)
         });
     }
 
     pub fn run_submodule_update_one(&mut self, path: String, cx: &mut Context<Self>) {
-        let label = format!("更新子模块 {path}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_submod_update_one_fmt, &path);
         self.run_git_action(label, cx, move |p| cli::submodule_update_one(&p, &path));
     }
 
     pub fn run_submodule_sync(&mut self, cx: &mut Context<Self>) {
-        self.run_git_action("同步子模块配置 (Sync)", cx, |p| cli::submodule_sync(&p));
+        self.run_git_action(crate::i18n::s().repo_act_submod_sync, cx, |p| cli::submodule_sync(&p));
     }
 
     pub fn run_submodule_add(&mut self, url: String, path: Option<String>, cx: &mut Context<Self>) {
-        let label = format!("添加子模块 {url}");
+        let label = crate::i18n::fmt1(crate::i18n::s().repo_act_submod_add_fmt, &url);
         self.run_git_action(label, cx, move |p| {
             cli::submodule_add(&p, &url, path.as_deref())
         });
@@ -3103,7 +3103,7 @@ impl RepoState {
                         if still_pending {
                             state.show_feedback(
                                 StatusBannerKind::Error,
-                                format!("加载文件 Diff 失败：{err:#}"),
+                                crate::i18n::fmt1(crate::i18n::s().repo_err_load_file_diff_fmt, format!("{err:#}")),
                                 cx,
                             );
                         }
@@ -3334,7 +3334,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载文件历史失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_file_history_fmt, err),
                             cx,
                         );
                     }
@@ -3378,7 +3378,7 @@ impl RepoState {
                         state.selected_file_history_diff = None;
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载文件差异失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_file_changes_fmt, err),
                             cx,
                         );
                     }
@@ -3449,7 +3449,7 @@ impl RepoState {
                         state.blame_search_active_index = 0;
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载 Git Blame 失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_blame_fmt, err),
                             cx,
                         );
                     }
@@ -3613,7 +3613,7 @@ impl RepoState {
         self.compare_pin = Some(target);
         self.show_feedback(
             StatusBannerKind::Info,
-            format!("已将 {label} 设为对比基准，右键任意其他提交即可对比差异"),
+            crate::i18n::fmt1(crate::i18n::s().repo_compare_base_set_fmt, &label),
             cx,
         );
     }
@@ -3664,7 +3664,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("对比差异失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_compare_fmt, err),
                             cx,
                         );
                     }
@@ -3774,7 +3774,7 @@ impl RepoState {
                         if still_pending {
                             state.show_feedback(
                                 StatusBannerKind::Error,
-                                format!("加载对比文件 Diff 失败：{err:#}"),
+                                crate::i18n::fmt1(crate::i18n::s().repo_err_load_compare_diff_fmt, format!("{err:#}")),
                                 cx,
                             );
                         }
@@ -3819,7 +3819,7 @@ impl RepoState {
                     Err(err) => {
                         state.show_feedback(
                             StatusBannerKind::Error,
-                            format!("加载 Reflog 失败：{err}"),
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_reflog_fmt, err),
                             cx,
                         );
                     }
@@ -4261,24 +4261,47 @@ where
     // git stash push 在无可储藏内容时返回成功但不创建记录，必须校验 refs/stash 确实变化
     let stashed_new = new_stash_oid.is_some() && new_stash_oid != prev_stash_oid;
     match checkout_op(repo_path) {
-        Ok(_) if stashed_new => Ok("已储藏原更改，可在「储藏列表」恢复".to_string()),
-        Ok(_) => Ok("已切换分支（工作区没有需要自动储藏的新更改）".to_string()),
+        Ok(_) if stashed_new => Ok(crate::i18n::s().repo_stash_checkout_ok_stashed.to_string()),
+        Ok(_) => Ok(crate::i18n::s().repo_stash_checkout_ok_clean.to_string()),
         Err(err) if !stashed_new => {
-            anyhow::bail!("检出{target_label}失败：{err}（未产生新的储藏记录，工作区状态未变）")
+            anyhow::bail!(
+                "{}",
+                crate::i18n::fmt2(
+                    crate::i18n::s().repo_stash_checkout_err_no_stash_fmt,
+                    target_label,
+                    err
+                )
+            )
         }
         Err(err) => {
             // 只有刚创建的储藏仍位于 stash@{0} 时才自动回滚，避免误弹用户更早的历史储藏
             if current_stash_oid(repo_path) != new_stash_oid {
                 anyhow::bail!(
-                    "检出{target_label}失败：{err}；原本地更改已保存在储藏列表最新一条中，请前往「储藏列表」恢复"
+                    "{}",
+                    crate::i18n::fmt2(
+                        crate::i18n::s().repo_stash_checkout_err_stash_kept_fmt,
+                        target_label,
+                        err
+                    )
                 );
             }
             match cli::stash_pop(repo_path, 0) {
                 Ok(_) => anyhow::bail!(
-                    "检出{target_label}失败：{err}（已自动恢复刚才储藏的本地更改）"
+                    "{}",
+                    crate::i18n::fmt2(
+                        crate::i18n::s().repo_stash_checkout_err_restored_fmt,
+                        target_label,
+                        err
+                    )
                 ),
                 Err(_) => anyhow::bail!(
-                    "检出{target_label}失败：{err}；原本地更改已保存在 stash@{{0}}，请前往「储藏列表」恢复"
+                    "{}",
+                    crate::i18n::fmt3(
+                        crate::i18n::s().repo_stash_checkout_err_stash0_kept_fmt,
+                        target_label,
+                        err,
+                        "stash@{0}"
+                    )
                 ),
             }
         }

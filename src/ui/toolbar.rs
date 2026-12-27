@@ -241,7 +241,7 @@ pub fn render_left_repo_tabs(
 
     v_flex()
         .id("tine-left-repo-tabs")
-        .w(px(176.0))
+        .w(px(192.0))
         .h_full()
         .flex_none()
         .bg(theme.sidebar)
@@ -253,28 +253,37 @@ pub fn render_left_repo_tabs(
             // 顶部标题行：工作区 + 打开/克隆/初始化快捷入口
             h_flex()
                 .w_full()
-                .px(px(4.0))
+                .px(px(2.0))
                 .py(px(2.0))
+                .gap(px(4.0))
                 .items_center()
                 .justify_between()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(12.5))
+                        .gap(px(4.0))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(Icon::new(IconName::Folder).size(px(13.0)))
-                        .child(crate::i18n::s().toolbar_workspace),
+                        .child(Icon::new(IconName::Folder).size(px(13.0)).flex_none())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(crate::i18n::s().toolbar_workspace),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(2.0))
                         .child(
                             div()
                                 .id("left-clone-repo-btn")
-                                .px(px(4.0))
+                                .px(px(3.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
                                 .cursor_pointer()
@@ -297,7 +306,7 @@ pub fn render_left_repo_tabs(
                         .child(
                             div()
                                 .id("left-init-repo-btn")
-                                .px(px(4.0))
+                                .px(px(3.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
                                 .cursor_pointer()
@@ -314,6 +323,7 @@ pub fn render_left_repo_tabs(
                                 .id("left-open-repo-plus")
                                 .w(px(20.0))
                                 .h(px(20.0))
+                                .flex_none()
                                 .rounded(px(4.0))
                                 .flex()
                                 .items_center()

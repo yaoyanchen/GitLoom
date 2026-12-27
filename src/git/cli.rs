@@ -55,7 +55,7 @@ fn record_git_activity(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "全局".to_string());
+        .unwrap_or_else(|| crate::i18n::s().cli_repo_global.to_string());
     let entry = GitCommandLogEntry {
         id: ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed),
         timestamp: Local::now().format("%H:%M:%S").to_string(),
@@ -119,9 +119,9 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
     let output = match cmd.output() {
         Ok(out) => out,
         Err(err) => {
-            let msg = format!("执行 {cmd_str} 失败：{err}");
+            let msg = crate::i18n::fmt2(crate::i18n::s().cli_err_exec_cmd_fmt, &cmd_str, &err);
             record_git_activity(Some(repo_path), cmd_str, started.elapsed().as_millis() as u64, false, &msg);
-            return Err(err).with_context(|| format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" ")));
+            return Err(err).with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_exec_git_fmt, args.join(" ")));
         }
     };
 
@@ -139,7 +139,7 @@ pub fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("退出码 {:?}", output.status.code())
+            crate::i18n::fmt1(crate::i18n::s().cli_err_exit_code_fmt, format!("{:?}", output.status.code()))
         };
         record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
@@ -165,17 +165,17 @@ pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> 
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("启动 git {} 失败，请确认本机已安装 git.exe", args.join(" ")))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_start_git_fmt, args.join(" ")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(stdin_data.as_bytes())
-            .with_context(|| format!("向 git {} 写入标准输入失败", args.join(" ")))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_stdin_fmt, args.join(" ")))?;
     }
 
     let output = child
         .wait_with_output()
-        .with_context(|| format!("等待 git {} 结束失败", args.join(" ")))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_wait_git_fmt, args.join(" ")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -191,7 +191,7 @@ pub fn run_git_with_stdin(repo_path: &Path, args: &[&str], stdin_data: &str) -> 
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("退出码 {:?}", output.status.code())
+            crate::i18n::fmt1(crate::i18n::s().cli_err_exit_code_fmt, format!("{:?}", output.status.code()))
         };
         record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
@@ -376,12 +376,12 @@ pub fn discard_file(repo_path: &Path, path: &str, is_untracked: bool) -> Result<
         let full = repo_path.join(path);
         if full.is_dir() {
             std::fs::remove_dir_all(&full)
-                .with_context(|| format!("删除未跟踪目录失败: {}", full.display()))?;
+                .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_remove_untracked_dir_fmt, full.display()))?;
         } else if full.exists() {
             std::fs::remove_file(&full)
-                .with_context(|| format!("删除未跟踪文件失败: {}", full.display()))?;
+                .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_remove_untracked_file_fmt, full.display()))?;
         }
-        Ok(format!("已删除未跟踪文件 {path}"))
+        Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_removed_untracked_file_fmt, path))
     } else {
         run_git(repo_path, &["checkout", "--", path])
     }
@@ -395,11 +395,11 @@ pub fn discard_paths(repo_path: &Path, items: &[(String, bool)]) -> Result<Strin
             let full = repo_path.join(path);
             if full.is_dir() {
                 std::fs::remove_dir_all(&full)
-                    .with_context(|| format!("删除未跟踪目录失败: {}", full.display()))?;
+                    .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_remove_untracked_dir_fmt, full.display()))?;
                 removed_untracked += 1;
             } else if full.exists() {
                 std::fs::remove_file(&full)
-                    .with_context(|| format!("删除未跟踪文件失败: {}", full.display()))?;
+                    .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_remove_untracked_file_fmt, full.display()))?;
                 removed_untracked += 1;
             }
         } else {
@@ -413,10 +413,10 @@ pub fn discard_paths(repo_path: &Path, items: &[(String, bool)]) -> Result<Strin
         args.extend(tracked.iter().copied());
         run_git(repo_path, &args)?;
     }
-    Ok(format!(
-        "已还原 {} 个已跟踪文件，删除 {} 个未跟踪文件",
+    Ok(crate::i18n::fmt2(
+        crate::i18n::s().cli_ok_discarded_tracked_and_untracked_fmt,
         tracked.len(),
-        removed_untracked
+        removed_untracked,
     ))
 }
 
@@ -472,17 +472,17 @@ pub fn stash_clear(repo_path: &Path) -> Result<String> {
 pub fn stash_rename(repo_path: &Path, index: usize, new_message: &str) -> Result<String> {
     let new_message = new_message.trim();
     if new_message.is_empty() {
-        bail!("储藏备注不能为空");
+        bail!("{}", crate::i18n::s().cli_err_stash_msg_empty);
     }
     let target = format!("stash@{{{index}}}");
     let oid = run_git(repo_path, &["rev-parse", &target])?;
     let oid = oid.trim();
     if oid.is_empty() {
-        bail!("找不到储藏 {target}");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_stash_not_found_fmt, target));
     }
     run_git(repo_path, &["stash", "drop", &target])?;
     run_git(repo_path, &["stash", "store", "-m", new_message, oid])?;
-    Ok(format!("已将储藏重命名为「{new_message}」"))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_stash_renamed_fmt, new_message))
 }
 
 pub fn stash_show_patch(repo_path: &Path, index: usize) -> Result<String> {
@@ -515,7 +515,7 @@ pub fn submodule_sync(repo_path: &Path) -> Result<String> {
 pub fn submodule_add(repo_path: &Path, url: &str, path: Option<&str>) -> Result<String> {
     let url = url.trim();
     if url.is_empty() {
-        bail!("子模块仓库地址不能为空");
+        bail!("{}", crate::i18n::s().cli_err_submod_url_empty);
     }
     match path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => run_git(repo_path, &["submodule", "add", url, p]),
@@ -526,18 +526,18 @@ pub fn submodule_add(repo_path: &Path, url: &str, path: Option<&str>) -> Result<
 pub fn add_to_gitignore(repo_path: &Path, pattern: &str) -> Result<String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
-        bail!("忽略规则不能为空");
+        bail!("{}", crate::i18n::s().cli_err_ignore_pattern_empty);
     }
     let gitignore_path = repo_path.join(".gitignore");
     let mut content = if gitignore_path.exists() {
         std::fs::read_to_string(&gitignore_path)
-            .with_context(|| format!("读取 {} 失败", gitignore_path.display()))?
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_read_file_fmt, gitignore_path.display()))?
     } else {
         String::new()
     };
 
     if content.lines().any(|line| line.trim() == pattern) {
-        return Ok(format!("规则「{pattern}」已存在于 .gitignore"));
+        return Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_gitignore_exists_fmt, pattern));
     }
 
     if !content.is_empty() && !content.ends_with('\n') {
@@ -547,8 +547,8 @@ pub fn add_to_gitignore(repo_path: &Path, pattern: &str) -> Result<String> {
     content.push('\n');
 
     std::fs::write(&gitignore_path, content)
-        .with_context(|| format!("写入 {} 失败", gitignore_path.display()))?;
-    Ok(format!("已添加到 .gitignore：{pattern}"))
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_file_fmt, gitignore_path.display()))?;
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_gitignore_added_fmt, pattern))
 }
 
 fn normalize_explorer_path(path: &str) -> String {
@@ -597,9 +597,9 @@ pub fn reveal_in_explorer(repo_path: &Path, rel_path: &str) -> Result<String> {
                 .unwrap_or_else(|| PathBuf::from(root));
             cmd.arg(fallback);
         }
-        cmd.spawn().with_context(|| "打开资源管理器失败")?;
+        cmd.spawn().with_context(|| crate::i18n::s().cli_err_open_explorer)?;
     }
-    Ok(format!("已在资源管理器中打开 {}", full_path.display()))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_opened_explorer_fmt, full_path.display()))
 }
 
 /// 通过 Windows 原生 `ShellExecuteW` 直接打开本地文件或 HTTP(S) 链接，完全绕过 `cmd.exe` 避免元字符注入
@@ -641,7 +641,7 @@ fn shell_execute_open(target: &str) -> Result<()> {
         )
     };
     if res <= 32 {
-        bail!("系统调用 ShellExecuteW 失败（错误码 {res}）");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_shell_execute_fmt, res));
     }
     Ok(())
 }
@@ -651,14 +651,14 @@ pub fn open_file_in_default_app(repo_path: &Path, rel_path: &str) -> Result<Stri
     let full_path_text = explorer_full_path(repo_path, rel_path);
     let full_path = PathBuf::from(&full_path_text);
     if !full_path.exists() {
-        bail!("工作区中找不到文件（可能已被删除或重命名）：{rel_path}");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_file_missing_in_workdir_fmt, rel_path));
     }
     #[cfg(target_os = "windows")]
     {
         shell_execute_open(&full_path_text)
-            .with_context(|| format!("使用默认程序打开文件失败：{rel_path}"))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_open_file_default_fmt, rel_path))?;
     }
-    Ok(format!("已打开文件 {rel_path}"))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_opened_file_fmt, rel_path))
 }
 
 pub fn open_in_terminal(repo_path: &Path) -> Result<String> {
@@ -671,42 +671,42 @@ pub fn open_in_terminal(repo_path: &Path) -> Result<String> {
             Command::new("powershell.exe")
                 .args(["-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", root.replace('\'', "''"))])
                 .spawn()
-                .with_context(|| "启动终端失败（wt.exe 与 powershell.exe 均不可用）")?;
+                .with_context(|| crate::i18n::s().cli_err_launch_terminal)?;
         }
     }
-    Ok(format!("已在终端中打开 {root}"))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_opened_terminal_fmt, root))
 }
 
 pub fn open_url_in_browser(url: &str) -> Result<String> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        bail!("仅支持打开 http/https 链接：{url}");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_only_http_url_fmt, url));
     }
     #[cfg(target_os = "windows")]
     {
-        shell_execute_open(url).with_context(|| format!("在浏览器中打开 {url} 失败"))?;
+        shell_execute_open(url).with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_open_browser_fmt, url))?;
     }
-    Ok(format!("已在浏览器中打开 {url}"))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_opened_browser_fmt, url))
 }
 
 /// 在文件资源管理器中打开指定本地目录（可选自动创建不存在的配置目录）
 pub fn open_dir_in_explorer(dir: &Path, create_if_missing: bool) -> Result<String> {
     if create_if_missing && !dir.exists() {
         std::fs::create_dir_all(dir)
-            .with_context(|| format!("创建目录失败：{}", dir.display()))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_dir_fmt, dir.display()))?;
     }
     let normalized = normalize_explorer_path(&dir.to_string_lossy());
     if !dir.exists() {
-        bail!("目录不存在：{normalized}");
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_dir_not_found_fmt, normalized));
     }
     #[cfg(target_os = "windows")]
     {
         Command::new("explorer.exe")
             .arg(&normalized)
             .spawn()
-            .with_context(|| format!("打开文件资源管理器失败：{normalized}"))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_open_explorer_path_fmt, &normalized))?;
     }
-    Ok(format!("已在资源管理器中打开 {normalized}"))
+    Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_opened_explorer_fmt, normalized))
 }
 
 pub fn commit_with_amend(
@@ -717,7 +717,7 @@ pub fn commit_with_amend(
 ) -> Result<String> {
     let subject = subject.trim();
     if subject.is_empty() {
-        bail!("提交标题不能为空");
+        bail!("{}", crate::i18n::s().cli_err_commit_title_empty);
     }
     let body = body.trim();
     let mut args = vec!["commit"];
@@ -752,7 +752,7 @@ pub fn checkout_branch(repo_path: &Path, branch_name: &str, is_remote: bool) -> 
 pub fn create_branch(repo_path: &Path, name: &str, start_point: Option<&str>) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("分支名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_branch_name_empty);
     }
     match start_point {
         Some(target) if !target.is_empty() => run_git(repo_path, &["checkout", "-b", name, target]),
@@ -804,7 +804,7 @@ pub fn delete_remote_branch(repo_path: &Path, remote: &str, branch: &str) -> Res
 pub fn rename_branch(repo_path: &Path, old_name: &str, new_name: &str) -> Result<String> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
-        bail!("新分支名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_new_branch_name_empty);
     }
     run_git(repo_path, &["branch", "-m", old_name, new_name])
 }
@@ -830,12 +830,13 @@ pub enum RebaseTodoAction {
 
 impl RebaseTodoAction {
     pub fn short_label(self) -> &'static str {
+        let t = crate::i18n::s();
         match self {
-            Self::Pick => "保留",
-            Self::Reword => "改写",
-            Self::Squash => "压缩",
-            Self::Fixup => "静默",
-            Self::Drop => "丢弃",
+            Self::Pick => t.rebase_action_pick,
+            Self::Reword => t.rebase_action_reword,
+            Self::Squash => t.rebase_action_squash,
+            Self::Fixup => t.rebase_action_fixup,
+            Self::Drop => t.rebase_action_drop,
         }
     }
 }
@@ -941,7 +942,7 @@ fn build_rebase_todo_script(entries: &[RebaseTodoEntry], msg_dir: &Path) -> Resu
                 if let Some(msg) = custom_msg {
                     let msg_file = msg_dir.join(format!("msg_{idx}.txt"));
                     std::fs::write(&msg_file, msg)
-                        .with_context(|| format!("写入变基提交说明失败: {}", msg_file.display()))?;
+                        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_rebase_msg_fmt, msg_file.display()))?;
                     let escaped = escape_sh_single_quoted(&to_git_sh_path(&msg_file));
                     lines.push(format!("exec git commit --amend -F '{escaped}'"));
                 }
@@ -951,7 +952,7 @@ fn build_rebase_todo_script(entries: &[RebaseTodoEntry], msg_dir: &Path) -> Resu
                 if let Some(msg) = custom_msg {
                     let msg_file = msg_dir.join(format!("msg_{idx}.txt"));
                     std::fs::write(&msg_file, msg)
-                        .with_context(|| format!("写入压缩提交说明失败: {}", msg_file.display()))?;
+                        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_squash_msg_fmt, msg_file.display()))?;
                     let escaped = escape_sh_single_quoted(&to_git_sh_path(&msg_file));
                     lines.push(format!("exec git commit --amend -F '{escaped}'"));
                 }
@@ -986,7 +987,7 @@ fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) ->
 
     let output = cmd
         .output()
-        .with_context(|| format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" ")))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_exec_git_fmt, args.join(" ")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1002,7 +1003,7 @@ fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) ->
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("退出码 {:?}", output.status.code())
+            crate::i18n::fmt1(crate::i18n::s().cli_err_exit_code_fmt, format!("{:?}", output.status.code()))
         };
         record_git_activity(Some(repo_path), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
@@ -1010,7 +1011,7 @@ fn run_git_with_env(repo_path: &Path, args: &[&str], envs: &[(&str, String)]) ->
 }
 
 fn self_editor_cmd(subcmd: &str, extra_path: Option<&Path>) -> Result<String> {
-    let exe = std::env::current_exe().with_context(|| "获取 Tine 可执行文件路径失败")?;
+    let exe = std::env::current_exe().with_context(|| crate::i18n::s().cli_err_get_exe_path)?;
     let exe_escaped = escape_sh_single_quoted(&to_git_sh_path(&exe));
     match extra_path {
         Some(p) => {
@@ -1028,7 +1029,7 @@ pub fn interactive_rebase(
     entries: &[RebaseTodoEntry],
 ) -> Result<String> {
     if entries.is_empty() {
-        bail!("没有可参与交互式变基的提交");
+        bail!("{}", crate::i18n::s().cli_err_rebase_no_commits);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1036,12 +1037,12 @@ pub fn interactive_rebase(
         .unwrap_or(0);
     let temp_dir = std::env::temp_dir().join(format!("tine_rebase_{}_{stamp}", std::process::id()));
     std::fs::create_dir_all(&temp_dir)
-        .with_context(|| format!("创建变基临时目录失败: {}", temp_dir.display()))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_rebase_tmp_fmt, temp_dir.display()))?;
 
     let todo_script = build_rebase_todo_script(entries, &temp_dir)?;
     let todo_file = temp_dir.join("git-rebase-todo");
     std::fs::write(&todo_file, todo_script)
-        .with_context(|| format!("写入变基计划失败: {}", todo_file.display()))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_rebase_plan_fmt, todo_file.display()))?;
 
     let seq_editor = self_editor_cmd("sequence", Some(&todo_file))?;
     let msg_editor = self_editor_cmd("noop", None)?;
@@ -1146,22 +1147,22 @@ pub fn save_resolved_conflict(
     let full = repo_path.join(path);
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_dir_fmt, parent.display()))?;
     }
     std::fs::write(&full, content)
-        .with_context(|| format!("写入合并结果失败: {}", full.display()))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_write_merge_result_fmt, full.display()))?;
     if stage_after {
         run_git(repo_path, &["add", "--", path])?;
-        Ok(format!("已保存并标记已解决：{path}"))
+        Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_merge_saved_resolved_fmt, path))
     } else {
-        Ok(format!("已保存合并结果：{path}"))
+        Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_merge_saved_fmt, path))
     }
 }
 
 pub fn create_tag(repo_path: &Path, tag_name: &str, target: Option<&str>) -> Result<String> {
     let tag_name = tag_name.trim();
     if tag_name.is_empty() {
-        bail!("标签名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_tag_name_empty);
     }
     match target {
         Some(t) if !t.is_empty() => run_git(repo_path, &["tag", tag_name, t]),
@@ -1181,10 +1182,10 @@ pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<String> {
     let name = name.trim();
     let url = url.trim();
     if name.is_empty() {
-        bail!("远程仓库名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_remote_name_empty);
     }
     if url.is_empty() {
-        bail!("远程仓库地址不能为空");
+        bail!("{}", crate::i18n::s().cli_err_remote_url_empty);
     }
     run_git(repo_path, &["remote", "add", name, url])
 }
@@ -1200,26 +1201,26 @@ pub fn update_remote(
     let new_name = new_name.trim();
     let new_url = new_url.trim();
     if new_name.is_empty() {
-        bail!("远程仓库名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_remote_name_empty);
     }
     if new_url.is_empty() {
-        bail!("远程仓库地址不能为空");
+        bail!("{}", crate::i18n::s().cli_err_remote_url_empty);
     }
     if old_name != new_name {
         run_git(repo_path, &["remote", "rename", old_name, new_name])?;
     }
     run_git(repo_path, &["remote", "set-url", new_name, new_url])?;
     if old_name != new_name {
-        Ok(format!("已将远端 {old_name} 更新为 {new_name}"))
+        Ok(crate::i18n::fmt2(crate::i18n::s().cli_ok_remote_renamed_fmt, old_name, new_name))
     } else {
-        Ok(format!("已更新远端 {new_name} 的地址"))
+        Ok(crate::i18n::fmt1(crate::i18n::s().cli_ok_remote_url_updated_fmt, new_name))
     }
 }
 
 pub fn delete_remote(repo_path: &Path, name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("远程仓库名称不能为空");
+        bail!("{}", crate::i18n::s().cli_err_remote_name_empty);
     }
     run_git(repo_path, &["remote", "remove", name])
 }
@@ -1228,7 +1229,7 @@ pub fn delete_remote(repo_path: &Path, name: &str) -> Result<String> {
 pub fn test_remote_connection(repo_path: &Path, url: &str) -> Result<usize> {
     let url = url.trim();
     if url.is_empty() {
-        bail!("请先填写远程仓库地址");
+        bail!("{}", crate::i18n::s().cli_err_remote_url_required);
     }
     let output = run_git(repo_path, &["ls-remote", "--heads", url])?;
     let count = output
@@ -1397,7 +1398,7 @@ pub fn cherry_pick(repo_path: &Path, oid: &str) -> Result<String> {
 /// 批量 Cherry-pick 多个提交（调用方应按从旧到新的顺序传入 OID）
 pub fn cherry_pick_commits(repo_path: &Path, oids: &[String]) -> Result<String> {
     if oids.is_empty() {
-        bail!("未选择需要 Cherry-pick 的提交");
+        bail!("{}", crate::i18n::s().cli_err_cherry_pick_empty);
     }
     let mut args = vec!["cherry-pick"];
     for oid in oids {
@@ -1413,7 +1414,7 @@ pub fn revert_commit(repo_path: &Path, oid: &str) -> Result<String> {
 /// 批量还原多个提交（调用方应按从新到旧的顺序传入 OID）
 pub fn revert_commits(repo_path: &Path, oids: &[String]) -> Result<String> {
     if oids.is_empty() {
-        bail!("未选择需要还原的提交");
+        bail!("{}", crate::i18n::s().cli_err_revert_empty);
     }
     let mut args = vec!["revert", "--no-edit"];
     for oid in oids {
@@ -1492,18 +1493,18 @@ pub fn infer_repo_name_from_url(url: &str) -> String {
 pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
     let url = url.trim();
     if url.is_empty() {
-        bail!("请输入远程仓库地址");
+        bail!("{}", crate::i18n::s().cli_err_clone_url_empty);
     }
     if dest_dir.exists()
         && std::fs::read_dir(dest_dir)
             .map(|mut it| it.next().is_some())
             .unwrap_or(false)
     {
-        bail!("目标目录已存在且非空：{}", dest_dir.display());
+        bail!("{}", crate::i18n::fmt1(crate::i18n::s().cli_err_clone_dest_non_empty_fmt, dest_dir.display()));
     }
     if let Some(parent) = dest_dir.parent() {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_parent_dir_fmt, parent.display()))?;
     }
 
     let started = Instant::now();
@@ -1521,7 +1522,7 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
 
     let output = cmd
         .output()
-        .with_context(|| "执行 git clone 失败，请确认本机已安装 git.exe".to_string())?;
+        .with_context(|| crate::i18n::s().cli_err_exec_git_clone.to_string())?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1537,7 +1538,7 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("退出码 {:?}", output.status.code())
+            crate::i18n::fmt1(crate::i18n::s().cli_err_exit_code_fmt, format!("{:?}", output.status.code()))
         };
         record_git_activity(Some(dest_dir), cmd_str, elapsed_ms, false, &detail);
         bail!("{detail}");
@@ -1547,7 +1548,7 @@ pub fn clone_repo(url: &str, dest_dir: &Path) -> Result<String> {
 /// 在指定目录初始化新的 Git 仓库（`git init`）
 pub fn init_repo(dir: &Path) -> Result<String> {
     std::fs::create_dir_all(dir)
-        .with_context(|| format!("创建目录失败：{}", dir.display()))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_dir_fmt, dir.display()))?;
     run_git(dir, &["init"])
 }
 
@@ -1564,7 +1565,7 @@ fn run_git_quiet(repo_path: &Path, args: &[&str]) -> Result<String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let output = cmd.output().with_context(|| {
-        format!("执行 git {} 失败，请确认本机已安装 git.exe", args.join(" "))
+        crate::i18n::fmt1(crate::i18n::s().cli_err_exec_git_fmt, args.join(" "))
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1574,7 +1575,7 @@ fn run_git_quiet(repo_path: &Path, args: &[&str]) -> Result<String> {
         let detail = if !stderr.is_empty() {
             stderr
         } else {
-            format!("退出码 {:?}", output.status.code())
+            crate::i18n::fmt1(crate::i18n::s().cli_err_exit_code_fmt, format!("{:?}", output.status.code()))
         };
         bail!("{detail}");
     }
@@ -1722,7 +1723,7 @@ pub fn worktree_add(
 ) -> Result<String> {
     let target_str = target_path.to_string_lossy().to_string();
     if target_str.trim().is_empty() {
-        bail!("请指定工作树目录路径");
+        bail!("{}", crate::i18n::s().cli_err_worktree_path_empty);
     }
 
     // 先完成模式与参数校验，避免非法参数在磁盘留下父目录
@@ -1744,7 +1745,7 @@ pub fn worktree_add(
         args.push(target_str);
         args.push(br.to_string());
     } else {
-        bail!("请指定新分支名、已有分支或选择分离头指针模式");
+        bail!("{}", crate::i18n::s().cli_err_worktree_target_required);
     }
 
     let target_existed = target_path.exists();
@@ -1753,7 +1754,7 @@ pub fn worktree_add(
         && !parent.exists()
     {
         std::fs::create_dir_all(parent)
-            .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_create_parent_dir_fmt, parent.display()))?;
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1846,8 +1847,9 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<crate::git::types::BlameLine> {
                 continue;
             }
             let is_uncommitted = cur_oid.chars().all(|c| c == '0');
+            let t = crate::i18n::s();
             let short_oid = if is_uncommitted {
-                "未提交".to_string()
+                t.cli_blame_uncommitted_short.to_string()
             } else {
                 cur_oid.chars().take(7).collect()
             };
@@ -1877,7 +1879,7 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<crate::git::types::BlameLine> {
                 short_oid,
                 is_uncommitted,
                 author: if is_uncommitted {
-                    "本地未提交".to_string()
+                    t.cli_blame_uncommitted_author.to_string()
                 } else {
                     meta.author
                 },
@@ -1959,7 +1961,7 @@ pub fn blame_file_porcelain(
     args.push(&norm);
 
     let out = run_git_quiet(repo_path, &args)
-        .with_context(|| format!("无法计算文件 Blame：{norm}"))?;
+        .with_context(|| crate::i18n::fmt1(crate::i18n::s().cli_err_blame_failed_fmt, &norm))?;
     // 原生 blame 会把二进制文件按字节当文本输出；含 NUL 时按二进制处理并返回空列表
     if out.as_bytes().contains(&0) {
         return Ok(Vec::new());
@@ -2475,7 +2477,7 @@ mod tests {
         assert_eq!(parsed[1].content, "    println!(\"hi\");");
 
         // 第三行为未提交更改
-        assert_eq!(parsed[2].short_oid, "未提交");
+        assert_eq!(parsed[2].short_oid, crate::i18n::s().cli_blame_uncommitted_short);
         assert!(parsed[2].is_group_start);
     }
 
@@ -2522,9 +2524,9 @@ mod tests {
         assert_eq!(parsed[1].content, "");
 
         // 未提交行使用中文归属文案，且不暴露 git 内部英文占位摘要与伪 previous
-        assert_eq!(parsed[2].short_oid, "未提交");
+        assert_eq!(parsed[2].short_oid, crate::i18n::s().cli_blame_uncommitted_short);
         assert!(parsed[2].is_uncommitted);
-        assert_eq!(parsed[2].author, "本地未提交");
+        assert_eq!(parsed[2].author, crate::i18n::s().cli_blame_uncommitted_author);
         assert!(parsed[2].summary.is_empty());
         assert!(parsed[2].previous_oid.is_none());
         assert!(parsed[2].previous_path.is_none());
@@ -2557,7 +2559,7 @@ mod tests {
         let wt_blame = super::blame_file_porcelain(&repo_dir, rel, None, false).unwrap();
         assert_eq!(wt_blame.len(), 3);
         assert_eq!(wt_blame[0].content, "one");
-        assert_eq!(wt_blame[2].author, "本地未提交");
+        assert_eq!(wt_blame[2].author, crate::i18n::s().cli_blame_uncommitted_author);
         assert_eq!(wt_blame[2].content, "three local");
 
         // 指定提交时读取该提交版本内容，不受工作区修改影响

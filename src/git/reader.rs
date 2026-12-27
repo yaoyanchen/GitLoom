@@ -44,43 +44,40 @@ fn find_delta_index_by_path(diff: &git2::Diff<'_>, norm_path: &str) -> Option<us
 /// 支持无 BOM / 带 BOM 的 UTF-8 以及带 BOM 的 UTF-16LE / UTF-16BE；
 /// 对包含 NUL 的二进制内容或非 UTF-8 本地编码（如 GBK）返回明确中文错误，避免静默乱码。
 pub fn decode_bytes_for_clipboard(bytes: &[u8]) -> Result<String> {
+    let t = crate::i18n::s();
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return std::str::from_utf8(rest)
             .map(ToOwned::to_owned)
-            .map_err(|_| anyhow::anyhow!("文件包含无效的 UTF-8 字节序列，为避免乱码已取消复制；请改用「另存为...」"));
+            .map_err(|_| anyhow::anyhow!("{}", t.reader_err_invalid_utf8));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         if rest.len() % 2 != 0 {
-            anyhow::bail!("UTF-16LE 文件字节长度异常，无法解码为文本");
+            anyhow::bail!("{}", t.reader_err_utf16le_len);
         }
         let units: Vec<u16> = rest
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16(&units)
-            .map_err(|_| anyhow::anyhow!("UTF-16LE 文件包含非法代理项，无法解码为文本"));
+            .map_err(|_| anyhow::anyhow!("{}", t.reader_err_utf16le_surrogate));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         if rest.len() % 2 != 0 {
-            anyhow::bail!("UTF-16BE 文件字节长度异常，无法解码为文本");
+            anyhow::bail!("{}", t.reader_err_utf16be_len);
         }
         let units: Vec<u16> = rest
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16(&units)
-            .map_err(|_| anyhow::anyhow!("UTF-16BE 文件包含非法代理项，无法解码为文本"));
+            .map_err(|_| anyhow::anyhow!("{}", t.reader_err_utf16be_surrogate));
     }
     if bytes.contains(&0) {
-        anyhow::bail!("该文件为二进制文件，无法复制文本内容");
+        anyhow::bail!("{}", t.reader_err_binary_file);
     }
     std::str::from_utf8(bytes)
         .map(ToOwned::to_owned)
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "该文件不是 UTF-8 / UTF-16 编码（可能为 GBK 等本地编码），为避免乱码已取消复制；请改用「另存为...」"
-            )
-        })
+        .map_err(|_| anyhow::anyhow!("{}", t.reader_err_unsupported_encoding))
 }
 
 pub struct GitReader {
@@ -97,8 +94,9 @@ impl GitReader {
             let _ = unsafe { git2::opts::set_verify_owner_validation(false) };
         });
 
-        let repo = Repository::discover(path.as_ref())
-            .with_context(|| format!("无法打开 Git 仓库: {}", path.as_ref().display()))?;
+        let repo = Repository::discover(path.as_ref()).with_context(|| {
+            crate::i18n::fmt1(crate::i18n::s().reader_err_open_repo_fmt, path.as_ref().display())
+        })?;
         let repo_path = repo
             .workdir()
             .map(Path::to_path_buf)
@@ -325,7 +323,7 @@ impl GitReader {
             Some(ref_name) => {
                 revwalk
                     .push_ref(ref_name)
-                    .with_context(|| format!("无法遍历分支引用: {ref_name}"))?;
+                    .with_context(|| crate::i18n::fmt1(crate::i18n::s().reader_err_walk_ref_fmt, ref_name))?;
             }
             None => {
                 let _ = revwalk.push_head();
@@ -397,7 +395,7 @@ impl GitReader {
         lazy_large: bool,
     ) -> Result<CommitDetail> {
         let oid = Oid::from_str(oid_hex)
-            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().reader_err_invalid_commit_hash_fmt, oid_hex))?;
         let commit = self.repo.find_commit(oid)?;
 
         let commit_tree = commit.tree()?;
@@ -449,7 +447,7 @@ impl GitReader {
         load_opts: DiffLoadOptions,
     ) -> Result<Option<DiffFile>> {
         let oid = Oid::from_str(oid_hex)
-            .with_context(|| format!("无效的 Commit Hash: {oid_hex}"))?;
+            .with_context(|| crate::i18n::fmt1(crate::i18n::s().reader_err_invalid_commit_hash_fmt, oid_hex))?;
         let commit = self.repo.find_commit(oid)?;
         let commit_tree = commit.tree()?;
         let parent_tree = if commit.parent_count() > 0 {
@@ -870,7 +868,7 @@ impl GitReader {
                     None
                 }
             })
-            .unwrap_or_else(|| "传入分支".to_string());
+            .unwrap_or_else(|| crate::i18n::s().merge_incoming_branch.to_string());
 
         (ours_label, theirs_label)
     }

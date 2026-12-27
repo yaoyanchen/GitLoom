@@ -288,12 +288,13 @@ pub enum SubmoduleStatusKind {
 
 impl SubmoduleStatusKind {
     pub fn label(self) -> &'static str {
+        let t = crate::i18n::s();
         match self {
-            Self::Clean => "正常",
-            Self::Modified => "有修改",
-            Self::OutOfSync => "提交变更",
-            Self::Uninitialized => "未初始化",
-            Self::Missing => "缺失",
+            Self::Clean => t.submod_status_clean,
+            Self::Modified => t.submod_status_modified,
+            Self::OutOfSync => t.submod_status_out_of_sync,
+            Self::Uninitialized => t.submod_status_uninitialized,
+            Self::Missing => t.submod_status_missing,
         }
     }
 }
@@ -429,11 +430,12 @@ pub enum DateRangeFilter {
 
 impl DateRangeFilter {
     pub fn label(self) -> &'static str {
+        let t = crate::i18n::s();
         match self {
-            Self::All => "全部时间",
-            Self::Last7Days => "近 7 天",
-            Self::Last30Days => "近 30 天",
-            Self::Last90Days => "近 90 天",
+            Self::All => t.search_time_all,
+            Self::Last7Days => t.search_time_7d,
+            Self::Last30Days => t.search_time_30d,
+            Self::Last90Days => t.search_time_90d,
         }
     }
 

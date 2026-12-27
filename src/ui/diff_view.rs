@@ -165,7 +165,7 @@ fn render_details_tab(
                                                 .w(px(64.0))
                                                 .text_size(px(11.5))
                                                 .text_color(theme.muted_foreground)
-                                                .child("AUTHOR"),
+                                                .child(s().diff_meta_author),
                                         )
                                         .child(
                                             div()
@@ -199,7 +199,7 @@ fn render_details_tab(
                                             .w(px(64.0))
                                             .text_size(px(11.5))
                                             .text_color(theme.muted_foreground)
-                                            .child("REFS"),
+                                            .child(s().diff_meta_refs),
                                     )
                                     .child(
                                         h_flex()
@@ -303,7 +303,7 @@ fn render_details_tab(
                                         .w(px(64.0))
                                         .text_size(px(11.5))
                                         .text_color(theme.muted_foreground)
-                                        .child("PARENTS"),
+                                        .child(s().diff_meta_parents),
                                 )
                                 .child(if detail.parents.is_empty() {
                                     div()
@@ -392,20 +392,20 @@ fn render_details_tab(
 
     let files_header = h_flex()
         .w_full()
-        .pb(px(4.0))
+        .pb(px(2.0))
         .items_center()
         .justify_between()
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(11.5))
                 .text_color(theme.muted_foreground)
                 .child(fmt1(s().diff_changed_files_header_fmt, detail.files.len())),
         )
         .child(
             h_flex()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .font_family(theme.mono_font_family.clone())
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .child(div().text_color(rgb(0x16A34A)).child(format!("+{total_additions}")))
                 .child(div().text_color(rgb(0xEF4444)).child(format!("-{total_deletions}"))),
         );
@@ -422,10 +422,10 @@ fn render_details_tab(
         h_flex()
             .id(("detail-file-row", idx))
             .w_full()
-            .h(px(28.0))
-            .px(px(8.0))
-            .gap(px(8.0))
-            .rounded(px(5.0))
+            .h(px(21.0))
+            .px(px(6.0))
+            .gap(px(6.0))
+            .rounded(px(3.0))
             .items_center()
             .cursor_pointer()
             .hover(|h| h.bg(theme.secondary))
@@ -452,15 +452,15 @@ fn render_details_tab(
             })
             .child(
                 div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(px(4.0))
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .rounded(px(3.0))
                     .flex_none()
                     .bg(badge_bg)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11.0))
+                    .text_size(px(10.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(badge_fg)
                     .child(badge_txt),
@@ -470,16 +470,16 @@ fn render_details_tab(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.5))
+                    .text_size(px(12.0))
                     .text_color(theme.foreground)
                     .child(f.path.clone()),
             )
             .child(
                 h_flex()
                     .flex_none()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .font_family(theme.mono_font_family.clone())
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .child(div().text_color(rgb(0x16A34A)).child(format!("+{}", f.additions)))
                     .child(div().text_color(rgb(0xEF4444)).child(format!("-{}", f.deletions))),
             )
@@ -558,8 +558,8 @@ fn render_details_tab(
                 top_meta_and_msg.child(
                     v_flex()
                         .flex_none()
-                        .gap(px(2.0))
-                        .pt(px(8.0))
+                        .gap(px(1.0))
+                        .pt(px(6.0))
                         .border_t_1()
                         .border_color(theme.border)
                         .child(files_header)
@@ -3831,10 +3831,10 @@ pub fn render_diff_view(
                                                     h_flex()
                                                         .id(("diff-file-item", idx))
                                                         .w_full()
-                                                        .h(px(26.0))
+                                                        .h(px(22.0))
                                                         .px(px(6.0))
                                                         .gap(px(6.0))
-                                                        .rounded(px(5.0))
+                                                        .rounded(px(3.0))
                                                         .items_center()
                                                         .cursor_pointer()
                                                         .when(is_active, |row| {
