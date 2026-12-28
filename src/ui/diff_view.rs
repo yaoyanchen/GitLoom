@@ -3246,6 +3246,20 @@ fn render_split_diff_impl(
     }
 }
 
+// 提交文件树缩进步长与基准左距：同级文件图标对齐目录文件夹列，文件名左缘一致且比父目录递进一级。
+const COMMIT_TREE_DEPTH_STEP: f32 = 10.0;
+const COMMIT_TREE_DIR_BASE_INDENT: f32 = 2.0;
+const COMMIT_TREE_FILE_BASE_INDENT: f32 = 18.0;
+const COMMIT_TREE_ROW_GAP: f32 = 3.0;
+
+fn commit_tree_dir_indent(depth: usize) -> f32 {
+    depth as f32 * COMMIT_TREE_DEPTH_STEP + COMMIT_TREE_DIR_BASE_INDENT
+}
+
+fn commit_tree_file_indent(depth: usize) -> f32 {
+    depth as f32 * COMMIT_TREE_DEPTH_STEP + COMMIT_TREE_FILE_BASE_INDENT
+}
+
 enum FlatCommitTreeRow {
     Dir {
         name: String,
@@ -3401,7 +3415,7 @@ fn render_file_tree_tab(
                                                 is_expanded,
                                                 is_loading,
                                             } => {
-                                                let indent = px((*depth as f32) * 14.0 + 4.0);
+                                                let indent = px(commit_tree_dir_indent(*depth));
                                                 let dir_key = rel_path.clone();
                                                 let repo_toggle = repo_v.clone();
                                                 h_flex()
@@ -3410,7 +3424,7 @@ fn render_file_tree_tab(
                                                     .h(px(24.0))
                                                     .pl(indent)
                                                     .pr(px(6.0))
-                                                    .gap(px(5.0))
+                                                    .gap(px(COMMIT_TREE_ROW_GAP))
                                                     .rounded(px(4.0))
                                                     .items_center()
                                                     .cursor_pointer()
@@ -3463,7 +3477,7 @@ fn render_file_tree_tab(
                                                 full_path,
                                                 depth,
                                             } => {
-                                                let indent = px((*depth as f32) * 14.0 + 20.0);
+                                                let indent = px(commit_tree_file_indent(*depth));
                                                 let is_sel = selected_file_owned.as_deref()
                                                     == Some(full_path.as_str());
                                                 let repo_sel = repo_v.clone();
@@ -3473,7 +3487,7 @@ fn render_file_tree_tab(
                                                     .h(px(24.0))
                                                     .pl(indent)
                                                     .pr(px(6.0))
-                                                    .gap(px(5.0))
+                                                    .gap(px(COMMIT_TREE_ROW_GAP))
                                                     .rounded(px(4.0))
                                                     .items_center()
                                                     .cursor_pointer()
@@ -4284,10 +4298,45 @@ pub fn render_diff_view(
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffSearchHitLocation, count_diff_search_hits, estimate_diff_search_hit_y,
+        COMMIT_TREE_ROW_GAP, DiffSearchHitLocation, commit_tree_dir_indent,
+        commit_tree_file_indent, count_diff_search_hits, estimate_diff_search_hit_y,
         locate_diff_search_hit,
     };
     use crate::git::types::{DiffFile, DiffHunk, DiffLine, DiffViewMode, FileChangeKind};
+
+    #[test]
+    fn test_commit_tree_indents_align_siblings_and_nest_under_parent() {
+        // 与渲染行固定尺寸对应：目录为箭头 12 + 文件夹 13.5，文件图标 12.5
+        for depth in 0..16 {
+            let dir_label_x = commit_tree_dir_indent(depth)
+                + 12.0
+                + COMMIT_TREE_ROW_GAP
+                + 13.5
+                + COMMIT_TREE_ROW_GAP;
+            let file_label_x =
+                commit_tree_file_indent(depth) + 12.5 + COMMIT_TREE_ROW_GAP;
+            assert!(
+                (dir_label_x - file_label_x).abs() <= f32::EPSILON,
+                "depth {depth} 同级目录与文件名左缘未对齐：{dir_label_x} != {file_label_x}"
+            );
+
+            let dir_folder_center =
+                commit_tree_dir_indent(depth) + 12.0 + COMMIT_TREE_ROW_GAP + 13.5 / 2.0;
+            let file_icon_center = commit_tree_file_indent(depth) + 12.5 / 2.0;
+            assert!(
+                (dir_folder_center - file_icon_center).abs() <= 0.5 + f32::EPSILON,
+                "depth {depth} 同级目录与文件图标中心偏差过大"
+            );
+
+            let child_file_label_x =
+                commit_tree_file_indent(depth + 1) + 12.5 + COMMIT_TREE_ROW_GAP;
+            assert!(
+                child_file_label_x > dir_label_x,
+                "depth {} 子文件名未向右缩进于父目录：{child_file_label_x} <= {dir_label_x}",
+                depth + 1
+            );
+        }
+    }
 
     fn sample_diff_file() -> DiffFile {
         DiffFile {

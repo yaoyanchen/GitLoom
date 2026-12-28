@@ -72,6 +72,27 @@ pub(crate) enum FlatTreeRow {
     },
 }
 
+// 树行缩进步长与基准左距：配合 3px 间距使目录/文件图标中心相差不超过 0.5px，且文件名左缘完全一致。
+const TREE_DEPTH_STEP: f32 = 10.0;
+const TREE_DIR_BASE_INDENT: f32 = 6.0;
+const TREE_FILE_BASE_INDENT: f32 = 4.0;
+const TREE_FLAT_BASE_INDENT: f32 = 4.0;
+const TREE_ROW_GAP: f32 = 3.0;
+// 行右缘与滚动条视口右缘重合，右内边距须不小于滚动条轨道宽度（16px），避免按钮与轨道重叠。
+const TREE_ROW_PR: f32 = 16.0;
+
+fn dir_tree_indent(depth: usize) -> f32 {
+    depth as f32 * TREE_DEPTH_STEP + TREE_DIR_BASE_INDENT
+}
+
+fn file_tree_indent(depth: usize, is_flat_mode: bool) -> f32 {
+    if is_flat_mode {
+        TREE_FLAT_BASE_INDENT
+    } else {
+        depth as f32 * TREE_DEPTH_STEP + TREE_FILE_BASE_INDENT
+    }
+}
+
 /// 本地更改目录树缓存（仅在工作区状态、过滤词、树状/列表模式或折叠状态变更时重建）
 pub(crate) struct ChangesTreeCache {
     pub conflicted: Vec<WorkingTreeFile>,
@@ -431,7 +452,8 @@ fn render_tree_section(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .p(px(6.0))
+                .px(px(2.0))
+                .py(px(4.0))
                 .child(
                     uniform_list(
                         (section_id, 0usize),
@@ -448,7 +470,7 @@ fn render_tree_section(
                                         is_collapsed,
                                         descendants,
                                     } => {
-                                        let indent = px((*depth as f32) * 16.0 + 4.0);
+                                        let indent = px(dir_tree_indent(*depth));
                                         let group_key = format!("{section_key}/{rel_path}");
                                         let count = descendants.len();
                                         let paths: Vec<String> =
@@ -472,8 +494,8 @@ fn render_tree_section(
                                             .w_full()
                                             .h(px(22.0))
                                             .pl(indent)
-                                            .pr(px(16.0))
-                                            .gap(px(4.0))
+                                            .pr(px(TREE_ROW_PR))
+                                            .gap(px(TREE_ROW_GAP))
                                             .rounded(px(4.0))
                                             .items_center()
                                             .cursor_pointer()
@@ -529,7 +551,7 @@ fn render_tree_section(
                                                 } else {
                                                     IconName::ChevronDown
                                                 })
-                                                .size(px(12.0))
+                                                .size(px(11.0))
                                                 .text_color(theme.muted_foreground),
                                             )
                                             .child(
@@ -538,7 +560,7 @@ fn render_tree_section(
                                                 } else {
                                                     IconName::FolderOpen
                                                 })
-                                                .size(px(14.0))
+                                                .size(px(13.0))
                                                 .text_color(folder_color),
                                             )
                                             .child(
@@ -601,11 +623,7 @@ fn render_tree_section(
                                         entry,
                                         depth,
                                     } => {
-                                        let indent = if is_flat_mode {
-                                            px(6.0)
-                                        } else {
-                                            px((*depth as f32) * 14.0 + 16.0)
-                                        };
+                                        let indent = px(file_tree_indent(*depth, is_flat_mode));
                                         let kind = entry.kind.unwrap_or(FileChangeKind::Modified);
                                         let is_untracked = kind == FileChangeKind::Untracked;
                                         let (badge_txt, badge_bg, badge_fg) =
@@ -635,8 +653,8 @@ fn render_tree_section(
                                             .w_full()
                                             .h(px(22.0))
                                             .pl(indent)
-                                            .pr(px(16.0))
-                                            .gap(px(4.0))
+                                            .pr(px(TREE_ROW_PR))
+                                            .gap(px(TREE_ROW_GAP))
                                             .rounded(px(4.0))
                                             .items_center()
                                             .cursor_pointer()
@@ -745,15 +763,15 @@ fn render_tree_section(
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(15.0))
-                                                    .h(px(15.0))
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
                                                     .rounded(px(3.0))
                                                     .flex_none()
                                                     .bg(badge_bg)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_size(px(10.0))
+                                                    .text_size(px(9.5))
                                                     .line_height(px(10.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(badge_fg)
@@ -761,7 +779,7 @@ fn render_tree_section(
                                             )
                                             .child(
                                                 Icon::new(IconName::File)
-                                                    .size(px(12.5))
+                                                    .size(px(12.0))
                                                     .text_color(theme.muted_foreground),
                                             )
                                             .child(
@@ -1897,8 +1915,13 @@ pub fn render_changes_view(
 mod tests {
     use std::collections::HashSet;
 
-    use super::{sum_wt_line_stats, visible_wt_file_order};
+    use super::{
+        TREE_ROW_GAP, TREE_ROW_PR, dir_tree_indent, file_tree_indent, sum_wt_line_stats,
+        visible_wt_file_order,
+    };
     use crate::git::types::{FileChangeKind, WorkingTreeFile};
+    use gpui_kit::component::scroll::Scrollbar;
+    use gpui_kit::px;
 
     fn wt(path: &str, kind: FileChangeKind) -> WorkingTreeFile {
         WorkingTreeFile {
@@ -1907,6 +1930,43 @@ mod tests {
             additions: 0,
             deletions: 0,
         }
+    }
+
+    #[test]
+    fn test_tree_row_geometry_aligns_siblings_and_avoids_scrollbar() {
+        // 与渲染行固定尺寸对应：目录为箭头 11 + 文件夹 13，文件为徽标 14 + 文件图标 12
+        for depth in 0..16 {
+            let dir_label_x =
+                dir_tree_indent(depth) + 11.0 + TREE_ROW_GAP + 13.0 + TREE_ROW_GAP;
+            let file_label_x = file_tree_indent(depth, false)
+                + 14.0
+                + TREE_ROW_GAP
+                + 12.0
+                + TREE_ROW_GAP;
+            assert!(
+                (dir_label_x - file_label_x).abs() <= f32::EPSILON,
+                "depth {depth} 同级目录与文件名左缘未对齐：{dir_label_x} != {file_label_x}"
+            );
+
+            let dir_folder_center =
+                dir_tree_indent(depth) + 11.0 + TREE_ROW_GAP + 13.0 / 2.0;
+            let file_icon_center = file_tree_indent(depth, false)
+                + 14.0
+                + TREE_ROW_GAP
+                + 12.0 / 2.0;
+            assert!(
+                (dir_folder_center - file_icon_center).abs() <= 0.5,
+                "depth {depth} 同级目录与文件图标中心偏差过大"
+            );
+        }
+
+        assert_eq!(file_tree_indent(3, true), file_tree_indent(0, false));
+        assert!(
+            px(TREE_ROW_PR) >= Scrollbar::width(),
+            "行右内边距 {} 小于滚动条轨道宽度 {:?}",
+            TREE_ROW_PR,
+            Scrollbar::width()
+        );
     }
 
     #[core::prelude::v1::test]
