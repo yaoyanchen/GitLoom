@@ -429,7 +429,7 @@ pub fn stash_paths(repo_path: &Path, paths: &[String]) -> Result<String> {
     args.push("push");
     args.push("-u");
     args.push("-m");
-    args.push("Tine stash");
+    args.push("GitLoom stash");
     args.push("--");
     for p in paths {
         args.push(p.as_str());
@@ -1016,9 +1016,9 @@ fn self_editor_cmd(subcmd: &str, extra_path: Option<&Path>) -> Result<String> {
     match extra_path {
         Some(p) => {
             let path_escaped = escape_sh_single_quoted(&to_git_sh_path(p));
-            Ok(format!("'{exe_escaped}' --tine-git-editor {subcmd} '{path_escaped}'"))
+            Ok(format!("'{exe_escaped}' --gitloom-git-editor {subcmd} '{path_escaped}'"))
         }
-        None => Ok(format!("'{exe_escaped}' --tine-git-editor {subcmd}")),
+        None => Ok(format!("'{exe_escaped}' --gitloom-git-editor {subcmd}")),
     }
 }
 
@@ -1969,6 +1969,298 @@ pub fn blame_file_porcelain(
     Ok(parse_blame_porcelain(&out))
 }
 
+/// 以原始字节执行 `git.exe`（用于导出 Patch 等需要严格保留换行符与原始编码的场景）
+fn run_git_raw_bytes(repo_path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let started = Instant::now();
+    let cmd_str = format!("git {}", args.join(" "));
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(err) => {
+            let msg = format!("{err}");
+            record_git_activity(
+                Some(repo_path),
+                cmd_str.clone(),
+                started.elapsed().as_millis() as u64,
+                false,
+                &msg,
+            );
+            return Err(err).with_context(|| {
+                crate::i18n::fmt1(crate::i18n::s().cli_err_exec_cmd_fmt, &cmd_str)
+            });
+        }
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            crate::i18n::fmt1(
+                crate::i18n::s().cli_err_exit_code_fmt,
+                &format!("{:?}", output.status.code()),
+            )
+        };
+        record_git_activity(Some(repo_path), cmd_str, duration_ms, false, &detail);
+        bail!("{detail}");
+    }
+
+    record_git_activity(
+        Some(repo_path),
+        cmd_str,
+        duration_ms,
+        true,
+        &format!("{} bytes", output.stdout.len()),
+    );
+    Ok(output.stdout)
+}
+
+/// 为导出的提交 Patch 生成安全的文件名（如 `a1b2c3d-fix-login.patch`）
+pub fn suggest_commit_patch_filename(short_oid: &str, summary: &str) -> String {
+    let slug: String = summary
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else if c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '.' | '(' | ')') {
+                '-'
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let compact: String = slug
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let trimmed: String = compact.chars().take(48).collect();
+    let trimmed = trimmed.trim_matches(|c| c == '-' || c == '_');
+    if trimmed.is_empty() {
+        format!("{short_oid}.patch")
+    } else {
+        format!("{short_oid}-{trimmed}.patch")
+    }
+}
+
+/// 将指定提交导出为标准邮箱格式补丁文件（`git format-patch -1 <oid> --stdout`）
+pub fn export_commit_patch(repo_path: &Path, oid: &str, output_path: &Path) -> Result<usize> {
+    let bytes = run_git_raw_bytes(repo_path, &["format-patch", "-1", oid, "--stdout"])?;
+    if bytes.is_empty() {
+        bail!("{}", crate::i18n::s().patch_err_empty_export);
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            crate::i18n::fmt1(
+                crate::i18n::s().cli_err_create_dir_fmt,
+                &parent.display().to_string(),
+            )
+        })?;
+    }
+    std::fs::write(output_path, &bytes).with_context(|| {
+        crate::i18n::fmt1(
+            crate::i18n::s().cli_err_write_file_fmt,
+            &output_path.display().to_string(),
+        )
+    })?;
+    Ok(bytes.len())
+}
+
+/// 将当前工作区更改（全部已跟踪更改或仅暂存区）导出为 `.patch` 文件
+pub fn export_working_tree_patch(
+    repo_path: &Path,
+    staged_only: bool,
+    output_path: &Path,
+) -> Result<usize> {
+    let bytes = if staged_only {
+        run_git_raw_bytes(repo_path, &["diff", "--cached", "--binary"])?
+    } else {
+        // 优先相对 HEAD 导出（包含已暂存 + 未暂存更改）；若仓库尚未首次提交则回退为 git diff
+        match run_git_raw_bytes(repo_path, &["diff", "HEAD", "--binary"]) {
+            Ok(b) => b,
+            Err(_) => run_git_raw_bytes(repo_path, &["diff", "--binary"])?,
+        }
+    };
+    if bytes.is_empty() {
+        bail!("{}", crate::i18n::s().patch_err_empty_export);
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            crate::i18n::fmt1(
+                crate::i18n::s().cli_err_create_dir_fmt,
+                &parent.display().to_string(),
+            )
+        })?;
+    }
+    std::fs::write(output_path, &bytes).with_context(|| {
+        crate::i18n::fmt1(
+            crate::i18n::s().cli_err_write_file_fmt,
+            &output_path.display().to_string(),
+        )
+    })?;
+    Ok(bytes.len())
+}
+
+/// 从外部 `.patch` / `.diff` 文件应用补丁（`git apply`），支持预检、三方合并回退与仅暂存区应用
+pub fn apply_patch_file(
+    repo_path: &Path,
+    patch_path: &Path,
+    check_only: bool,
+    three_way: bool,
+    cached: bool,
+) -> Result<String> {
+    let path_str = patch_path.to_string_lossy();
+    let mut args: Vec<&str> = vec!["apply"];
+    if check_only {
+        args.push("--check");
+    }
+    if three_way {
+        args.push("--3way");
+    }
+    if cached {
+        args.push("--cached");
+    }
+    args.push(path_str.as_ref());
+    run_git(repo_path, &args)
+}
+
+/// 使用 `git am` 将邮箱格式 `.patch` 文件作为提交直接导入（保留原作者与提交说明）
+pub fn am_patch_file(repo_path: &Path, patch_path: &Path, three_way: bool) -> Result<String> {
+    let path_str = patch_path.to_string_lossy();
+    let mut args: Vec<&str> = vec!["am"];
+    if three_way {
+        args.push("--3way");
+    }
+    args.push(path_str.as_ref());
+    run_git(repo_path, &args)
+}
+
+/// 仓库级 Git 配置快照（区分本地覆写值与全局继承值，附带对象库占用摘要）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoConfigSnapshot {
+    pub local_user_name: Option<String>,
+    pub global_user_name: Option<String>,
+    pub local_user_email: Option<String>,
+    pub global_user_email: Option<String>,
+    pub local_autocrlf: Option<String>,
+    pub global_autocrlf: Option<String>,
+    pub local_pull_rebase: Option<String>,
+    pub global_pull_rebase: Option<String>,
+    pub local_fetch_prune: Option<String>,
+    pub global_fetch_prune: Option<String>,
+    pub local_gpgsign: Option<String>,
+    pub global_gpgsign: Option<String>,
+    pub objects_summary: String,
+}
+
+fn read_git_config_value(repo_path: &Path, scope_flag: &str, key: &str) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .args(["config", scope_flag, "--get", key])
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+/// 读取当前仓库的本地配置与全局继承值，以及 `git count-objects -vH` 空间摘要
+pub fn read_repo_config_snapshot(repo_path: &Path) -> Result<RepoConfigSnapshot> {
+    let objects_raw = run_git_quiet(repo_path, &["count-objects", "-vH"]).unwrap_or_default();
+    let objects_summary = format_count_objects_summary(&objects_raw);
+
+    Ok(RepoConfigSnapshot {
+        local_user_name: read_git_config_value(repo_path, "--local", "user.name"),
+        global_user_name: read_git_config_value(repo_path, "--global", "user.name"),
+        local_user_email: read_git_config_value(repo_path, "--local", "user.email"),
+        global_user_email: read_git_config_value(repo_path, "--global", "user.email"),
+        local_autocrlf: read_git_config_value(repo_path, "--local", "core.autocrlf"),
+        global_autocrlf: read_git_config_value(repo_path, "--global", "core.autocrlf"),
+        local_pull_rebase: read_git_config_value(repo_path, "--local", "pull.rebase"),
+        global_pull_rebase: read_git_config_value(repo_path, "--global", "pull.rebase"),
+        local_fetch_prune: read_git_config_value(repo_path, "--local", "fetch.prune"),
+        global_fetch_prune: read_git_config_value(repo_path, "--global", "fetch.prune"),
+        local_gpgsign: read_git_config_value(repo_path, "--local", "commit.gpgsign"),
+        global_gpgsign: read_git_config_value(repo_path, "--global", "commit.gpgsign"),
+        objects_summary,
+    })
+}
+
+fn format_count_objects_summary(raw: &str) -> String {
+    let mut map: HashMap<&str, &str> = HashMap::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim(), v.trim());
+        }
+    }
+    let loose = map.get("count").copied().unwrap_or("0");
+    let loose_size = map.get("size").copied().unwrap_or("0 bytes");
+    let packs = map.get("packs").copied().unwrap_or("0");
+    let pack_size = map.get("size-pack").copied().unwrap_or("0 bytes");
+    crate::i18n::fmt4(
+        crate::i18n::s().repo_cfg_objects_summary_fmt,
+        loose,
+        loose_size,
+        packs,
+        pack_size,
+    )
+}
+
+/// 写入或清除仓库级（`--local`）Git 配置项；`value` 为 `None` 或空白时执行 `--unset-all` 以回退全局继承
+pub fn set_or_unset_local_config(repo_path: &Path, key: &str, value: Option<&str>) -> Result<()> {
+    let cleaned = value.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(val) = cleaned {
+        run_git(repo_path, &["config", "--local", key, val])?;
+        return Ok(());
+    }
+
+    // 清除本地覆写：若原本未设置（git 返回退出码 5），视为成功无需报错
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .args(["config", "--local", "--unset-all", key])
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().with_context(|| {
+        crate::i18n::fmt1(crate::i18n::s().cli_err_exec_git_fmt, "config --unset-all")
+    })?;
+    if out.status.success() || out.status.code() == Some(5) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    bail!("{stderr}");
+}
+
+/// 执行 `git gc` 清理松散对象与压缩仓库体积
+pub fn run_git_gc(repo_path: &Path, prune_now: bool) -> Result<String> {
+    if prune_now {
+        run_git(repo_path, &["gc", "--prune=now"])
+    } else {
+        run_git(repo_path, &["gc"])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2576,6 +2868,85 @@ mod tests {
             super::blame_file_porcelain(&repo_dir, "bin.dat", Some(head_oid.as_str()), false)
                 .unwrap();
         assert!(bin_rev.is_empty(), "提交中的二进制文件不应产生文本 Blame 行");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_patch_export_import_and_repo_config_roundtrip() {
+        assert_eq!(
+            super::suggest_commit_patch_filename("a1b2c3d", "feat(ui): add patch dialog"),
+            "a1b2c3d-feat-ui-add-patch-dialog.patch"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "gitloom_patch_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        super::run_git(&repo_dir, &["init"]).unwrap();
+        super::set_or_unset_local_config(&repo_dir, "user.name", Some("Alice Demo")).unwrap();
+        super::set_or_unset_local_config(&repo_dir, "user.email", Some("alice@example.com"))
+            .unwrap();
+        super::set_or_unset_local_config(&repo_dir, "pull.rebase", Some("true")).unwrap();
+
+        let snap = super::read_repo_config_snapshot(&repo_dir).unwrap();
+        assert_eq!(snap.local_user_name.as_deref(), Some("Alice Demo"));
+        assert_eq!(snap.local_user_email.as_deref(), Some("alice@example.com"));
+        assert_eq!(snap.local_pull_rebase.as_deref(), Some("true"));
+
+        // 清除本地覆写后应回到 None，再次清除（退出码 5）不应报错
+        super::set_or_unset_local_config(&repo_dir, "pull.rebase", None).unwrap();
+        super::set_or_unset_local_config(&repo_dir, "pull.rebase", None).unwrap();
+        let snap2 = super::read_repo_config_snapshot(&repo_dir).unwrap();
+        assert_eq!(snap2.local_pull_rebase, None);
+
+        // 创建两次提交并导出第二次提交的 Patch
+        std::fs::write(repo_dir.join("hello.txt"), "v1\n").unwrap();
+        super::stage_all(&repo_dir).unwrap();
+        super::run_git(&repo_dir, &["commit", "-m", "init"]).unwrap();
+
+        std::fs::write(repo_dir.join("hello.txt"), "v1\nv2\n").unwrap();
+        super::stage_all(&repo_dir).unwrap();
+        super::run_git(&repo_dir, &["commit", "-m", "feat: add v2"]).unwrap();
+        let head_oid = super::run_git(&repo_dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let commit_patch = base.join("commit.patch");
+        let n_bytes = super::export_commit_patch(&repo_dir, &head_oid, &commit_patch).unwrap();
+        assert!(n_bytes > 0 && commit_patch.is_file());
+
+        // 回退到父提交并用 git apply --check 与 git am 重新导入
+        super::run_git(&repo_dir, &["reset", "--hard", "HEAD~1"]).unwrap();
+        super::apply_patch_file(&repo_dir, &commit_patch, true, true, false).unwrap();
+        super::am_patch_file(&repo_dir, &commit_patch, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v1\nv2\n"
+        );
+
+        // 工作区未提交更改导出 Patch -> 丢弃 -> git apply 恢复
+        std::fs::write(repo_dir.join("hello.txt"), "v1\nv2\nv3\n").unwrap();
+        let wt_patch = base.join("wt.patch");
+        super::export_working_tree_patch(&repo_dir, false, &wt_patch).unwrap();
+        super::run_git(&repo_dir, &["checkout", "--", "hello.txt"]).unwrap();
+        super::apply_patch_file(&repo_dir, &wt_patch, false, true, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("hello.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v1\nv2\nv3\n"
+        );
+
+        // 运行 git gc
+        super::run_git_gc(&repo_dir, false).unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
     }

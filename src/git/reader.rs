@@ -1671,10 +1671,10 @@ impl GitReader {
 const MAX_IMAGE_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
 
 fn image_diff_cache_dir() -> PathBuf {
-    if let Some(dirs) = directories::ProjectDirs::from("io", "tine", "Tine") {
+    if let Some(dirs) = directories::ProjectDirs::from("io", "gitloom", "GitLoom") {
         dirs.cache_dir().join("image_diff")
     } else {
-        std::env::temp_dir().join("tine_image_diff")
+        std::env::temp_dir().join("gitloom_image_diff")
     }
 }
 

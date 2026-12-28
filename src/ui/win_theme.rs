@@ -182,3 +182,59 @@ pub fn sync_native_window_chrome(mode: AppThemeMode) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn sync_native_window_chrome(_mode: AppThemeMode) {}
+
+/// 将当前进程的主窗口还原（若处于最小化）并置顶激活，供单实例二次启动唤起使用
+#[cfg(target_os = "windows")]
+pub fn bring_current_window_to_front() {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        unsafe {
+            let pid = lparam as u32;
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == pid && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0) {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                return 0;
+            }
+            1
+        }
+    }
+
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let _ = EnumWindows(enum_proc, pid as isize);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn bring_current_window_to_front() {}

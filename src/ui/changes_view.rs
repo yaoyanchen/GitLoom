@@ -1323,6 +1323,38 @@ pub fn render_changes_view(
                             .child("×"),
                     )
                 })
+                .child({
+                    let repo_ep = repo.clone();
+                    let has_changes = total_staged_count + total_unstaged_count > 0;
+                    Button::new("wt-export-patch")
+                        .small()
+                        .with_variant(ButtonVariant::Ghost)
+                        .disabled(!has_changes || is_busy)
+                        .label(s().changes_export_patch)
+                        .on_click(move |_, _, cx| {
+                            crate::ui::patch_dialog::trigger_export_working_tree_patch(
+                                repo_ep.clone(),
+                                false,
+                                cx,
+                            );
+                        })
+                })
+                .child({
+                    let repo_ip = repo.clone();
+                    let ov_ip = overlay.clone();
+                    Button::new("wt-import-patch")
+                        .small()
+                        .with_variant(ButtonVariant::Ghost)
+                        .disabled(is_busy)
+                        .label(s().changes_import_patch)
+                        .on_click(move |_, _, cx| {
+                            let (rp, rn) = {
+                                let r = repo_ip.read(cx);
+                                (r.repo_path.clone(), r.display_name())
+                            };
+                            ov_ip.update(cx, |o, cx| o.open_patch_dialog(rp, rn, cx));
+                        })
+                })
                 .child(
                     Button::new("wt-toggle-flat-mode")
                         .small()

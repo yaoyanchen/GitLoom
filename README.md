@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="assets/tine.png" width="120" alt="Tine 图标" />
-  <h1>Tine</h1>
+  <img src="assets/tine.png" width="120" alt="GitLoom 图标" />
+  <h1>GitLoom</h1>
   <p>基于 Rust + GPUI 的轻量级中文 Git 图形客户端（Windows）</p>
 </div>
 
-Tine 是一款运行在 Windows 平台、体验对标 Fork 的原生 Git 桌面客户端：无弹窗、无订阅、简体中文界面、启动快，万级提交滚动依然丝滑。
+GitLoom 是一款运行在 Windows 平台、体验对标 Fork 的原生 Git 桌面客户端：无弹窗、无订阅、简体中文界面、启动快，万级提交滚动依然丝滑。
 
 ## 功能特性
 
@@ -80,7 +80,7 @@ git clone https://github.com/yaoyanchen/Tine.git
 cd Tine
 
 cargo run                # 调试运行
-cargo build --release    # 发布构建，产物 target/release/tine.exe
+cargo build --release    # 发布构建，产物 target/release/gitloom.exe
 cargo test               # 运行单元测试
 ```
 
@@ -117,8 +117,8 @@ cargo test               # 运行单元测试
 
 ## 配置与缓存
 
-- 配置文件：`ProjectDirs("io", "tine", "Tine")` 下的 `config.toml`，Windows 下位于 `%APPDATA%\tine\Tine\config\config.toml`
-- 头像缓存：`%LOCALAPPDATA%\tine\Tine\cache\avatars`
+- 配置文件：`ProjectDirs("io", "gitloom", "GitLoom")` 下的 `config.toml`，Windows 下位于 `%APPDATA%\gitloom\GitLoom\config\config.toml`（首次启动自动兼容迁移旧版 `Tine` 配置）
+- 头像缓存：`%LOCALAPPDATA%\gitloom\GitLoom\cache\avatars`
 
 配置项示例：
 

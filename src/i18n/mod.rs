@@ -208,6 +208,17 @@ pub fn fmt3(
     fmt_template(template, &[&a, &b, &c])
 }
 
+/// 模板四参数替换（将 `{0}`..`{3}` 替换为指定值）
+pub fn fmt4(
+    template: &str,
+    a: impl std::fmt::Display,
+    b: impl std::fmt::Display,
+    c: impl std::fmt::Display,
+    d: impl std::fmt::Display,
+) -> String {
+    fmt_template(template, &[&a, &b, &c, &d])
+}
+
 /// 模板五参数替换（将 `{0}`..`{4}` 替换为指定值）
 pub fn fmt5(
     template: &str,
@@ -1349,6 +1360,68 @@ pub struct Strings {
     pub insights_hotspots_touches_fmt: &'static str,
     pub insights_months: [&'static str; 12],
     pub insights_weekdays: [&'static str; 7],
+
+    // Patch 导出与导入
+    pub patch_err_empty_export: &'static str,
+    pub ctx_export_commit_patch: &'static str,
+    pub changes_export_patch: &'static str,
+    pub changes_import_patch: &'static str,
+    pub palette_import_patch: &'static str,
+    pub palette_import_patch_desc: &'static str,
+    pub palette_export_wt_patch: &'static str,
+    pub palette_export_wt_patch_desc: &'static str,
+    pub patch_dlg_title_fmt: &'static str,
+    pub patch_dlg_file_label: &'static str,
+    pub patch_dlg_file_empty: &'static str,
+    pub patch_dlg_choose_file: &'static str,
+    pub patch_dlg_mode_label: &'static str,
+    pub patch_dlg_mode_worktree: &'static str,
+    pub patch_dlg_mode_staged: &'static str,
+    pub patch_dlg_mode_am: &'static str,
+    pub patch_dlg_mode_hint_worktree: &'static str,
+    pub patch_dlg_mode_hint_staged: &'static str,
+    pub patch_dlg_mode_hint_am: &'static str,
+    pub patch_dlg_three_way: &'static str,
+    pub patch_dlg_three_way_hint: &'static str,
+    pub patch_dlg_check_btn: &'static str,
+    pub patch_dlg_apply_btn: &'static str,
+    pub patch_dlg_checking: &'static str,
+    pub patch_dlg_applying: &'static str,
+    pub patch_dlg_check_ok: &'static str,
+    pub patch_dlg_err_no_file: &'static str,
+    pub patch_ok_exported_fmt: &'static str,
+    pub patch_ok_applied: &'static str,
+    pub patch_ok_am_applied: &'static str,
+    pub patch_act_export_commit_fmt: &'static str,
+    pub patch_act_export_wt: &'static str,
+
+    // 仓库级配置面板
+    pub toolbar_repo_settings: &'static str,
+    pub palette_repo_settings: &'static str,
+    pub palette_repo_settings_desc: &'static str,
+    pub repo_cfg_title_fmt: &'static str,
+    pub repo_cfg_loading: &'static str,
+    pub repo_cfg_section_identity: &'static str,
+    pub repo_cfg_user_name: &'static str,
+    pub repo_cfg_user_email: &'static str,
+    pub repo_cfg_inherit_global_fmt: &'static str,
+    pub repo_cfg_inherit_unset: &'static str,
+    pub repo_cfg_inherit_btn: &'static str,
+    pub repo_cfg_section_behavior: &'static str,
+    pub repo_cfg_autocrlf: &'static str,
+    pub repo_cfg_pull_rebase: &'static str,
+    pub repo_cfg_fetch_prune: &'static str,
+    pub repo_cfg_gpgsign: &'static str,
+    pub repo_cfg_section_maintenance: &'static str,
+    pub repo_cfg_objects_summary_fmt: &'static str,
+    pub repo_cfg_run_gc: &'static str,
+    pub repo_cfg_running_gc: &'static str,
+    pub repo_cfg_gc_ok: &'static str,
+    pub repo_cfg_open_git_config: &'static str,
+    pub repo_cfg_open_gitignore: &'static str,
+    pub repo_cfg_save_btn: &'static str,
+    pub repo_cfg_saving: &'static str,
+    pub repo_cfg_saved_ok: &'static str,
 }
 
 #[cfg(test)]

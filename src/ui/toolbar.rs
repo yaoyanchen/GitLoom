@@ -532,7 +532,7 @@ pub fn render_toolbar(
     let active_repo_name = tab_items
         .get(active_idx)
         .map(|(n, _, _, _, _)| n.clone())
-        .unwrap_or_else(|| "Tine".to_string());
+        .unwrap_or_else(|| "GitLoom".to_string());
     let active_branch = active_repo
         .as_ref()
         .and_then(|r| r.read(cx).current_branch_name().map(ToOwned::to_owned));
@@ -551,6 +551,8 @@ pub fn render_toolbar(
     let repo_for_refresh = active_repo.clone();
     let repo_for_terminal = active_repo.clone();
     let repo_for_explorer = active_repo.clone();
+    let repo_for_settings = active_repo.clone();
+    let overlay_for_repo_settings = overlay.clone();
     let repo_for_search_clear = active_repo.clone();
     let search_input_clear = search_input.clone();
     let has_search_query = active_repo
@@ -844,6 +846,23 @@ pub fn render_toolbar(
                                     repo.update(cx, |r, cx| {
                                         r.run_reveal_in_explorer(String::new(), cx);
                                     });
+                                }
+                            },
+                        ))
+                        .child(toolbar_icon_btn(
+                            "btn-repo-settings",
+                            IconName::Settings2,
+                            crate::i18n::s().toolbar_repo_settings,
+                            false,
+                            None,
+                            cx,
+                            move |_, _, cx| {
+                                if let Some(repo) = &repo_for_settings {
+                                    crate::ui::repo_settings_dialog::open_repo_settings_dialog(
+                                        overlay_for_repo_settings.clone(),
+                                        repo.clone(),
+                                        cx,
+                                    );
                                 }
                             },
                         ))

@@ -42,6 +42,9 @@ pub enum PaletteAction {
     ViewStash,
     ViewReflog,
     ViewInsights,
+    ImportPatch,
+    ExportWorkingTreePatch,
+    OpenRepoSettings,
     ToggleDiffMode,
     ToggleDiffWrap,
     ToggleIgnoreWhitespace,
@@ -84,6 +87,9 @@ impl PaletteAction {
             Self::ViewStash => "view_stash".to_string(),
             Self::ViewReflog => "view_reflog".to_string(),
             Self::ViewInsights => "view_insights".to_string(),
+            Self::ImportPatch => "import_patch".to_string(),
+            Self::ExportWorkingTreePatch => "export_working_tree_patch".to_string(),
+            Self::OpenRepoSettings => "open_repo_settings".to_string(),
             Self::ToggleDiffMode => "toggle_diff_mode".to_string(),
             Self::ToggleDiffWrap => "toggle_diff_wrap".to_string(),
             Self::ToggleIgnoreWhitespace => "toggle_ignore_whitespace".to_string(),
@@ -296,6 +302,27 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 ),
                 shortcut: None,
                 action: PaletteAction::ViewInsights,
+            },
+            PaletteItem {
+                title: s().palette_import_patch.to_string(),
+                category: s().palette_cat_tools,
+                keywords: format!("patch apply am import 补丁 导入 应用 {}", s().palette_import_patch_desc),
+                shortcut: None,
+                action: PaletteAction::ImportPatch,
+            },
+            PaletteItem {
+                title: s().palette_export_wt_patch.to_string(),
+                category: s().palette_cat_tools,
+                keywords: format!("patch diff export 补丁 导出 更改 {}", s().palette_export_wt_patch_desc),
+                shortcut: None,
+                action: PaletteAction::ExportWorkingTreePatch,
+            },
+            PaletteItem {
+                title: s().palette_repo_settings.to_string(),
+                category: s().palette_cat_settings,
+                keywords: format!("repo config settings user name email gc 仓库设置 身份 邮箱 {}", s().palette_repo_settings_desc),
+                shortcut: None,
+                action: PaletteAction::OpenRepoSettings,
             },
             PaletteItem {
                 title: s().palette_toggle_diff_mode.to_string(),
@@ -862,6 +889,29 @@ pub fn execute_palette_action(
             app_state.update(cx, |s, cx| {
                 s.reopen_last_closed_repo(cx);
             });
+        }
+        PaletteAction::ImportPatch => {
+            if let Some(repo) = active_repo {
+                let (rp, rn) = {
+                    let r = repo.read(cx);
+                    (r.repo_path.clone(), r.display_name())
+                };
+                overlay.update(cx, |o, cx| o.open_patch_dialog(rp, rn, cx));
+            }
+        }
+        PaletteAction::ExportWorkingTreePatch => {
+            if let Some(repo) = active_repo {
+                crate::ui::patch_dialog::trigger_export_working_tree_patch(repo, false, cx);
+            }
+        }
+        PaletteAction::OpenRepoSettings => {
+            if let Some(repo) = active_repo {
+                crate::ui::repo_settings_dialog::open_repo_settings_dialog(
+                    overlay.clone(),
+                    repo,
+                    cx,
+                );
+            }
         }
         PaletteAction::ToggleActivityLog => {
             overlay.update(cx, |o, cx| o.toggle_activity_log(cx));

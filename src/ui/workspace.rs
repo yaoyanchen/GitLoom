@@ -40,11 +40,13 @@ use crate::ui::fetch_dialog::{FetchDialogState, render_fetch_dialog_overlay};
 use crate::ui::file_inspector::render_file_inspector_view;
 use crate::ui::insights_view::render_insights_view;
 use crate::ui::merge_editor::{open_merge_conflict_editor, render_merge_editor_overlay};
+use crate::ui::patch_dialog::render_patch_dialog_overlay;
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::{PushDialogState, render_push_dialog_overlay};
 use crate::ui::rebase_dialog::render_rebase_dialog_overlay;
 use crate::ui::reflog_view::render_reflog_view;
 use crate::ui::remote_dialog::{render_remote_dialog_overlay, submit_remote_dialog};
+use crate::ui::repo_settings_dialog::render_repo_settings_dialog_overlay;
 use crate::ui::settings_dialog::render_settings_dialog_overlay;
 use crate::ui::shortcuts_dialog::render_shortcuts_dialog_overlay;
 use crate::ui::sidebar::render_sidebar;
@@ -82,6 +84,8 @@ pub struct WorkspaceView {
     palette_input: Entity<InputState>,
     branch_switcher_input: Entity<InputState>,
     shortcuts_search_input: Entity<InputState>,
+    repo_cfg_name_input: Entity<InputState>,
+    repo_cfg_email_input: Entity<InputState>,
     workspace_focus_handle: FocusHandle,
     merge_result_editor: Entity<EditorState>,
     observed_repo: Option<Entity<RepoState>>,
@@ -196,6 +200,8 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_branch_switcher));
         let shortcuts_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr.ph_shortcuts_search));
+        let repo_cfg_name_input = cx.new(|cx| InputState::new(window, cx));
+        let repo_cfg_email_input = cx.new(|cx| InputState::new(window, cx));
         let workspace_focus_handle = cx.focus_handle();
         let merge_result_editor = cx.new(|cx| EditorState::new(window, cx));
 
@@ -653,6 +659,8 @@ impl WorkspaceView {
             palette_input,
             branch_switcher_input,
             shortcuts_search_input,
+            repo_cfg_name_input,
+            repo_cfg_email_input,
             workspace_focus_handle,
             merge_result_editor,
             observed_repo: None,
@@ -864,11 +872,52 @@ impl Render for WorkspaceView {
                 self.workspace_focus_handle.focus(window, cx);
             }
         }
+        if let Some((fill_name, fill_email)) = self
+            .overlay
+            .read(cx)
+            .repo_settings_dialog
+            .as_ref()
+            .and_then(|d| d.pending_input_fill.clone())
+        {
+            self.overlay.update(cx, |o, _| {
+                if let Some(d) = o.repo_settings_dialog.as_mut() {
+                    d.pending_input_fill = None;
+                }
+            });
+            self.repo_cfg_name_input.update(cx, |inp, cx| {
+                inp.set_value(fill_name, window, cx);
+            });
+            self.repo_cfg_email_input.update(cx, |inp, cx| {
+                inp.set_value(fill_email, window, cx);
+            });
+        }
 
         let viewport = window.viewport_size();
-        let vp_w: f32 = viewport.width.into();
-        let vp_h: f32 = viewport.height.into();
-        self.app_state.update(cx, |s, _| s.update_window_size(vp_w, vp_h));
+        let (win_x, win_y, win_w, win_h, win_max) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+                false,
+            ),
+            WindowBounds::Maximized(b) => (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+                true,
+            ),
+            WindowBounds::Fullscreen(b) => (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+                true,
+            ),
+        };
+        self.app_state
+            .update(cx, |s, _| s.update_window_placement(win_x, win_y, win_w, win_h, win_max));
 
         let theme = cx.theme();
         let is_dark = theme.is_dark();
@@ -979,6 +1028,18 @@ impl Render for WorkspaceView {
         );
         let branch_switcher_el = active_repo.as_ref().and_then(|repo| {
             render_branch_switcher_overlay(&self.overlay, repo, &self.branch_switcher_input, cx)
+        });
+        let patch_dialog_el = active_repo
+            .as_ref()
+            .and_then(|repo| render_patch_dialog_overlay(&self.overlay, repo, cx));
+        let repo_settings_el = active_repo.as_ref().and_then(|repo| {
+            render_repo_settings_dialog_overlay(
+                &self.overlay,
+                repo,
+                &self.repo_cfg_name_input,
+                &self.repo_cfg_email_input,
+                cx,
+            )
         });
         let activity_log_el = render_activity_log_drawer(&self.overlay, cx);
         let settings_el = render_settings_dialog_overlay(&self.overlay, &self.app_state, cx);
@@ -1190,6 +1251,16 @@ impl Render for WorkspaceView {
                             .worktree_dialog
                             .as_ref()
                             .is_some_and(|d| d.is_creating)
+                        || overlay_kb
+                            .read(cx)
+                            .patch_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.is_checking || d.is_applying)
+                        || overlay_kb
+                            .read(cx)
+                            .repo_settings_dialog
+                            .as_ref()
+                            .is_some_and(|d| d.is_saving || d.is_running_gc)
                     {
                         return;
                     }
@@ -2095,6 +2166,8 @@ impl Render for WorkspaceView {
             .when_some(merge_editor_el, |root, me| root.child(me))
             .when_some(clone_dialog_el, |root, cd| root.child(cd))
             .when_some(worktree_dialog_el, |root, wd| root.child(wd))
+            .when_some(patch_dialog_el, |root, pd| root.child(pd))
+            .when_some(repo_settings_el, |root, rsd| root.child(rsd))
             .when_some(command_palette_el, |root, cp| root.child(cp))
             .when_some(branch_switcher_el, |root, bs| root.child(bs))
             .when_some(settings_el, |root, st| root.child(st))

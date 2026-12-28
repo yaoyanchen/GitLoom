@@ -46,9 +46,9 @@ fn cache_map() -> &'static Mutex<HashMap<String, AvatarEntry>> {
     AVATAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 头像本地磁盘缓存目录：`%LOCALAPPDATA%\tine\Tine\cache\avatars`
+/// 头像本地磁盘缓存目录：`%LOCALAPPDATA%\gitloom\GitLoom\cache\avatars`
 pub fn avatar_cache_dir() -> Option<PathBuf> {
-    let dirs = ProjectDirs::from("io", "tine", "Tine")?;
+    let dirs = ProjectDirs::from("io", "gitloom", "GitLoom")?;
     Some(dirs.cache_dir().join("avatars"))
 }
 
@@ -261,7 +261,7 @@ fn curl_download(url: &str, dest: &Path) -> bool {
         "--max-time",
         "6",
         "-H",
-        "User-Agent: Tine-Git-Client",
+        "User-Agent: GitLoom-Git-Client",
         "-o",
     ])
     .arg(dest)

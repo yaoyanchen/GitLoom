@@ -18,10 +18,12 @@ use crate::ui::clone_dialog::CloneDialogState;
 use crate::ui::command_palette::CommandPaletteState;
 use crate::ui::fetch_dialog::FetchDialogState;
 use crate::ui::merge_editor::{MergeEditorState, open_merge_conflict_editor};
+use crate::ui::patch_dialog::{PatchDialogState, trigger_export_commit_patch};
 use crate::ui::pull_dialog::PullDialogState;
 use crate::ui::push_dialog::PushDialogState;
 use crate::ui::rebase_dialog::{RebaseDialogState, open_interactive_rebase_dialog};
 use crate::ui::remote_dialog::RemoteDialogState;
+use crate::ui::repo_settings_dialog::RepoSettingsDialogState;
 use crate::ui::stash_view::StashDialogState;
 use crate::ui::worktree_dialog::{WorktreeCreateMode, WorktreeDialogState};
 
@@ -260,6 +262,8 @@ pub struct UiOverlayState {
     pub remote: Option<RemoteDialogState>,
     pub clone_dialog: Option<CloneDialogState>,
     pub worktree_dialog: Option<WorktreeDialogState>,
+    pub patch_dialog: Option<PatchDialogState>,
+    pub repo_settings_dialog: Option<RepoSettingsDialogState>,
     pub command_palette: Option<CommandPaletteState>,
     pub branch_switcher: Option<BranchSwitcherState>,
     pub show_settings: bool,
@@ -286,6 +290,8 @@ impl UiOverlayState {
             || self.remote.is_some()
             || self.clone_dialog.is_some()
             || self.worktree_dialog.is_some()
+            || self.patch_dialog.is_some()
+            || self.repo_settings_dialog.is_some()
             || self.command_palette.is_some()
             || self.branch_switcher.is_some()
             || self.show_settings
@@ -305,6 +311,8 @@ impl UiOverlayState {
             || self.remote.is_some()
             || self.clone_dialog.is_some()
             || self.worktree_dialog.is_some()
+            || self.patch_dialog.is_some()
+            || self.repo_settings_dialog.is_some()
             || self.show_settings
             || self.show_shortcuts
     }
@@ -727,6 +735,42 @@ impl UiOverlayState {
         }
     }
 
+    pub fn open_patch_dialog(
+        &mut self,
+        repo_path: std::path::PathBuf,
+        repo_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all(cx);
+        self.patch_dialog = Some(PatchDialogState::new(repo_path, repo_name));
+        cx.notify();
+    }
+
+    pub fn close_patch_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.patch_dialog.is_some() {
+            self.patch_dialog = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_repo_settings_dialog(
+        &mut self,
+        repo_path: std::path::PathBuf,
+        repo_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all(cx);
+        self.repo_settings_dialog = Some(RepoSettingsDialogState::new_loading(repo_path, repo_name));
+        cx.notify();
+    }
+
+    pub fn close_repo_settings_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.repo_settings_dialog.is_some() {
+            self.repo_settings_dialog = None;
+            cx.notify();
+        }
+    }
+
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         if self.has_any_open() {
             self.menu = None;
@@ -741,6 +785,8 @@ impl UiOverlayState {
             self.remote = None;
             self.clone_dialog = None;
             self.worktree_dialog = None;
+            self.patch_dialog = None;
+            self.repo_settings_dialog = None;
             self.command_palette = None;
             self.branch_switcher = None;
             self.show_settings = false;
@@ -1638,6 +1684,36 @@ pub fn render_context_menu_overlay(
             );
 
             list.push(menu_divider(theme).into_any_element());
+
+            // 导出为 Patch 文件
+            let (r_ep, o_ep, oid_ep, short_ep, sum_ep) = (
+                repo.clone(),
+                overlay.clone(),
+                oid.clone(),
+                short_oid.clone(),
+                summary.clone(),
+            );
+            list.push(
+                menu_item(
+                    "ctx-commit-export-patch",
+                    i18n::s().ctx_export_commit_patch,
+                    None,
+                    false,
+                    false,
+                    theme,
+                    move |_, _, cx| {
+                        o_ep.update(cx, |s, cx| s.close_menu(cx));
+                        trigger_export_commit_patch(
+                            r_ep.clone(),
+                            oid_ep.clone(),
+                            short_ep.clone(),
+                            sum_ep.clone(),
+                            cx,
+                        );
+                    },
+                )
+                .into_any_element(),
+            );
 
             // 复制 Commit SHA
             let (r7, o7, oid7, short7) = (

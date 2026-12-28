@@ -70,6 +70,15 @@ pub struct AppConfig {
     pub window_width: f32,
     #[serde(default = "default_window_height")]
     pub window_height: f32,
+    /// 上次非最大化时的窗口左上角 X 坐标（逻辑像素）
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    /// 上次非最大化时的窗口左上角 Y 坐标（逻辑像素）
+    #[serde(default)]
+    pub window_y: Option<f32>,
+    /// 上次退出或状态变更时窗口是否处于最大化状态
+    #[serde(default)]
+    pub window_maximized: bool,
     /// 命令面板最近执行过的命令 ID（按最近使用倒序排列，最多保留 12 条）
     #[serde(default)]
     pub recent_palette_commands: Vec<String>,
@@ -124,6 +133,9 @@ impl Default for AppConfig {
             default_ignore_whitespace: false,
             window_width: default_window_width(),
             window_height: default_window_height(),
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
             recent_palette_commands: Vec::new(),
             avatar_gravatar_template: default_avatar_gravatar_template(),
             avatar_github_id_template: default_avatar_github_id_template(),
@@ -134,14 +146,37 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_dir() -> Option<PathBuf> {
-        ProjectDirs::from("io", "tine", "Tine").map(|dirs| dirs.config_dir().to_path_buf())
+        ProjectDirs::from("io", "gitloom", "GitLoom").map(|dirs| dirs.config_dir().to_path_buf())
     }
 
     pub fn config_path() -> Option<PathBuf> {
         Self::config_dir().map(|dir| dir.join("config.toml"))
     }
 
+    /// 首次从旧名称 Tine 迁移到 GitLoom 时，自动将旧版 `config.toml` 复制到新配置目录
+    pub fn migrate_legacy_tine_config() {
+        let Some(new_path) = Self::config_path() else {
+            return;
+        };
+        if new_path.exists() {
+            return;
+        }
+        let Some(legacy_path) = ProjectDirs::from("io", "tine", "Tine")
+            .map(|dirs| dirs.config_dir().join("config.toml"))
+        else {
+            return;
+        };
+        if !legacy_path.is_file() {
+            return;
+        }
+        if let Some(parent) = new_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::copy(&legacy_path, &new_path);
+    }
+
     pub fn load() -> Self {
+        Self::migrate_legacy_tine_config();
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
@@ -233,5 +268,27 @@ mod tests {
         let restored: AppConfig = toml::from_str(&text).unwrap();
         assert_eq!(restored.theme, AppThemeMode::System);
         assert_eq!(restored.language, AppLanguage::ZhCn);
+    }
+
+    #[test]
+    fn window_placement_and_maximized_toml_roundtrip() {
+        let legacy: AppConfig = toml::from_str("window_width = 1400.0\nwindow_height = 900.0\n").unwrap();
+        assert_eq!(legacy.window_x, None);
+        assert_eq!(legacy.window_y, None);
+        assert!(!legacy.window_maximized);
+
+        let placed = AppConfig {
+            window_width: 1440.0,
+            window_height: 920.0,
+            window_x: Some(120.0),
+            window_y: Some(64.0),
+            window_maximized: true,
+            ..Default::default()
+        };
+        let text = toml::to_string_pretty(&placed).unwrap();
+        let restored: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(restored.window_x, Some(120.0));
+        assert_eq!(restored.window_y, Some(64.0));
+        assert!(restored.window_maximized);
     }
 }

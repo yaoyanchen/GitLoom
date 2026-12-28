@@ -1,5 +1,5 @@
 [package]
-name = "tine"
+name = "gitloom"
 version = "0.1.0"
 edition = "2024"
 description = "基于 Rust + GPUI 的轻量级中文 Git 图形客户端"
@@ -31,7 +31,7 @@ debug = "line-tables-only"
 opt-level = 2
 
 [profile.release]
-# 面向日常自用构建：关闭全量 ThinLTO 并开启增量编译，保持输出路径为 target\release\tine.exe
+# 面向日常自用构建：关闭全量 ThinLTO 并开启增量编译，保持输出路径为 target\release\gitloom.exe
 opt-level = 2
 lto = false
 codegen-units = 16

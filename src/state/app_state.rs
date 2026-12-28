@@ -30,6 +30,9 @@ pub struct AppState {
     pub last_error: Option<String>,
     window_width: f32,
     window_height: f32,
+    window_x: Option<f32>,
+    window_y: Option<f32>,
+    window_maximized: bool,
     _auto_fetch_task: Task<()>,
 }
 
@@ -126,6 +129,9 @@ impl AppState {
             last_error: None,
             window_width: config.window_width,
             window_height: config.window_height,
+            window_x: config.window_x,
+            window_y: config.window_y,
+            window_maximized: config.window_maximized,
             _auto_fetch_task: auto_fetch_task,
         }
     }
@@ -419,14 +425,48 @@ impl AppState {
         cx.notify();
     }
 
-    /// 记录最新窗口尺寸并在变化超过阈值时持久化到 config.toml
-    pub fn update_window_size(&mut self, width: f32, height: f32) {
-        if width < 640.0 || height < 480.0 {
+    /// 记录最新窗口位置、尺寸与最大化状态并在变化超过阈值时持久化到 config.toml。
+    /// 最小化时的离屏/缩略尺寸直接忽略，避免冲掉最大化标记；最大化时保留之前非最大化的宽高与坐标。
+    pub fn update_window_placement(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        maximized: bool,
+    ) {
+        // 过滤最小化时的离屏坐标（如 Windows 的 -32000）与极小缩略尺寸，避免把最大化状态误写成 false
+        let bounds_valid = width >= 640.0
+            && height >= 480.0
+            && x > -10000.0
+            && y > -10000.0
+            && x < 20000.0
+            && y < 20000.0;
+        if !bounds_valid {
             return;
         }
-        if (self.window_width - width).abs() >= 4.0 || (self.window_height - height).abs() >= 4.0 {
-            self.window_width = width;
-            self.window_height = height;
+        let mut changed = false;
+        if self.window_maximized != maximized {
+            self.window_maximized = maximized;
+            changed = true;
+        }
+        if !maximized {
+            let size_changed = (self.window_width - width).abs() >= 4.0
+                || (self.window_height - height).abs() >= 4.0;
+            let pos_changed = self.window_x.is_none_or(|ox| (ox - x).abs() >= 4.0)
+                || self.window_y.is_none_or(|oy| (oy - y).abs() >= 4.0);
+            if size_changed {
+                self.window_width = width;
+                self.window_height = height;
+                changed = true;
+            }
+            if pos_changed {
+                self.window_x = Some(x);
+                self.window_y = Some(y);
+                changed = true;
+            }
+        }
+        if changed {
             self.persist_config();
         }
     }
@@ -505,6 +545,9 @@ impl AppState {
         cfg.default_ignore_whitespace = self.default_ignore_whitespace;
         cfg.window_width = self.window_width;
         cfg.window_height = self.window_height;
+        cfg.window_x = self.window_x;
+        cfg.window_y = self.window_y;
+        cfg.window_maximized = self.window_maximized;
         cfg.recent_palette_commands = self.recent_palette_commands.clone();
         let _ = cfg.save();
     }
