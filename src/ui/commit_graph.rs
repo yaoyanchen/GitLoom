@@ -33,12 +33,7 @@ fn row_graph_width(row: &GraphRow) -> f32 {
     GRAPH_LEFT_PAD + (row_used_lanes(row) as f32) * LANE_WIDTH + GRAPH_RIGHT_PAD
 }
 
-/// 取所有行所需的最大图形宽度，保证各行作者 / SHA / 时间列与表头垂直对齐
-fn graph_column_width(rows: &[GraphRow]) -> f32 {
-    rows.iter()
-        .map(row_graph_width)
-        .fold(HEADER_GRAPH_MIN_WIDTH, f32::max)
-}
+
 
 /// 8 色泳道调色板（高对比、深浅主题均清晰）
 const LANE_COLORS: [u32; 8] = [
@@ -109,7 +104,8 @@ pub fn render_ref_badge(badge: &RefBadge, is_dark: bool) -> impl IntoElement {
         .child(format!("{prefix}{}", badge.name))
 }
 
-fn render_graph_canvas(row: GraphRow, graph_width: f32, bg_color: Hsla) -> impl IntoElement {
+fn render_graph_canvas(row: GraphRow, bg_color: Hsla) -> impl IntoElement {
+    let graph_width = row_graph_width(&row);
     canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _state, window, _cx| {
@@ -222,7 +218,6 @@ pub fn render_commit_graph(
     let last_error = state.last_error.clone();
     let scope = state.branch_scope;
     let scroll_handle = state.list_scroll_handle.clone();
-    let graph_width = graph_column_width(&state.graph_rows);
 
     let theme = cx.theme();
     let repo_for_scope = repo.clone();
@@ -405,7 +400,7 @@ pub fn render_commit_graph(
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
-                        .w(px(graph_width))
+                        .min_w(px(HEADER_GRAPH_MIN_WIDTH))
                         .flex_none()
                         .child(crate::i18n::s().graph_col_graph),
                 )
@@ -912,7 +907,7 @@ pub fn render_commit_graph(
                                                 });
                                             }
                                         })
-                                        .child(render_graph_canvas(graph_row, graph_width, row_bg))
+                                        .child(render_graph_canvas(graph_row, row_bg))
                                         .child(
                                             // 柔和胶囊标签 + 提交标题
                                             h_flex()
@@ -1006,8 +1001,8 @@ pub fn render_commit_graph(
 #[cfg(test)]
 mod tests {
     use super::{
-        GRAPH_LEFT_PAD, GRAPH_RIGHT_PAD, HEADER_GRAPH_MIN_WIDTH, LANE_WIDTH, MAX_GRAPH_LANES,
-        graph_column_width, row_graph_width, row_used_lanes,
+        GRAPH_LEFT_PAD, GRAPH_RIGHT_PAD, LANE_WIDTH, MAX_GRAPH_LANES, row_graph_width,
+        row_used_lanes,
     };
     use crate::graph::layout::{EdgeKind, GraphEdge, GraphRow};
 
@@ -1054,26 +1049,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(row_used_lanes(&wide_row), MAX_GRAPH_LANES);
-    }
-
-    #[test]
-    fn graph_column_width_aligns_all_rows_and_respects_header_min() {
-        let single = GraphRow {
-            commit_lane: 0,
-            ..Default::default()
-        };
-        let wide = GraphRow {
-            commit_lane: 2,
-            ..Default::default()
-        };
-        assert_eq!(
-            graph_column_width(std::slice::from_ref(&single)),
-            HEADER_GRAPH_MIN_WIDTH
-        );
-        assert_eq!(
-            graph_column_width(&[single, wide.clone()]),
-            row_graph_width(&wide)
-        );
-        assert!(row_graph_width(&wide) > HEADER_GRAPH_MIN_WIDTH);
     }
 }
