@@ -41,6 +41,15 @@ pub enum DetailTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitSearchScope {
+    #[default]
+    All,
+    Path,
+    Code,
+    Author,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortOrder {
     #[default]
     AlphaAsc,
@@ -299,6 +308,8 @@ pub struct RepoState {
     pub is_loading_compare_file_diff: bool,
     pub compare_return_view: MainViewMode,
     // ---- 第二阶段 2C：高级提交搜索 ----
+    pub commit_search_open: bool,
+    pub commit_search_scope: CommitSearchScope,
     pub search_date_range: DateRangeFilter,
     pub search_regex_mode: bool,
     pub search_advanced_open: bool,
@@ -502,6 +513,8 @@ impl RepoState {
             is_loading_compare: false,
             is_loading_compare_file_diff: false,
             compare_return_view: MainViewMode::History,
+            commit_search_open: false,
+            commit_search_scope: CommitSearchScope::All,
             search_date_range: DateRangeFilter::All,
             search_regex_mode: false,
             search_advanced_open: false,
@@ -4161,8 +4174,27 @@ impl RepoState {
     }
 
     // =========================================================================
-    // 第二阶段 2C：高级提交搜索（作者 / 路径 / 差异内容 -S / 时间范围 / 正则）
+    // 第二阶段 2C：高级提交搜索（作者 / 路径 / 差异内容 -G / 时间范围 / 正则）
     // =========================================================================
+
+    pub fn open_commit_search(&mut self, cx: &mut Context<Self>) {
+        if !self.commit_search_open {
+            self.commit_search_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_commit_search(&mut self, cx: &mut Context<Self>) {
+        self.commit_search_open = false;
+        self.clear_all_search_filters(cx);
+    }
+
+    pub fn set_commit_search_scope(&mut self, scope: CommitSearchScope, cx: &mut Context<Self>) {
+        if self.commit_search_scope != scope {
+            self.commit_search_scope = scope;
+            self.trigger_search_update(cx);
+        }
+    }
 
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
         if self.search_query != query {
@@ -4233,28 +4265,13 @@ impl RepoState {
     }
 
     fn parse_inline_search_tokens(&self) -> (String, String, String, String) {
-        let mut plain_terms = Vec::new();
-        let mut author = self.search_author_filter.trim().to_string();
-        let mut path = self.search_path_filter.trim().to_string();
-        let mut code = self.search_code_filter.trim().to_string();
-        for tok in self.search_query.split_whitespace() {
-            if let Some(v) = tok.strip_prefix("author:") {
-                if !v.is_empty() {
-                    author = v.to_string();
-                }
-            } else if let Some(v) = tok.strip_prefix("path:") {
-                if !v.is_empty() {
-                    path = v.to_string();
-                }
-            } else if let Some(v) = tok.strip_prefix("code:") {
-                if !v.is_empty() {
-                    code = v.to_string();
-                }
-            } else {
-                plain_terms.push(tok);
-            }
-        }
-        (plain_terms.join(" "), author, path, code)
+        parse_commit_search_tokens(
+            &self.search_query,
+            self.commit_search_scope,
+            &self.search_author_filter,
+            &self.search_path_filter,
+            &self.search_code_filter,
+        )
     }
 
     fn trigger_search_update(&mut self, cx: &mut Context<Self>) {
@@ -4280,6 +4297,7 @@ impl RepoState {
         let path_opt = (!path.is_empty()).then_some(path);
         let code_opt = (!code.is_empty()).then_some(code);
         let grep_opt = (self.search_regex_mode && !plain.is_empty()).then_some(plain);
+        let regex_mode = self.search_regex_mode;
         let bg = cx.background_executor().clone();
         self._advanced_search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -4292,6 +4310,7 @@ impl RepoState {
                         path_opt.as_deref(),
                         code_opt.as_deref(),
                         grep_opt.as_deref(),
+                        regex_mode,
                         5000,
                     )
                 })
@@ -4413,6 +4432,108 @@ where
     }
     selected.extend(visible[lo..=hi].iter().cloned());
     true
+}
+
+/// 判断 token 是否为内联搜索前缀，避免 `path:` 这类空值前缀吞掉后续的 `code:` / `author:` 前缀
+fn is_search_prefix_token(tok: &str) -> bool {
+    tok.starts_with("author:") || tok.starts_with("path:") || tok.starts_with("code:")
+}
+
+fn take_spaced_search_value<'a>(tokens: &[&'a str], i: &mut usize) -> &'a str {
+    match tokens
+        .get(*i + 1)
+        .copied()
+        .filter(|next| !is_search_prefix_token(next))
+    {
+        Some(next) => {
+            *i += 1;
+            next
+        }
+        None => "",
+    }
+}
+
+/// 解析提交搜索框输入与当前搜索范围（综合 / 文件 / 代码 / 作者），支持 `author:`、`path:`、`code:` 内联前缀（允许冒号后带空格）
+pub(crate) fn parse_commit_search_tokens(
+    search_query: &str,
+    scope: CommitSearchScope,
+    author_filter: &str,
+    path_filter: &str,
+    code_filter: &str,
+) -> (String, String, String, String) {
+    let mut plain_terms: Vec<&str> = Vec::new();
+    let mut author = author_filter.trim().to_string();
+    let mut path = path_filter.trim().to_string();
+    let mut code = code_filter.trim().to_string();
+    let mut inline_author = false;
+    let mut inline_path = false;
+    let mut inline_code = false;
+
+    let tokens: Vec<&str> = search_query.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(v) = tok.strip_prefix("author:") {
+            let val = if !v.is_empty() {
+                v
+            } else {
+                take_spaced_search_value(&tokens, &mut i)
+            };
+            if !val.is_empty() {
+                author = val.to_string();
+                inline_author = true;
+            }
+        } else if let Some(v) = tok.strip_prefix("path:") {
+            let val = if !v.is_empty() {
+                v
+            } else {
+                take_spaced_search_value(&tokens, &mut i)
+            };
+            if !val.is_empty() {
+                path = val.to_string();
+                inline_path = true;
+            }
+        } else if let Some(v) = tok.strip_prefix("code:") {
+            let val = if !v.is_empty() {
+                v
+            } else {
+                take_spaced_search_value(&tokens, &mut i)
+            };
+            if !val.is_empty() {
+                code = val.to_string();
+                inline_code = true;
+            }
+        } else {
+            plain_terms.push(tok);
+        }
+        i += 1;
+    }
+
+    let plain = plain_terms.join(" ");
+    match scope {
+        CommitSearchScope::All => (plain, author, path, code),
+        CommitSearchScope::Path => {
+            if !plain.is_empty() && !inline_path {
+                (String::new(), author, plain, code)
+            } else {
+                (plain, author, path, code)
+            }
+        }
+        CommitSearchScope::Code => {
+            if !plain.is_empty() && !inline_code {
+                (String::new(), author, path, plain)
+            } else {
+                (plain, author, path, code)
+            }
+        }
+        CommitSearchScope::Author => {
+            if !plain.is_empty() && !inline_author {
+                (String::new(), plain, path, code)
+            } else {
+                (plain, author, path, code)
+            }
+        }
+    }
 }
 
 fn ordered_selected_commits_from<'a>(
@@ -4783,11 +4904,13 @@ fn push_blame_penetration(
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoFetchBehindCheck, BranchScope, EscapeMultiSelectionTarget, apply_shift_range_selection,
-        compute_head_ancestors, compute_visible_wt_selection, escape_multi_selection_target,
-        evaluate_auto_fetch_behind, insights_jump_needs_branch_reload, insights_refs_signature,
-        is_unmerged_branch_delete_error, ordered_selected_commits_from, plan_multi_space_stage,
-        should_clear_commit_draft, stash_then_checkout, worktrees_fingerprint_fragment,
+        AutoFetchBehindCheck, BranchScope, CommitSearchScope, EscapeMultiSelectionTarget,
+        apply_shift_range_selection, compute_head_ancestors, compute_visible_wt_selection,
+        escape_multi_selection_target, evaluate_auto_fetch_behind,
+        insights_jump_needs_branch_reload, insights_refs_signature,
+        is_unmerged_branch_delete_error, ordered_selected_commits_from,
+        parse_commit_search_tokens, plan_multi_space_stage, should_clear_commit_draft,
+        stash_then_checkout, worktrees_fingerprint_fragment,
     };
     use crate::git::cli;
     use crate::git::types::{
@@ -4795,6 +4918,26 @@ mod tests {
         WorkingTreeFile, WorktreeInfo,
     };
     use std::collections::HashSet;
+
+    #[test]
+    fn test_parse_commit_search_tokens_scopes_and_spaced_prefixes() {
+        assert_eq!(
+            parse_commit_search_tokens("ExcelUtil.java", CommitSearchScope::Path, "", "", ""),
+            (String::new(), String::new(), "ExcelUtil.java".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_commit_search_tokens("importData(", CommitSearchScope::Code, "", "", ""),
+            (String::new(), String::new(), String::new(), "importData(".to_string())
+        );
+        assert_eq!(
+            parse_commit_search_tokens("path: list.html code: foo", CommitSearchScope::All, "", "", ""),
+            (String::new(), String::new(), "list.html".to_string(), "foo".to_string())
+        );
+        assert_eq!(
+            parse_commit_search_tokens("path: code: foo", CommitSearchScope::All, "", "", ""),
+            (String::new(), String::new(), String::new(), "foo".to_string())
+        );
+    }
 
     fn wt_file(path: &str, kind: FileChangeKind) -> WorkingTreeFile {
         WorkingTreeFile {

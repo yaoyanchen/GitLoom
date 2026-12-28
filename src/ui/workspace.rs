@@ -721,6 +721,33 @@ impl Render for WorkspaceView {
         let tab_position = self.app_state.read(cx).tab_position;
         let active_repo = self.app_state.read(cx).active_repo();
         let current_repo_id = active_repo.as_ref().map(|r| r.entity_id());
+        // 搜索框为条件渲染：隐藏后若焦点仍停留在其输入框上，会吞掉 Esc 并禁用方向键快捷键，需归还工作区
+        let (commit_search_visible, adv_search_visible) = active_repo
+            .as_ref()
+            .map(|r| {
+                let st = r.read(cx);
+                let in_history = st.active_view == MainViewMode::History;
+                (
+                    in_history && st.commit_search_open,
+                    in_history && st.search_advanced_open,
+                )
+            })
+            .unwrap_or((false, false));
+        if !commit_search_visible
+            && self.search_input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.workspace_focus_handle.focus(window, cx);
+        }
+        let adv_search_focused = [
+            &self.search_author_input,
+            &self.search_path_input,
+            &self.search_code_input,
+        ]
+        .iter()
+        .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window));
+        if !adv_search_visible && adv_search_focused {
+            self.workspace_focus_handle.focus(window, cx);
+        }
         if current_repo_id != self.last_synced_repo_id {
             self.last_synced_repo_id = current_repo_id;
             let (sq, bf, cf, ds, sa, sp, sc, draft_subj, draft_body) = active_repo
@@ -1079,6 +1106,7 @@ impl Render for WorkspaceView {
         let palette_input_kb = self.palette_input.clone();
         let branch_switcher_kb = self.branch_switcher_input.clone();
         let shortcuts_search_kb = self.shortcuts_search_input.clone();
+        let workspace_focus_kb = self.workspace_focus_handle.clone();
 
         let recent_paths_for_welcome = self.app_state.read(cx).recent_paths.clone();
         let app_for_recent = self.app_state.clone();
@@ -1307,15 +1335,6 @@ impl Render for WorkspaceView {
                         }
                         return;
                     }
-                    if search_input_kb.read(cx).focus_handle(cx).is_focused(window) {
-                        search_input_kb.update(cx, |inp, cx| {
-                            inp.set_value(String::new(), window, cx);
-                        });
-                        if let Some(repo) = &repo_kb {
-                            repo.update(cx, |r, cx| r.set_search_query(String::new(), cx));
-                        }
-                        return;
-                    }
                     if branch_input_kb.read(cx).focus_handle(cx).is_focused(window) {
                         branch_input_kb.update(cx, |inp, cx| {
                             inp.set_value(String::new(), window, cx);
@@ -1323,6 +1342,31 @@ impl Render for WorkspaceView {
                         if let Some(repo) = &repo_kb {
                             repo.update(cx, |r, cx| r.set_branch_filter(String::new(), cx));
                         }
+                        return;
+                    }
+                    let commit_search_focused = search_input_kb.read(cx).focus_handle(cx).is_focused(window)
+                        || search_author_kb.read(cx).focus_handle(cx).is_focused(window)
+                        || search_path_kb.read(cx).focus_handle(cx).is_focused(window)
+                        || search_code_kb.read(cx).focus_handle(cx).is_focused(window);
+                    let commit_search_open = repo_kb.as_ref().is_some_and(|r| {
+                        let r = r.read(cx);
+                        r.active_view == MainViewMode::History && r.commit_search_open
+                    });
+                    if commit_search_focused || commit_search_open {
+                        for inp in [
+                            &search_input_kb,
+                            &search_author_kb,
+                            &search_path_kb,
+                            &search_code_kb,
+                        ] {
+                            inp.update(cx, |i, cx| {
+                                i.set_value(String::new(), window, cx);
+                            });
+                        }
+                        if let Some(repo) = &repo_kb {
+                            repo.update(cx, |r, cx| r.close_commit_search(cx));
+                        }
+                        workspace_focus_kb.focus(window, cx);
                         return;
                     }
                     if let Some(repo) = &repo_kb {
@@ -1451,14 +1495,18 @@ impl Render for WorkspaceView {
                     }
                 }
                 if ctrl && !mods.shift && key.eq_ignore_ascii_case("f") {
-                    let in_blame = repo.read(cx).active_view == MainViewMode::FileInspector
-                        && repo.read(cx).file_inspector_mode == FileInspectorMode::Blame;
-                    let fh = if in_blame {
-                        blame_search_kb.read(cx).focus_handle(cx)
-                    } else {
-                        search_input_kb.read(cx).focus_handle(cx)
+                    let (view, inspector_mode) = {
+                        let r = repo.read(cx);
+                        (r.active_view, r.file_inspector_mode)
                     };
-                    fh.focus(window, cx);
+                    if view == MainViewMode::FileInspector
+                        && inspector_mode == FileInspectorMode::Blame
+                    {
+                        blame_search_kb.read(cx).focus_handle(cx).focus(window, cx);
+                    } else if view == MainViewMode::History {
+                        repo.update(cx, |r, cx| r.open_commit_search(cx));
+                        search_input_kb.read(cx).focus_handle(cx).focus(window, cx);
+                    }
                     return;
                 }
                 if ctrl && !mods.shift && key == "1" {
@@ -1643,7 +1691,6 @@ impl Render for WorkspaceView {
             })
             .child(render_toolbar(
                 &self.app_state,
-                &self.search_input,
                 &self.overlay,
                 &self.modal_input,
                 &self.stash_msg_input,
@@ -1943,6 +1990,7 @@ impl Render for WorkspaceView {
                                             .child(render_commit_graph(
                                                 &repo,
                                                 &self.overlay,
+                                                &self.search_input,
                                                 &self.search_author_input,
                                                 &self.search_path_input,
                                                 &self.search_code_input,
@@ -2423,7 +2471,7 @@ mod tests {
         let en = workspace_placeholder_values(Language::EnUs.strings());
         assert!(zh.iter().all(|s| !s.is_empty()));
         assert!(en.iter().all(|s| !s.is_empty()));
-        assert_eq!(zh[0], "搜索提交、author:、path:、code:、SHA...");
+        assert_eq!(zh[0], "搜索提交、文件名、代码（支持 author:/path:/code:）...");
         assert_ne!(zh, en);
         assert_ne!(zh[18], en[18]);
         assert_ne!(zh[21], en[21]);

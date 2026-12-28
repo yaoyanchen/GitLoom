@@ -1,7 +1,7 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -496,7 +496,6 @@ pub fn render_left_repo_tabs(
 #[allow(clippy::too_many_arguments)]
 pub fn render_toolbar(
     app_state: &Entity<AppState>,
-    search_input: &Entity<InputState>,
     overlay: &Entity<UiOverlayState>,
     modal_input: &Entity<InputState>,
     stash_msg_input: &Entity<InputState>,
@@ -553,11 +552,6 @@ pub fn render_toolbar(
     let repo_for_explorer = active_repo.clone();
     let repo_for_settings = active_repo.clone();
     let overlay_for_repo_settings = overlay.clone();
-    let repo_for_search_clear = active_repo.clone();
-    let search_input_clear = search_input.clone();
-    let has_search_query = active_repo
-        .as_ref()
-        .is_some_and(|r| !r.read(cx).search_query.is_empty());
     let overlay_for_branch = overlay.clone();
     let overlay_for_branch_pill = overlay.clone();
     let switcher_input_for_pill = branch_switcher_input.clone();
@@ -781,46 +775,10 @@ pub fn render_toolbar(
                         }),
                 )
                 .child(
-                    // 右侧：搜索框（带清空）+ 终端/资源管理器快捷入口 + 外观（深浅切换）
+                    // 右侧：终端/资源管理器/仓库设置快捷入口 + 外观（深浅切换）
                     h_flex()
                         .items_center()
                         .gap(px(4.0))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(div().w(px(210.0)).child(Input::new(search_input).small()))
-                                .when(has_search_query, |row| {
-                                    row.child(
-                                        div()
-                                            .id("toolbar-clear-search")
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.muted_foreground)
-                                            .hover(|h| {
-                                                h.bg(theme.secondary).text_color(theme.foreground)
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                search_input_clear.update(cx, |inp, cx| {
-                                                    inp.set_value(String::new(), window, cx);
-                                                });
-                                                if let Some(repo) = &repo_for_search_clear {
-                                                    repo.update(cx, |r, cx| {
-                                                        r.set_search_query(String::new(), cx);
-                                                    });
-                                                }
-                                            })
-                                            .child("×"),
-                                    )
-                                }),
-                        )
-                        .child(div().w(px(1.0)).h(px(26.0)).mx(px(2.0)).bg(theme.border))
                         .child(toolbar_icon_btn(
                             "btn-open-terminal",
                             IconName::SquareTerminal,

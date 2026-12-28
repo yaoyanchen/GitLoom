@@ -1432,12 +1432,56 @@ pub fn reset_to_commit(repo_path: &Path, oid: &str, mode: &str) -> Result<String
     run_git(repo_path, &["reset", flag, oid])
 }
 
-/// 高级搜索：按路径模式、差异内容（-S Pickaxe）或正则提交说明（--extended-regexp --grep）筛选匹配的提交 OID 列表
+/// 将用户输入的文件名或局部路径规范化为大小写不敏感的 Git pathspec，支持根目录与任意子目录匹配
+pub fn build_git_pathspec(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(":(") {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    if normalized.is_empty() || normalized == "." {
+        return String::new();
+    }
+    if normalized.contains('*') || normalized.contains('?') {
+        // glob magic 下 `*` 不跨目录，必须补 `**/` 才能覆盖根目录与任意子目录
+        if normalized.starts_with("**/") {
+            format!(":(icase,glob){normalized}")
+        } else {
+            format!(":(icase,glob)**/{normalized}")
+        }
+    } else {
+        // 默认 wildmatch 的 `*` 可跨 `/`，可同时命中文件名、局部路径与目录前缀
+        format!(":(icase)*{normalized}*")
+    }
+}
+
+/// 将普通字面量转义为 Git 扩展正则（ERE），避免 `.`、`()`、`[]` 等字符导致 `-G` 语法报错或误匹配
+pub fn escape_extended_regex(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 高级搜索：按路径模式（大小写不敏感）、变更代码内容（-G 忽略大小写）或正则提交说明（--extended-regexp --grep）筛选匹配的提交 OID 列表
 pub fn search_commits_advanced(
     repo_path: &Path,
     path_filter: Option<&str>,
     code_filter: Option<&str>,
     grep_regex: Option<&str>,
+    regex_mode: bool,
     max_count: usize,
 ) -> Result<Vec<String>> {
     let limit_arg = format!("-n{max_count}");
@@ -1447,21 +1491,28 @@ pub fn search_commits_advanced(
         limit_arg,
         "--format=%H".to_string(),
     ];
+    let has_grep = grep_regex.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_code = code_filter.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_grep || has_code {
+        args.push("--regexp-ignore-case".to_string());
+    }
     if let Some(pattern) = grep_regex.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--extended-regexp".to_string());
-        args.push("--regexp-ignore-case".to_string());
         args.push(format!("--grep={pattern}"));
     }
     if let Some(code) = code_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push(format!("-S{code}"));
+        let pattern = if regex_mode {
+            code.to_string()
+        } else {
+            escape_extended_regex(code)
+        };
+        args.push(format!("-G{pattern}"));
     }
     if let Some(path) = path_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--".to_string());
-        // 若用户未写通配符或路径分隔符，自动包裹 * 以支持子串路径匹配
-        if path.contains('*') || path.contains('?') || path.contains('/') {
-            args.push(path.to_string());
-        } else {
-            args.push(format!("*{path}*"));
+        let spec = build_git_pathspec(path);
+        if !spec.is_empty() {
+            args.push("--".to_string());
+            args.push(spec);
         }
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2264,11 +2315,152 @@ pub fn run_git_gc(repo_path: &Path, prune_now: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RebaseTodoAction, build_rebase_todo_script, delete_remote_branch_args,
-        explorer_full_path, explorer_select_arg, fetch_args, infer_repo_name_from_url,
-        parse_rebase_commits_output, pull_args, push_args,
+        RebaseTodoAction, build_git_pathspec, build_rebase_todo_script, delete_remote_branch_args,
+        escape_extended_regex, explorer_full_path, explorer_select_arg, fetch_args,
+        infer_repo_name_from_url, parse_rebase_commits_output, pull_args, push_args,
     };
     use std::path::Path;
+
+    #[test]
+    fn test_build_git_pathspec_supports_filename_subpath_and_case_insensitive() {
+        assert_eq!(
+            build_git_pathspec("ExcelUtil.java"),
+            ":(icase)*ExcelUtil.java*"
+        );
+        assert_eq!(
+            build_git_pathspec(r"workorder\list.html"),
+            ":(icase)*workorder/list.html*"
+        );
+        assert_eq!(build_git_pathspec("src/ui"), ":(icase)*src/ui*");
+        assert_eq!(
+            build_git_pathspec("*.java"),
+            ":(icase,glob)**/*.java"
+        );
+        assert_eq!(
+            build_git_pathspec("src/*.rs"),
+            ":(icase,glob)**/src/*.rs"
+        );
+        assert_eq!(
+            build_git_pathspec(":(icase)foo.rs"),
+            ":(icase)foo.rs"
+        );
+        assert_eq!(build_git_pathspec("./"), "");
+        assert_eq!(build_git_pathspec("."), "");
+    }
+
+    #[test]
+    fn test_search_commits_advanced_matches_nested_paths_and_literal_code() {
+        let base = std::env::temp_dir().join(format!(
+            "tine_search_adv_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        super::init_repo(&repo).unwrap();
+        super::run_git(&repo, &["config", "user.name", "Tester"]).unwrap();
+        super::run_git(&repo, &["config", "user.email", "tester@example.com"]).unwrap();
+        super::run_git(&repo, &["checkout", "-B", "main"]).unwrap();
+        let commit_file = |rel: &str, content: &str, msg: &str| {
+            let path = repo.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+            super::run_git(&repo, &["add", rel]).unwrap();
+            super::run_git(&repo, &["commit", "-m", msg]).unwrap();
+            super::run_git(&repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let root_java = commit_file("ExcelUtil.java", "class ExcelUtil {}\n", "root java");
+        let nested_java = commit_file("a/ExcelUtil.java", "class Nested {}\n", "nested java");
+        let nested_html = commit_file(
+            "src/workorder/list.html",
+            "<html></html>\n",
+            "nested html",
+        );
+        let nested_ui = commit_file("src/ui/main.rs", "fn main() {}\n", "nested ui");
+        let code_commit = commit_file(
+            "code.txt",
+            "call importData(list.html) here\n",
+            "call literal",
+        );
+
+        // 通配符 *.java 应同时覆盖根目录与任意子目录
+        let java_hits = super::search_commits_advanced(
+            &repo,
+            Some("*.java"),
+            None,
+            None,
+            false,
+            50,
+        )
+        .unwrap();
+        assert!(java_hits.contains(&root_java));
+        assert!(java_hits.contains(&nested_java));
+        assert!(!java_hits.contains(&code_commit));
+
+        // 文件名大小写不敏感
+        let name_hits = super::search_commits_advanced(
+            &repo,
+            Some("excelutil.java"),
+            None,
+            None,
+            false,
+            50,
+        )
+        .unwrap();
+        assert!(name_hits.contains(&root_java));
+        assert!(name_hits.contains(&nested_java));
+        assert!(!name_hits.contains(&nested_html));
+
+        // 目录前缀路径应命中该目录下所有文件，而非要求文件名以目录名开头
+        let dir_hits = super::search_commits_advanced(
+            &repo,
+            Some("src/ui"),
+            None,
+            None,
+            false,
+            50,
+        )
+        .unwrap();
+        assert_eq!(dir_hits, vec![nested_ui]);
+
+        // 代码字面量中的 . 与 () 需转义，且忽略大小写
+        let code_hits = super::search_commits_advanced(
+            &repo,
+            None,
+            Some("importData(list.html)"),
+            None,
+            false,
+            50,
+        )
+        .unwrap();
+        assert_eq!(code_hits, vec![code_commit.clone()]);
+
+        // 正则模式原样传递
+        let regex_hits = super::search_commits_advanced(
+            &repo,
+            None,
+            Some("importdata\\(list\\.html\\)"),
+            None,
+            true,
+            50,
+        )
+        .unwrap();
+        assert_eq!(regex_hits, vec![code_commit]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_escape_extended_regex_escapes_literal_code_symbols() {
+        assert_eq!(
+            escape_extended_regex("importData(list.html)"),
+            r"importData\(list\.html\)"
+        );
+        assert_eq!(escape_extended_regex("a[0]+b?"), r"a\[0\]\+b\?");
+    }
 
     #[test]
     fn test_infer_repo_name_from_url() {

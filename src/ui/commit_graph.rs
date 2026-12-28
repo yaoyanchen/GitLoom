@@ -8,13 +8,37 @@ use gpui_kit::*;
 
 use crate::git::types::RefBadge;
 use crate::graph::layout::{EdgeKind, GraphRow};
-use crate::state::repo_state::{BranchScope, RepoState};
+use crate::state::repo_state::{BranchScope, CommitSearchScope, RepoState};
 use crate::ui::avatar::render_author_avatar;
 use crate::ui::context_menu::{ContextMenuKind, UiOverlayState};
 
 const ROW_HEIGHT: f32 = 25.0;
 const LANE_WIDTH: f32 = 15.0;
 const GRAPH_LEFT_PAD: f32 = 10.0;
+const GRAPH_RIGHT_PAD: f32 = 2.0;
+const MAX_GRAPH_LANES: usize = 16;
+const HEADER_GRAPH_MIN_WIDTH: f32 = 36.0;
+
+/// 计算单行实际绘制到的最大泳道数（含节点所在列与所有连线起止列）
+fn row_used_lanes(row: &GraphRow) -> usize {
+    let max_lane = row
+        .edges
+        .iter()
+        .fold(row.commit_lane, |acc, e| acc.max(e.from_lane).max(e.to_lane));
+    (max_lane + 1).clamp(1, MAX_GRAPH_LANES)
+}
+
+/// 按单行实际占用的泳道数计算图形区域宽度，使提交信息紧贴图形右侧
+fn row_graph_width(row: &GraphRow) -> f32 {
+    GRAPH_LEFT_PAD + (row_used_lanes(row) as f32) * LANE_WIDTH + GRAPH_RIGHT_PAD
+}
+
+/// 取所有行所需的最大图形宽度，保证各行作者 / SHA / 时间列与表头垂直对齐
+fn graph_column_width(rows: &[GraphRow]) -> f32 {
+    rows.iter()
+        .map(row_graph_width)
+        .fold(HEADER_GRAPH_MIN_WIDTH, f32::max)
+}
 
 /// 8 色泳道调色板（高对比、深浅主题均清晰）
 const LANE_COLORS: [u32; 8] = [
@@ -168,11 +192,14 @@ fn render_graph_canvas(row: GraphRow, graph_width: f32, bg_color: Hsla) -> impl 
     .w(px(graph_width))
     .h(px(ROW_HEIGHT))
     .flex_none()
+    .overflow_hidden()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_commit_graph(
     repo: &Entity<RepoState>,
     overlay: &Entity<UiOverlayState>,
+    search_input: &Entity<InputState>,
     search_author_input: &Entity<InputState>,
     search_path_input: &Entity<InputState>,
     search_code_input: &Entity<InputState>,
@@ -184,6 +211,8 @@ pub fn render_commit_graph(
     let total_commits = state.commits.len();
     let visible_count = state.filtered_indices.len();
     let has_search = state.has_any_search_filter();
+    let search_open = state.commit_search_open;
+    let search_scope = state.commit_search_scope;
     let date_range = state.search_date_range;
     let regex_mode = state.search_regex_mode;
     let adv_open = state.search_advanced_open;
@@ -193,15 +222,7 @@ pub fn render_commit_graph(
     let last_error = state.last_error.clone();
     let scope = state.branch_scope;
     let scroll_handle = state.list_scroll_handle.clone();
-
-    let max_lanes = state
-        .graph_rows
-        .iter()
-        .map(|r| r.max_lanes)
-        .max()
-        .unwrap_or(1)
-        .clamp(1, 12);
-    let graph_width = (GRAPH_LEFT_PAD * 2.0 + (max_lanes as f32) * LANE_WIDTH).max(60.0);
+    let graph_width = graph_column_width(&state.graph_rows);
 
     let theme = cx.theme();
     let repo_for_scope = repo.clone();
@@ -211,16 +232,164 @@ pub fn render_commit_graph(
     let repo_for_adv = repo.clone();
     let repo_for_clear_adv = repo.clone();
     let repo_for_clear = repo.clone();
+    let repo_for_close_search = repo.clone();
     let repo_for_list = repo.clone();
     let overlay_for_list = overlay.clone();
+    let clear_search_adv = search_input.clone();
     let clear_author_inp = search_author_input.clone();
     let clear_path_inp = search_path_input.clone();
     let clear_code_inp = search_code_input.clone();
+    let close_search_inp = search_input.clone();
+    let close_author_inp = search_author_input.clone();
+    let close_path_inp = search_path_input.clone();
+    let close_code_inp = search_code_input.clone();
 
     v_flex()
         .id("tine-commit-graph")
         .size_full()
         .bg(theme.background)
+        .when(search_open, |container| {
+            let repo_scope_all = repo.clone();
+            let repo_scope_path = repo.clone();
+            let repo_scope_code = repo.clone();
+            let repo_scope_author = repo.clone();
+            container.child(
+                h_flex()
+                    .id("commit-search-bar")
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.title_bar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .child(Input::new(search_input).xsmall()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("btn-search-scope-all")
+                                    .xsmall()
+                                    .with_variant(if search_scope == CommitSearchScope::All {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(crate::i18n::s().graph_search_scope_all)
+                                    .on_click(move |_, _, cx| {
+                                        repo_scope_all.update(cx, |r, cx| {
+                                            r.set_commit_search_scope(CommitSearchScope::All, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-search-scope-path")
+                                    .xsmall()
+                                    .with_variant(if search_scope == CommitSearchScope::Path {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(crate::i18n::s().graph_search_scope_path)
+                                    .on_click(move |_, _, cx| {
+                                        repo_scope_path.update(cx, |r, cx| {
+                                            r.set_commit_search_scope(CommitSearchScope::Path, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-search-scope-code")
+                                    .xsmall()
+                                    .with_variant(if search_scope == CommitSearchScope::Code {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(crate::i18n::s().graph_search_scope_code)
+                                    .on_click(move |_, _, cx| {
+                                        repo_scope_code.update(cx, |r, cx| {
+                                            r.set_commit_search_scope(CommitSearchScope::Code, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-search-scope-author")
+                                    .xsmall()
+                                    .with_variant(if search_scope == CommitSearchScope::Author {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .label(crate::i18n::s().graph_search_scope_author)
+                                    .on_click(move |_, _, cx| {
+                                        repo_scope_author.update(cx, |r, cx| {
+                                            r.set_commit_search_scope(
+                                                CommitSearchScope::Author,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    )
+                    .when(is_searching_adv, |bar| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x3B82F6))
+                                .child(crate::i18n::s().graph_searching),
+                        )
+                    })
+                    .when(!is_searching_adv && has_search, |bar| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{visible_count} / {total_commits}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("btn-close-commit-search")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(13.0))
+                            .text_color(theme.muted_foreground)
+                            .hover(|h| h.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(move |_, window, cx| {
+                                for inp in [
+                                    &close_search_inp,
+                                    &close_author_inp,
+                                    &close_path_inp,
+                                    &close_code_inp,
+                                ] {
+                                    inp.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx);
+                                    });
+                                }
+                                repo_for_close_search.update(cx, |r, cx| {
+                                    r.close_commit_search(cx);
+                                });
+                            })
+                            .child("×"),
+                    ),
+            )
+        })
         .child(
             // 顶部表头：图形 | 提交信息 + 高级筛选工具 | 作者 | SHA | 时间
             h_flex()
@@ -234,7 +403,12 @@ pub fn render_commit_graph(
                 .bg(theme.sidebar)
                 .text_size(px(12.0))
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(graph_width)).flex_none().child(crate::i18n::s().graph_col_graph))
+                .child(
+                    div()
+                        .w(px(graph_width))
+                        .flex_none()
+                        .child(crate::i18n::s().graph_col_graph),
+                )
                 .child(
                     h_flex()
                         .flex_1()
@@ -361,6 +535,9 @@ pub fn render_commit_graph(
                                 .xsmall()
                                 .label(crate::i18n::s().graph_clear_filters)
                                 .on_click(move |_, window, cx| {
+                                    clear_search_adv.update(cx, |i, cx| {
+                                        i.set_value(String::new(), window, cx);
+                                    });
                                     clear_author_inp.update(cx, |i, cx| {
                                         i.set_value(String::new(), window, cx);
                                     });
@@ -532,6 +709,7 @@ pub fn render_commit_graph(
                         .child(crate::i18n::s().graph_loading)
                         .into_any_element()
                 } else if visible_count == 0 {
+                    let clear_search_empty = search_input.clone();
                     let clear_author_empty = search_author_input.clone();
                     let clear_path_empty = search_path_input.clone();
                     let clear_code_empty = search_code_input.clone();
@@ -554,6 +732,9 @@ pub fn render_commit_graph(
                                     .xsmall()
                                     .label(crate::i18n::s().graph_clear_search_filters)
                                     .on_click(move |_, window, cx| {
+                                        clear_search_empty.update(cx, |inp, cx| {
+                                            inp.set_value(String::new(), window, cx);
+                                        });
                                         clear_author_empty.update(cx, |inp, cx| {
                                             inp.set_value(String::new(), window, cx);
                                         });
@@ -820,4 +1001,79 @@ pub fn render_commit_graph(
                         .into_any_element()
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GRAPH_LEFT_PAD, GRAPH_RIGHT_PAD, HEADER_GRAPH_MIN_WIDTH, LANE_WIDTH, MAX_GRAPH_LANES,
+        graph_column_width, row_graph_width, row_used_lanes,
+    };
+    use crate::graph::layout::{EdgeKind, GraphEdge, GraphRow};
+
+    #[test]
+    fn row_graph_width_hugs_single_lane_commit() {
+        let row = GraphRow {
+            commit_lane: 0,
+            color_index: 0,
+            has_incoming_straight: true,
+            edges: vec![GraphEdge {
+                from_lane: 0,
+                to_lane: 0,
+                color_index: 0,
+                kind: EdgeKind::Straight,
+            }],
+            max_lanes: 1,
+        };
+        assert_eq!(row_used_lanes(&row), 1);
+        assert_eq!(row_graph_width(&row), GRAPH_LEFT_PAD + LANE_WIDTH + GRAPH_RIGHT_PAD);
+    }
+
+    #[test]
+    fn row_graph_width_expands_for_edges_and_caps_at_max() {
+        let branch_row = GraphRow {
+            commit_lane: 0,
+            color_index: 0,
+            has_incoming_straight: true,
+            edges: vec![GraphEdge {
+                from_lane: 0,
+                to_lane: 2,
+                color_index: 1,
+                kind: EdgeKind::BranchRight,
+            }],
+            max_lanes: 3,
+        };
+        assert_eq!(row_used_lanes(&branch_row), 3);
+        assert_eq!(
+            row_graph_width(&branch_row),
+            GRAPH_LEFT_PAD + 3.0 * LANE_WIDTH + GRAPH_RIGHT_PAD
+        );
+
+        let wide_row = GraphRow {
+            commit_lane: 25,
+            ..Default::default()
+        };
+        assert_eq!(row_used_lanes(&wide_row), MAX_GRAPH_LANES);
+    }
+
+    #[test]
+    fn graph_column_width_aligns_all_rows_and_respects_header_min() {
+        let single = GraphRow {
+            commit_lane: 0,
+            ..Default::default()
+        };
+        let wide = GraphRow {
+            commit_lane: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            graph_column_width(std::slice::from_ref(&single)),
+            HEADER_GRAPH_MIN_WIDTH
+        );
+        assert_eq!(
+            graph_column_width(&[single, wide.clone()]),
+            row_graph_width(&wide)
+        );
+        assert!(row_graph_width(&wide) > HEADER_GRAPH_MIN_WIDTH);
+    }
 }
