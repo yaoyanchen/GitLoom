@@ -53,8 +53,33 @@ fn build_initial_window_bounds(config: &AppConfig, cx: &App) -> WindowBounds {
     }
 }
 
+/// 安装全局 panic 钩子：Windows GUI 子系统默认隐藏 stderr，将异常信息与调用栈落盘到 crash.log 便于排查闪退
+fn install_crash_log_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dirs) = directories::ProjectDirs::from("io", "gitloom", "GitLoom") {
+            let log_dir = dirs.config_dir();
+            let _ = std::fs::create_dir_all(log_dir);
+            let log_path = log_dir.join("crash.log");
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let bt = std::backtrace::Backtrace::force_capture();
+            let entry = format!("=== GitLoom Panic [{ts}] ===\n{info}\n\nBacktrace:\n{bt}\n\n");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                use std::io::Write;
+                let _ = f.write_all(entry.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
     maybe_run_internal_git_editor();
+    install_crash_log_hook();
 
     let cwd = std::env::current_dir().unwrap_or_default();
     let cli_paths = single_instance::parse_cli_paths(std::env::args().skip(1), &cwd);

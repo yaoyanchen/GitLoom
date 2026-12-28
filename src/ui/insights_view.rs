@@ -83,6 +83,7 @@ pub fn render_insights_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElem
     let selected_day = state.insights_selected_day.clone();
     let selected_week = state.insights_selected_week;
     let is_loading = state.is_loading_insights;
+    let is_loading_hotspots = state.is_loading_insights_hotspots;
     let data = state.insights_data.clone();
     let theme = cx.theme();
     let is_dark = theme.is_dark();
@@ -430,6 +431,7 @@ pub fn render_insights_view(repo: &Entity<RepoState>, cx: &App) -> impl IntoElem
                                 .child(render_hotspots_card(
                                     repo,
                                     &insights,
+                                    is_loading_hotspots,
                                     card_bg,
                                     theme.border,
                                     theme.foreground,
@@ -1307,6 +1309,7 @@ fn render_contributors_card(
 fn render_hotspots_card(
     repo: &Entity<RepoState>,
     data: &RepoInsightsData,
+    is_loading_hotspots: bool,
     card_bg: Hsla,
     border: Hsla,
     fg: Hsla,
@@ -1323,7 +1326,9 @@ fn render_hotspots_card(
         .max()
         .unwrap_or(1)
         .max(1);
-    let hint = if data.hotspot_truncated {
+    let hint = if is_loading_hotspots && data.hotspots.is_empty() {
+        s().insights_hotspots_loading.to_string()
+    } else if data.hotspot_truncated {
         fmt1(
             s().insights_hotspots_truncated_hint_fmt,
             data.hotspot_commits_scanned,
@@ -1359,7 +1364,11 @@ fn render_hotspots_card(
                     .py(px(16.0))
                     .text_size(px(12.0))
                     .text_color(muted)
-                    .child(s().insights_hotspots_empty),
+                    .child(if is_loading_hotspots {
+                        s().insights_hotspots_loading
+                    } else {
+                        s().insights_hotspots_empty
+                    }),
             )
         })
         .children(data.hotspots.iter().take(15).enumerate().map(|(idx, h)| {

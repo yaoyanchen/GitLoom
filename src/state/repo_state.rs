@@ -320,6 +320,7 @@ pub struct RepoState {
     pub insights_selected_day: Option<String>,
     pub insights_selected_week: Option<usize>,
     pub is_loading_insights: bool,
+    pub is_loading_insights_hotspots: bool,
     pub insights_error: Option<String>,
     insights_cache_key: Option<InsightsCacheKey>,
     insights_load_gen: u64,
@@ -520,6 +521,7 @@ impl RepoState {
             insights_selected_day: None,
             insights_selected_week: None,
             is_loading_insights: false,
+            is_loading_insights_hotspots: false,
             insights_error: None,
             insights_cache_key: None,
             insights_load_gen: 0,
@@ -3947,7 +3949,9 @@ impl RepoState {
         );
         if !force
             && self.insights_cache_key.as_ref() == Some(&key)
-            && (self.insights_data.is_some() || self.is_loading_insights)
+            && (self.insights_data.is_some()
+                || self.is_loading_insights
+                || self.is_loading_insights_hotspots)
         {
             return;
         }
@@ -3955,6 +3959,7 @@ impl RepoState {
         self.insights_load_gen = self.insights_load_gen.wrapping_add(1);
         let this_gen = self.insights_load_gen;
         self.is_loading_insights = true;
+        self.is_loading_insights_hotspots = true;
         self.insights_error = None;
         if key_changed {
             // 筛选条件已变，不继续展示旧筛选条件下的数字，避免与筛选按钮/chip 不一致
@@ -3964,25 +3969,29 @@ impl RepoState {
         cx.notify();
 
         let repo_path = self.repo_path.clone();
+        let repo_path_hotspots = self.repo_path.clone();
         let range = self.insights_range;
         let scope = self.insights_branch_scope;
         let author_filter = self.insights_author_filter.clone();
         let bg = cx.background_executor().clone();
+        let bg_hotspots = bg.clone();
 
         self._insights_task = Some(cx.spawn(async move |this, cx| {
-            let result = bg
+            // 阶段 1：快速遍历提交元数据，立即渲染 KPI、热力图、趋势与贡献者
+            let base_result = bg
                 .spawn(async move {
                     let reader = GitReader::open(&repo_path)?;
-                    reader.load_repo_insights(range, scope, author_filter.as_deref())
+                    reader.load_repo_insights_base(range, scope, author_filter.as_deref())
                 })
                 .await;
+            let mut next_candidates = None;
             let _ = this.update(cx, |state, cx| {
                 if state.insights_load_gen != this_gen {
                     return;
                 }
                 state.is_loading_insights = false;
-                match result {
-                    Ok(data) => {
+                match base_result {
+                    Ok((data, candidates)) => {
                         state.insights_error = None;
                         if let Some(day) = state.insights_selected_day.as_deref()
                             && !data.heatmap_days.iter().any(|c| c.date == day)
@@ -3994,9 +4003,15 @@ impl RepoState {
                         {
                             state.insights_selected_week = None;
                         }
+                        if candidates.is_empty() {
+                            state.is_loading_insights_hotspots = false;
+                        } else {
+                            next_candidates = Some(candidates);
+                        }
                         state.insights_data = Some(Arc::new(data));
                     }
                     Err(err) => {
+                        state.is_loading_insights_hotspots = false;
                         state.insights_cache_key = None;
                         let msg = err.to_string();
                         state.insights_error = Some(msg.clone());
@@ -4006,6 +4021,32 @@ impl RepoState {
                             cx,
                         );
                     }
+                }
+                cx.notify();
+            });
+
+            // 阶段 2：多核并行计算热点文件排行，完成后就地刷新热点卡片
+            let Some(candidates) = next_candidates else {
+                return;
+            };
+            let scanned_count = candidates.len();
+            let hotspots_result = bg_hotspots
+                .spawn(async move {
+                    GitReader::compute_insights_hotspots(&repo_path_hotspots, &candidates)
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.insights_load_gen != this_gen {
+                    return;
+                }
+                state.is_loading_insights_hotspots = false;
+                if let Ok(hotspots) = hotspots_result
+                    && let Some(existing) = state.insights_data.as_ref()
+                {
+                    let mut updated = (**existing).clone();
+                    updated.hotspots = hotspots;
+                    updated.hotspot_commits_scanned = scanned_count;
+                    state.insights_data = Some(Arc::new(updated));
                 }
                 cx.notify();
             });

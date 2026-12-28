@@ -1357,6 +1357,7 @@ pub struct Strings {
     pub insights_hotspots_hint_fmt: &'static str,
     pub insights_hotspots_truncated_hint_fmt: &'static str,
     pub insights_hotspots_empty: &'static str,
+    pub insights_hotspots_loading: &'static str,
     pub insights_hotspots_touches_fmt: &'static str,
     pub insights_months: [&'static str; 12],
     pub insights_weekdays: [&'static str; 7],

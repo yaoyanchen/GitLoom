@@ -1817,6 +1817,12 @@ fn count_text_lines(bytes: &[u8]) -> usize {
 
 /// 热点文件与增删行数统计最多采样的非合并提交数（保障超大仓库也能在后台快速返回）
 const MAX_INSIGHTS_HOTSPOT_COMMITS: usize = 800;
+/// 单个文件体积超过该阈值（512 KB）时跳过逐行 diff 统计，仅计入修改次数（避免 lockfile / 打包产物拖慢热点分析）
+const MAX_INSIGHTS_HOTSPOT_BLOB_BYTES: i64 = 512 * 1024;
+/// 热点文件扫描启用多线程并行的最小提交数阈值
+const INSIGHTS_HOTSPOT_PARALLEL_THRESHOLD: usize = 16;
+/// 热点文件并行扫描最大工作线程数（平衡多核吞吐与磁盘/packfile 锁竞争）
+const MAX_INSIGHTS_HOTSPOT_WORKERS: usize = 6;
 
 /// 根据按时间升序排列的每日提交次数（末尾元素为今天），计算当前连续提交天数与最长连续天数。
 /// 若今天尚未提交但昨天有提交，当前连续天数从昨天起算，避免清晨尚未提交时归零。
@@ -1884,6 +1890,7 @@ pub(crate) fn compute_12w_velocity(week_counts: &[usize]) -> (f64, Option<i32>) 
 
 impl GitReader {
     /// 按需计算单仓库 52/53 周热力图、连续提交天数、近 12 周趋势、贡献者与热点文件排行
+    #[cfg(test)]
     pub fn load_repo_insights(
         &self,
         range: InsightsRange,
@@ -1898,6 +1905,40 @@ impl GitReader {
         )
     }
 
+    /// 阶段 1（快速路径）：仅遍历提交元数据，计算 KPI、52/53 周热力图、近 12 周趋势与贡献者，
+    /// 同时收集待扫描热点文件的 `(commit_oid, timestamp)` 列表，不执行任何 tree/blob diff。
+    pub fn load_repo_insights_base(
+        &self,
+        range: InsightsRange,
+        branch_scope: InsightsBranchScope,
+        author_filter: Option<&str>,
+    ) -> Result<(RepoInsightsData, Vec<(Oid, i64)>)> {
+        self.load_repo_insights_base_with_hotspot_limit(
+            range,
+            branch_scope,
+            author_filter,
+            MAX_INSIGHTS_HOTSPOT_COMMITS,
+        )
+    }
+
+    /// 阶段 2（多核并行热点扫描）：对阶段 1 收集的非合并提交列表并行执行 tree diff 与 C 层 `Patch::line_stats()`，
+    /// 自动跳过二进制文件与超过 512 KB 的大文件行统计（仍保留触达次数）。
+    pub fn compute_insights_hotspots(
+        repo_path: &Path,
+        commits: &[(Oid, i64)],
+    ) -> Result<Vec<InsightsHotspotFile>> {
+        if commits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let git_dir = Repository::open(repo_path)
+            .or_else(|_| Repository::discover(repo_path))
+            .with_context(|| format!("无法打开 Git 仓库以统计热点文件: {}", repo_path.display()))?
+            .path()
+            .to_path_buf();
+        compute_insights_hotspots_from_git_dir(&git_dir, commits)
+    }
+
+    #[cfg(test)]
     fn load_repo_insights_with_hotspot_limit(
         &self,
         range: InsightsRange,
@@ -1905,6 +1946,25 @@ impl GitReader {
         author_filter: Option<&str>,
         hotspot_limit: usize,
     ) -> Result<RepoInsightsData> {
+        let (mut data, hotspot_candidates) = self.load_repo_insights_base_with_hotspot_limit(
+            range,
+            branch_scope,
+            author_filter,
+            hotspot_limit,
+        )?;
+        data.hotspot_commits_scanned = hotspot_candidates.len();
+        data.hotspots =
+            compute_insights_hotspots_from_git_dir(self.repo.path(), &hotspot_candidates)?;
+        Ok(data)
+    }
+
+    fn load_repo_insights_base_with_hotspot_limit(
+        &self,
+        range: InsightsRange,
+        branch_scope: InsightsBranchScope,
+        author_filter: Option<&str>,
+        hotspot_limit: usize,
+    ) -> Result<(RepoInsightsData, Vec<(Oid, i64)>)> {
         let head_oid = self
             .repo
             .head()
@@ -1962,8 +2022,8 @@ impl GitReader {
         let mut active_dates: HashSet<NaiveDate> = HashSet::new();
         let mut earliest_days_ago = 0usize;
         let mut contributors_map: HashMap<String, InsightsContributor> = HashMap::new();
-        let mut hotspots_map: HashMap<String, InsightsHotspotFile> = HashMap::new();
-        let mut hotspot_commits_scanned = 0usize;
+        let mut hotspot_candidates: Vec<(Oid, i64)> =
+            Vec::with_capacity(hotspot_limit.min(MAX_INSIGHTS_HOTSPOT_COMMITS));
         let mut hotspot_truncated = false;
         let author_filter_lower = author_filter.map(|f| f.trim().to_lowercase());
 
@@ -2035,71 +2095,8 @@ impl GitReader {
 
             // 热点文件采样预算只消耗在当前作者筛选命中的非合并提交上，避免他人提交挤占名额
             if in_range && author_matches && commit.parent_count() <= 1 {
-                if hotspot_commits_scanned < hotspot_limit {
-                    hotspot_commits_scanned += 1;
-                    let commit_tree = commit.tree()?;
-                    let parent_tree = if commit.parent_count() == 1 {
-                        Some(commit.parent(0)?.tree()?)
-                    } else {
-                        None
-                    };
-                    let mut opts = DiffOptions::new();
-                    opts.context_lines(0);
-                    let diff = self.repo.diff_tree_to_tree(
-                        parent_tree.as_ref(),
-                        Some(&commit_tree),
-                        Some(&mut opts),
-                    )?;
-                    let mut touched_in_commit: HashSet<String> = HashSet::new();
-                    let mut commit_file_lines: HashMap<String, (usize, usize)> = HashMap::new();
-                    diff.foreach(
-                        &mut |delta, _progress| {
-                            if let Some(p) =
-                                delta.new_file().path().or_else(|| delta.old_file().path())
-                            {
-                                let path_str = p.to_string_lossy().replace('\\', "/");
-                                touched_in_commit.insert(path_str);
-                            }
-                            true
-                        },
-                        None,
-                        None,
-                        Some(&mut |delta, _hunk, line| {
-                            let origin = line.origin();
-                            if (origin == '+' || origin == '-')
-                                && let Some(p) =
-                                    delta.new_file().path().or_else(|| delta.old_file().path())
-                            {
-                                let path_str = p.to_string_lossy().replace('\\', "/");
-                                let entry = commit_file_lines.entry(path_str).or_default();
-                                if origin == '+' {
-                                    entry.0 += 1;
-                                } else {
-                                    entry.1 += 1;
-                                }
-                            }
-                            true
-                        }),
-                    )?;
-                    for path_str in touched_in_commit {
-                        let (file_add, file_del) =
-                            commit_file_lines.remove(&path_str).unwrap_or((0, 0));
-                        let h = hotspots_map.entry(path_str.clone()).or_insert_with(|| {
-                            InsightsHotspotFile {
-                                path: path_str,
-                                touches: 0,
-                                additions: 0,
-                                deletions: 0,
-                                last_timestamp: ts,
-                            }
-                        });
-                        h.touches += 1;
-                        h.additions += file_add;
-                        h.deletions += file_del;
-                        if ts > h.last_timestamp {
-                            h.last_timestamp = ts;
-                        }
-                    }
+                if hotspot_candidates.len() < hotspot_limit {
+                    hotspot_candidates.push((oid, ts));
                 } else {
                     hotspot_truncated = true;
                 }
@@ -2137,22 +2134,13 @@ impl GitReader {
         let contributors_total_commits = contributors.iter().map(|c| c.commits).sum();
         contributors.truncate(12);
 
-        let mut hotspots: Vec<InsightsHotspotFile> = hotspots_map.into_values().collect();
-        hotspots.sort_by(|a, b| {
-            b.touches
-                .cmp(&a.touches)
-                .then_with(|| (b.additions + b.deletions).cmp(&(a.additions + a.deletions)))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        hotspots.truncate(15);
-
         let window_days = match range {
             InsightsRange::Days90 => 90,
             InsightsRange::Days365 => 365,
             InsightsRange::All => earliest_days_ago.saturating_add(1).max(1),
         };
 
-        Ok(RepoInsightsData {
+        let data = RepoInsightsData {
             head_oid,
             branch_name,
             range,
@@ -2169,11 +2157,162 @@ impl GitReader {
             weekly_trend,
             contributors,
             contributors_total_commits,
-            hotspots,
-            hotspot_commits_scanned,
+            hotspots: Vec::new(),
+            hotspot_commits_scanned: 0,
             hotspot_truncated,
-        })
+        };
+        Ok((data, hotspot_candidates))
     }
+}
+
+/// 使用单仓库实例扫描一批提交的热点文件与增删行数。
+/// 通过 `DiffOptions::max_size` + `Patch::from_diff` + `Patch::line_stats()` 在 C 层完成行统计，
+/// 避免 Rust 侧每行回调与路径重复分配。
+fn scan_hotspot_commits_batch(
+    repo: &Repository,
+    commits: &[(Oid, i64)],
+) -> Result<HashMap<String, InsightsHotspotFile>> {
+    let mut hotspots_map: HashMap<String, InsightsHotspotFile> = HashMap::new();
+    let mut touched_in_commit: HashSet<String> = HashSet::new();
+
+    for &(oid, ts) in commits {
+        let commit = repo.find_commit(oid)?;
+        let commit_tree = commit.tree()?;
+        let parent_tree = if commit.parent_count() == 1 {
+            Some(commit.parent(0)?.tree()?)
+        } else {
+            None
+        };
+        let mut opts = DiffOptions::new();
+        opts.context_lines(0)
+            .disable_pathspec_match(true)
+            .max_size(MAX_INSIGHTS_HOTSPOT_BLOB_BYTES);
+        let diff = repo.diff_tree_to_tree(
+            parent_tree.as_ref(),
+            Some(&commit_tree),
+            Some(&mut opts),
+        )?;
+
+        touched_in_commit.clear();
+        for (idx, delta) in diff.deltas().enumerate() {
+            let Some(p) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
+                continue;
+            };
+            let path_str = p.to_string_lossy().replace('\\', "/");
+
+            let (file_add, file_del) = if delta.flags().is_binary() {
+                (0, 0)
+            } else if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, idx) {
+                if patch.delta().flags().is_binary() {
+                    (0, 0)
+                } else {
+                    patch
+                        .line_stats()
+                        .map(|(_, add, del)| (add, del))
+                        .unwrap_or((0, 0))
+                }
+            } else {
+                (0, 0)
+            };
+
+            let is_new_touch = touched_in_commit.insert(path_str.clone());
+            let h = hotspots_map
+                .entry(path_str.clone())
+                .or_insert_with(|| InsightsHotspotFile {
+                    path: path_str,
+                    touches: 0,
+                    additions: 0,
+                    deletions: 0,
+                    last_timestamp: ts,
+                });
+            if is_new_touch {
+                h.touches += 1;
+            }
+            h.additions += file_add;
+            h.deletions += file_del;
+            if ts > h.last_timestamp {
+                h.last_timestamp = ts;
+            }
+        }
+    }
+
+    Ok(hotspots_map)
+}
+
+fn merge_hotspots_maps(
+    target: &mut HashMap<String, InsightsHotspotFile>,
+    incoming: HashMap<String, InsightsHotspotFile>,
+) {
+    for (path, item) in incoming {
+        match target.get_mut(&path) {
+            Some(existing) => {
+                existing.touches += item.touches;
+                existing.additions += item.additions;
+                existing.deletions += item.deletions;
+                if item.last_timestamp > existing.last_timestamp {
+                    existing.last_timestamp = item.last_timestamp;
+                }
+            }
+            None => {
+                target.insert(path, item);
+            }
+        }
+    }
+}
+
+fn compute_insights_hotspots_from_git_dir(
+    git_dir: &Path,
+    commits: &[(Oid, i64)],
+) -> Result<Vec<InsightsHotspotFile>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let worker_count = if commits.len() < INSIGHTS_HOTSPOT_PARALLEL_THRESHOLD {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, MAX_INSIGHTS_HOTSPOT_WORKERS)
+            .min(commits.len().div_ceil(8))
+            .max(1)
+    };
+
+    let merged: HashMap<String, InsightsHotspotFile> = if worker_count <= 1 {
+        let repo = Repository::open(git_dir)?;
+        scan_hotspot_commits_batch(&repo, commits)?
+    } else {
+        let chunk_size = commits.len().div_ceil(worker_count);
+        let mut combined = HashMap::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in commits.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<HashMap<String, InsightsHotspotFile>> {
+                    let worker_repo = Repository::open(git_dir)?;
+                    scan_hotspot_commits_batch(&worker_repo, chunk)
+                }));
+            }
+            for handle in handles {
+                let partial = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("热点文件并行统计线程异常退出"))??;
+                merge_hotspots_maps(&mut combined, partial);
+            }
+            Ok(())
+        })?;
+        combined
+    };
+
+    let mut hotspots: Vec<InsightsHotspotFile> = merged.into_values().collect();
+    hotspots.sort_by(|a, b| {
+        b.touches
+            .cmp(&a.touches)
+            .then_with(|| (b.additions + b.deletions).cmp(&(a.additions + a.deletions)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    hotspots.truncate(15);
+    Ok(hotspots)
 }
 
 #[cfg(test)]
@@ -3619,5 +3758,83 @@ mod tests {
         assert_eq!(compute_insights_active_rate_pct(0, 0), 0);
         assert_eq!(compute_insights_active_rate_pct(45, 90), 50);
         assert_eq!(compute_insights_active_rate_pct(3, 2), 100);
+    }
+
+    #[test]
+    fn test_load_repo_insights_two_stage_parallel_matches_full_and_skips_huge_blob_lines() {
+        let dir = make_temp_dir("repo_insights_two_stage_parallel");
+        let repo = Repository::init(&dir).unwrap();
+
+        let mut prev: Option<git2::Commit<'_>> = None;
+        // 超过并行阈值（>= 16）以覆盖多线程分片合并路径
+        for i in 0..18 {
+            let content = format!("line {i}\ncommon\n");
+            let commit = insights_commit_on_ref(
+                &repo,
+                &dir,
+                Some("HEAD"),
+                "hot.rs",
+                content.as_bytes(),
+                &format!("touch hot {i}"),
+                "Alice",
+                "alice@example.com",
+                prev.as_ref(),
+                insights_local_ts_days_ago(20 - i),
+            );
+            prev = Some(commit);
+        }
+        // 写入一个 > 512 KB 的大文本文件：应计入 touches = 1，但跳过逐行 diff（additions/deletions 均为 0）
+        let huge_payload = vec![b'a'; (MAX_INSIGHTS_HOTSPOT_BLOB_BYTES as usize) + 4096];
+        let last_commit = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "bundle.min.js",
+            &huge_payload,
+            "add huge bundle",
+            "Alice",
+            "alice@example.com",
+            prev.as_ref(),
+            insights_local_ts_days_ago(1),
+        );
+        drop(last_commit);
+        drop(prev);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let (base, candidates) = reader
+            .load_repo_insights_base(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(base.total_commits, 19);
+        assert!(base.hotspots.is_empty());
+        assert_eq!(candidates.len(), 19);
+
+        let hotspots = GitReader::compute_insights_hotspots(&dir, &candidates).unwrap();
+        let full = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hotspots.len(), full.hotspots.len());
+        assert_eq!(hotspots[0].path, "hot.rs");
+        assert_eq!(hotspots[0].touches, 18);
+        assert_eq!(hotspots[0].additions, full.hotspots[0].additions);
+        assert_eq!(hotspots[0].deletions, full.hotspots[0].deletions);
+
+        let huge_entry = hotspots
+            .iter()
+            .find(|h| h.path == "bundle.min.js")
+            .expect("大文件仍应计入热点触达次数");
+        assert_eq!(huge_entry.touches, 1);
+        assert_eq!(huge_entry.additions, 0);
+        assert_eq!(huge_entry.deletions, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

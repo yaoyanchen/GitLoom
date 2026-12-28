@@ -1165,6 +1165,7 @@ pub(super) const STRINGS: Strings = Strings {
     insights_hotspots_hint_fmt: "按变更频次（统计最近 {0} 条非合并提交）",
     insights_hotspots_truncated_hint_fmt: "按变更频次（已采样最近 {0} 条非合并提交）",
     insights_hotspots_empty: "当前筛选条件下暂无热点文件数据",
+    insights_hotspots_loading: "正在后台并行分析热点文件...",
     insights_hotspots_touches_fmt: "{0} 次",
     insights_months: [
         "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
