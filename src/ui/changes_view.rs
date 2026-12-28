@@ -472,7 +472,7 @@ fn render_tree_section(
                                             .w_full()
                                             .h(px(22.0))
                                             .pl(indent)
-                                            .pr(px(4.0))
+                                            .pr(px(16.0))
                                             .gap(px(4.0))
                                             .rounded(px(4.0))
                                             .items_center()
@@ -559,32 +559,39 @@ fn render_tree_section(
                                                     .child(format!("{count}")),
                                             )
                                             .child(
-                                                Button::new((section_id, 100_000 + idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(if staged { "-" } else { "+" })
-                                                    .on_click(move |_, _, cx| {
+                                                div()
+                                                    .flex_none()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
-                                                        if staged {
-                                                            let lbl = fmt1(s().changes_unstage_file_fmt, &rp_btn);
-                                                            repo_btn.update(cx, |r, cx| {
-                                                                r.run_unstage_paths(
-                                                                    paths_btn.clone(),
-                                                                    lbl,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        } else {
-                                                            let lbl = fmt1(s().changes_stage_file_fmt, &rp_btn);
-                                                            repo_btn.update(cx, |r, cx| {
-                                                                r.run_stage_paths(
-                                                                    paths_btn.clone(),
-                                                                    lbl,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }),
+                                                    })
+                                                    .child(
+                                                        Button::new((section_id, 100_000 + idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if staged { "-" } else { "+" })
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if staged {
+                                                                    let lbl = fmt1(s().changes_unstage_file_fmt, &rp_btn);
+                                                                    repo_btn.update(cx, |r, cx| {
+                                                                        r.run_unstage_paths(
+                                                                            paths_btn.clone(),
+                                                                            lbl,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                } else {
+                                                                    let lbl = fmt1(s().changes_stage_file_fmt, &rp_btn);
+                                                                    repo_btn.update(cx, |r, cx| {
+                                                                        r.run_stage_paths(
+                                                                            paths_btn.clone(),
+                                                                            lbl,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
+                                                    ),
                                             )
                                             .into_any_element()
                                     }
@@ -628,7 +635,7 @@ fn render_tree_section(
                                             .w_full()
                                             .h(px(22.0))
                                             .pl(indent)
-                                            .pr(px(4.0))
+                                            .pr(px(16.0))
                                             .gap(px(4.0))
                                             .rounded(px(4.0))
                                             .items_center()
@@ -813,49 +820,58 @@ fn render_tree_section(
                                                     )
                                                 },
                                             )
-                                            .when(!staged, |row| {
-                                                row.child(
-                                                    Button::new((section_id, 200_000 + idx))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("↺")
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                            overlay_dis.update(cx, |o, cx| {
-                                                                o.open_confirm(
-                                                                    ConfirmModalKind::DiscardFile {
-                                                                        path: path_dis.clone(),
-                                                                        is_untracked,
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                )
-                                            })
                                             .child(
-                                                Button::new((section_id, 300_000 + idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(if staged { "-" } else { "+" })
-                                                    .on_click(move |_, _, cx| {
+                                                h_flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
-                                                        if staged {
-                                                            repo_btn.update(cx, |r, cx| {
-                                                                r.run_unstage_file(
-                                                                    path_btn.clone(),
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        } else {
-                                                            repo_btn.update(cx, |r, cx| {
-                                                                r.run_stage_file(
-                                                                    path_btn.clone(),
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }),
+                                                    })
+                                                    .when(!staged, |actions| {
+                                                        actions.child(
+                                                            Button::new((section_id, 200_000 + idx))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("↺")
+                                                                .on_click(move |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    overlay_dis.update(cx, |o, cx| {
+                                                                        o.open_confirm(
+                                                                            ConfirmModalKind::DiscardFile {
+                                                                                path: path_dis.clone(),
+                                                                                is_untracked,
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new((section_id, 300_000 + idx))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if staged { "-" } else { "+" })
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if staged {
+                                                                    repo_btn.update(cx, |r, cx| {
+                                                                        r.run_unstage_file(
+                                                                            path_btn.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                } else {
+                                                                    repo_btn.update(cx, |r, cx| {
+                                                                        r.run_stage_file(
+                                                                            path_btn.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
+                                                    ),
                                             )
                                             .into_any_element()
                                     }
