@@ -670,7 +670,35 @@ pub fn render_sidebar(
                         })
                         .child(Icon::new(IconName::Undo2).size(px(13.5)))
                         .child("Reflog"),
-                ),
+                )
+                .child({
+                    let repo_insights = repo.clone();
+                    h_flex()
+                        .id("nav-insights")
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(13.0))
+                        .cursor_pointer()
+                        .when(active_view == MainViewMode::Insights, |el| {
+                            el.bg(active_nav_bg)
+                                .text_color(active_nav_fg)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(active_view != MainViewMode::Insights, |el| {
+                            el.text_color(theme.sidebar_foreground)
+                                .hover(|h| h.bg(theme.secondary))
+                        })
+                        .on_click(move |_, _, cx| {
+                            repo_insights.update(cx, |r, cx| {
+                                r.set_active_view(MainViewMode::Insights, cx);
+                            });
+                        })
+                        .child(Icon::new(IconName::ChartNoAxesColumn).size(px(13.5)))
+                        .child(crate::i18n::s().sidebar_insights)
+                }),
         )
         .child({
             // 分支过滤输入框（带一键清空按钮）

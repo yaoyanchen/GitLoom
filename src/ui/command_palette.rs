@@ -41,6 +41,7 @@ pub enum PaletteAction {
     ViewChanges,
     ViewStash,
     ViewReflog,
+    ViewInsights,
     ToggleDiffMode,
     ToggleDiffWrap,
     ToggleIgnoreWhitespace,
@@ -82,6 +83,7 @@ impl PaletteAction {
             Self::ViewChanges => "view_changes".to_string(),
             Self::ViewStash => "view_stash".to_string(),
             Self::ViewReflog => "view_reflog".to_string(),
+            Self::ViewInsights => "view_insights".to_string(),
             Self::ToggleDiffMode => "toggle_diff_mode".to_string(),
             Self::ToggleDiffWrap => "toggle_diff_wrap".to_string(),
             Self::ToggleIgnoreWhitespace => "toggle_ignore_whitespace".to_string(),
@@ -284,6 +286,16 @@ pub fn build_palette_items(app_state: &Entity<AppState>, cx: &App) -> Vec<Palett
                 keywords: "reflog 救援 恢复 误操作".to_string(),
                 shortcut: None,
                 action: PaletteAction::ViewReflog,
+            },
+            PaletteItem {
+                title: s().palette_view_insights.to_string(),
+                category: s().palette_cat_view,
+                keywords: format!(
+                    "insights heatmap stats 统计 热力图 贡献者 热点 {}",
+                    s().palette_view_insights_desc
+                ),
+                shortcut: None,
+                action: PaletteAction::ViewInsights,
             },
             PaletteItem {
                 title: s().palette_toggle_diff_mode.to_string(),
@@ -660,6 +672,11 @@ pub fn execute_palette_action(
         PaletteAction::ViewReflog => {
             if let Some(repo) = active_repo {
                 repo.update(cx, |r, cx| r.set_active_view(MainViewMode::Reflog, cx));
+            }
+        }
+        PaletteAction::ViewInsights => {
+            if let Some(repo) = active_repo {
+                repo.update(cx, |r, cx| r.set_active_view(MainViewMode::Insights, cx));
             }
         }
         PaletteAction::ToggleDiffMode => {

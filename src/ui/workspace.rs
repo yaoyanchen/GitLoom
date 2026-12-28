@@ -38,6 +38,7 @@ use crate::ui::context_menu::{
 use crate::ui::diff_view::render_diff_view;
 use crate::ui::fetch_dialog::{FetchDialogState, render_fetch_dialog_overlay};
 use crate::ui::file_inspector::render_file_inspector_view;
+use crate::ui::insights_view::render_insights_view;
 use crate::ui::merge_editor::{open_merge_conflict_editor, render_merge_editor_overlay};
 use crate::ui::pull_dialog::{PullDialogState, render_pull_dialog_overlay};
 use crate::ui::push_dialog::{PushDialogState, render_push_dialog_overlay};
@@ -765,6 +766,26 @@ impl Render for WorkspaceView {
             self.commit_body_input.update(cx, |ed, cx| {
                 ed.set_value(draft_body, window, cx);
             });
+        }
+
+        // 代码侧修改搜索筛选（如仓库统计跳转）后，同步到所有相关搜索输入框
+        if let Some(repo) = &active_repo {
+            let pending_filters = repo.read(cx).pending_sync_search_filters.clone();
+            if let Some(vals) = pending_filters {
+                repo.update(cx, |r, _| r.pending_sync_search_filters = None);
+                for (input, value) in [
+                    (&self.search_input, vals.query),
+                    (&self.search_author_input, vals.author),
+                    (&self.search_path_input, vals.path),
+                    (&self.search_code_input, vals.code),
+                ] {
+                    input.update(cx, |inp, cx| {
+                        if inp.value() != value {
+                            inp.set_value(value, window, cx);
+                        }
+                    });
+                }
+            }
         }
 
         // 提交成功后仅清空仍与本次提交快照一致的输入框，避免吞掉用户新输入的下一笔提交信息
@@ -1543,6 +1564,7 @@ impl Render for WorkspaceView {
                         },
                         MainViewMode::Stash
                         | MainViewMode::Reflog
+                        | MainViewMode::Insights
                         | MainViewMode::FileInspector
                         | MainViewMode::Compare => {}
                     }
@@ -1887,6 +1909,9 @@ impl Render for WorkspaceView {
                                     cx,
                                 )
                                 .into_any_element(),
+                                MainViewMode::Insights => {
+                                    render_insights_view(&repo, cx).into_any_element()
+                                }
                                 MainViewMode::FileInspector => render_file_inspector_view(
                                     &repo,
                                     &self.overlay,

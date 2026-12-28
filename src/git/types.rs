@@ -7,6 +7,7 @@ pub enum MainViewMode {
     Changes,
     Stash,
     Reflog,
+    Insights,
     FileInspector,
     Compare,
 }
@@ -416,6 +417,99 @@ pub struct ReflogEntryInfo {
     pub message: String,
     pub committer: String,
     pub timestamp: i64,
+}
+
+/// 仓库统计时间范围
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum InsightsRange {
+    Days90,
+    #[default]
+    Days365,
+    All,
+}
+
+/// 仓库统计分支范围
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum InsightsBranchScope {
+    #[default]
+    AllBranches,
+    CurrentBranch,
+}
+
+/// 热力图单日提交摘要（点击某天时展示并支持一键跳到该提交）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsDayCommit {
+    pub oid: String,
+    pub short_oid: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: i64,
+}
+
+/// 52/53 周热力图单个日期格
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsDayCell {
+    pub date: String,
+    pub month: u32,
+    pub day: u32,
+    /// 0 = 周日 .. 6 = 周六
+    pub weekday: u32,
+    pub days_ago: usize,
+    pub count: usize,
+    pub commits: Vec<InsightsDayCommit>,
+}
+
+/// 近 12 周提交趋势单个周柱
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsWeekPoint {
+    pub week_index: usize,
+    pub weeks_ago: usize,
+    pub start_label: String,
+    pub end_label: String,
+    pub count: usize,
+}
+
+/// 贡献者排行条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsContributor {
+    pub name: String,
+    pub email: String,
+    pub commits: usize,
+}
+
+/// 热点文件排行条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InsightsHotspotFile {
+    pub path: String,
+    pub touches: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub last_timestamp: i64,
+}
+
+/// 单仓库统计总览快照（按需异步计算并按分支引用签名 + 筛选键缓存）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoInsightsData {
+    pub head_oid: String,
+    pub branch_name: String,
+    pub range: InsightsRange,
+    pub branch_scope: InsightsBranchScope,
+    pub author_filter: Option<String>,
+    pub total_commits: usize,
+    pub active_days: usize,
+    pub window_days: usize,
+    pub current_streak: usize,
+    pub longest_streak: usize,
+    pub avg_weekly_12w: f64,
+    pub velocity_delta_pct: Option<i32>,
+    pub heatmap_days: Vec<InsightsDayCell>,
+    pub weekly_trend: Vec<InsightsWeekPoint>,
+    pub contributors: Vec<InsightsContributor>,
+    /// 时间范围内全部贡献者提交总数（不受榜单截断影响，供占比分母使用）
+    pub contributors_total_commits: usize,
+    pub hotspots: Vec<InsightsHotspotFile>,
+    pub hotspot_commits_scanned: usize,
+    pub hotspot_truncated: bool,
 }
 
 /// 提交时间范围快捷过滤

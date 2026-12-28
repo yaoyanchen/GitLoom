@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod diff_view;
 pub mod fetch_dialog;
 pub mod file_inspector;
+pub mod insights_view;
 pub mod merge_editor;
 pub mod pull_dialog;
 pub mod push_dialog;

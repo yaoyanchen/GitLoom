@@ -1298,6 +1298,57 @@ pub struct Strings {
     pub repo_stash_checkout_err_stash_kept_fmt: &'static str,
     pub repo_stash_checkout_err_restored_fmt: &'static str,
     pub repo_stash_checkout_err_stash0_kept_fmt: &'static str,
+    // 仓库统计 (Insights)
+    pub sidebar_insights: &'static str,
+    pub palette_view_insights: &'static str,
+    pub palette_view_insights_desc: &'static str,
+    pub repo_err_load_insights_fmt: &'static str,
+    pub insights_title_fmt: &'static str,
+    pub insights_loading: &'static str,
+    pub insights_empty: &'static str,
+    pub insights_retry: &'static str,
+    pub insights_range_90d: &'static str,
+    pub insights_range_1y: &'static str,
+    pub insights_range_all: &'static str,
+    pub insights_scope_all: &'static str,
+    pub insights_scope_current_fmt: &'static str,
+    pub insights_author_chip_fmt: &'static str,
+    pub insights_kpi_commits: &'static str,
+    pub insights_kpi_commits_sub_fmt: &'static str,
+    pub insights_kpi_commits_all_sub: &'static str,
+    pub insights_kpi_streak: &'static str,
+    pub insights_kpi_days_unit: &'static str,
+    pub insights_kpi_longest_streak_fmt: &'static str,
+    pub insights_kpi_active_days: &'static str,
+    pub insights_kpi_active_rate_fmt: &'static str,
+    pub insights_kpi_velocity: &'static str,
+    pub insights_kpi_velocity_sub: &'static str,
+    pub insights_heatmap_title: &'static str,
+    pub insights_heatmap_hint: &'static str,
+    pub insights_heatmap_less: &'static str,
+    pub insights_heatmap_more: &'static str,
+    pub insights_heatmap_footer_tip: &'static str,
+    pub insights_day_header_fmt: &'static str,
+    pub insights_day_empty: &'static str,
+    pub insights_day_more_fmt: &'static str,
+    pub insights_collapse: &'static str,
+    pub insights_trend_title: &'static str,
+    pub insights_trend_hint: &'static str,
+    pub insights_trend_summary_fmt: &'static str,
+    pub insights_trend_week_selected_fmt: &'static str,
+    pub insights_trend_this_week: &'static str,
+    pub insights_trend_weeks_ago_fmt: &'static str,
+    pub insights_contributors_title: &'static str,
+    pub insights_contributors_hint: &'static str,
+    pub insights_contributors_empty: &'static str,
+    pub insights_filter_in_commits: &'static str,
+    pub insights_hotspots_title: &'static str,
+    pub insights_hotspots_hint_fmt: &'static str,
+    pub insights_hotspots_truncated_hint_fmt: &'static str,
+    pub insights_hotspots_empty: &'static str,
+    pub insights_hotspots_touches_fmt: &'static str,
+    pub insights_months: [&'static str; 12],
+    pub insights_weekdays: [&'static str; 7],
 }
 
 #[cfg(test)]
@@ -1344,6 +1395,39 @@ mod tests {
         );
         // 未知占位符与重复位置占位符保持预期行为
         assert_eq!(fmt1("{0}^ (含 {0}) {x}", "abc1234"), "abc1234^ (含 abc1234) {x}");
+    }
+
+    #[test]
+    fn insights_format_templates_render_all_placeholders_by_language() {
+        for lang in Language::ALL {
+            let t = lang.strings();
+            let outputs = [
+                fmt1(t.repo_err_load_insights_fmt, "err"),
+                fmt1(t.insights_title_fmt, "repo"),
+                fmt1(t.insights_scope_current_fmt, "main"),
+                fmt1(t.insights_author_chip_fmt, "Alice"),
+                fmt1(t.insights_kpi_commits_sub_fmt, 90),
+                fmt1(t.insights_kpi_longest_streak_fmt, 5),
+                fmt1(t.insights_kpi_active_rate_fmt, 50),
+                fmt3(t.insights_day_header_fmt, "2026-12-28", "Mon", 3),
+                fmt1(t.insights_day_more_fmt, 2),
+                fmt2(t.insights_trend_summary_fmt, 10, "3.0"),
+                fmt3(t.insights_trend_week_selected_fmt, "01-01", "01-07", 4),
+                fmt1(t.insights_trend_weeks_ago_fmt, 1),
+                fmt1(t.insights_hotspots_hint_fmt, 12),
+                fmt1(t.insights_hotspots_truncated_hint_fmt, 800),
+                fmt1(t.insights_hotspots_touches_fmt, 3),
+            ];
+            for out in outputs {
+                assert!(
+                    !out.contains('{') && !out.contains('}'),
+                    "{:?} 模板存在未替换占位符：{out}",
+                    lang.code()
+                );
+            }
+            assert!(!t.insights_months.iter().any(|m| m.is_empty()));
+            assert!(!t.insights_weekdays.iter().any(|w| w.is_empty()));
+        }
     }
 
     #[test]

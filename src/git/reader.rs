@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate};
 use git2::{
     BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, Sort, Status,
     StatusOptions, SubmoduleIgnore, SubmoduleStatus, TreeWalkMode, TreeWalkResult,
@@ -12,11 +13,12 @@ use crate::git::merge::{
     parse_conflict_segments,
 };
 use crate::git::types::{
-    BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget, DiffFile,
-    DiffHunk, DiffLine, DiffLoadOptions, FileChangeKind, FileHistoryEntry, FilePreviewContent,
-    ImageDiffData, ImageSide, RefBadge, ReflogEntryInfo, RepoOperationState, StashEntry,
-    SubmoduleInfo, SubmoduleStatusKind, TagInfo, TreeDirEntry, TreeEntryItem, WorkingTreeFile,
-    WorkingTreeStatus, is_image_path,
+    BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget, DiffFile, DiffHunk,
+    DiffLine, DiffLoadOptions, FileChangeKind, FileHistoryEntry, FilePreviewContent, ImageDiffData,
+    ImageSide, InsightsBranchScope, InsightsContributor, InsightsDayCell, InsightsDayCommit,
+    InsightsHotspotFile, InsightsRange, InsightsWeekPoint, RefBadge, ReflogEntryInfo,
+    RepoInsightsData, RepoOperationState, StashEntry, SubmoduleInfo, SubmoduleStatusKind, TagInfo,
+    TreeDirEntry, TreeEntryItem, WorkingTreeFile, WorkingTreeStatus, is_image_path,
 };
 
 /// 提交/对比文件数超过该阈值时启用按需加载 Hunk（仅用于支持按需加载调度的入口）
@@ -1813,6 +1815,367 @@ fn count_text_lines(bytes: &[u8]) -> usize {
     }
 }
 
+/// 热点文件与增删行数统计最多采样的非合并提交数（保障超大仓库也能在后台快速返回）
+const MAX_INSIGHTS_HOTSPOT_COMMITS: usize = 800;
+
+/// 根据按时间升序排列的每日提交次数（末尾元素为今天），计算当前连续提交天数与最长连续天数。
+/// 若今天尚未提交但昨天有提交，当前连续天数从昨天起算，避免清晨尚未提交时归零。
+pub(crate) fn compute_streaks_from_daily_counts(daily_counts: &[usize]) -> (usize, usize) {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for &c in daily_counts {
+        if c > 0 {
+            run += 1;
+            if run > longest {
+                longest = run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+
+    let mut current = 0usize;
+    if let Some(&last) = daily_counts.last() {
+        let mut idx = daily_counts.len();
+        if last == 0 && daily_counts.len() >= 2 && daily_counts[daily_counts.len() - 2] > 0 {
+            idx = daily_counts.len() - 1;
+        }
+        while idx > 0 {
+            idx -= 1;
+            if daily_counts[idx] > 0 {
+                current += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (current, longest)
+}
+
+/// 计算活跃天数占比（百分比整数）
+pub(crate) fn compute_insights_active_rate_pct(active_days: usize, window_days: usize) -> usize {
+    if window_days > 0 {
+        (((active_days as f64 / window_days as f64) * 100.0).round() as usize).min(100)
+    } else {
+        0
+    }
+}
+
+/// 计算近 12 周周均提交数与近 4 周较前 4 周的环比百分比
+pub(crate) fn compute_12w_velocity(week_counts: &[usize]) -> (f64, Option<i32>) {
+    if week_counts.is_empty() {
+        return (0.0, None);
+    }
+    let sum: usize = week_counts.iter().sum();
+    let avg = sum as f64 / week_counts.len() as f64;
+    if week_counts.len() < 8 {
+        return (avg, None);
+    }
+    let n = week_counts.len();
+    let last4: usize = week_counts[n - 4..n].iter().sum();
+    let prev4: usize = week_counts[n - 8..n - 4].iter().sum();
+    let delta = if prev4 == 0 {
+        if last4 == 0 { Some(0) } else { Some(100) }
+    } else {
+        Some((((last4 as f64 - prev4 as f64) / prev4 as f64) * 100.0).round() as i32)
+    };
+    (avg, delta)
+}
+
+impl GitReader {
+    /// 按需计算单仓库 52/53 周热力图、连续提交天数、近 12 周趋势、贡献者与热点文件排行
+    pub fn load_repo_insights(
+        &self,
+        range: InsightsRange,
+        branch_scope: InsightsBranchScope,
+        author_filter: Option<&str>,
+    ) -> Result<RepoInsightsData> {
+        self.load_repo_insights_with_hotspot_limit(
+            range,
+            branch_scope,
+            author_filter,
+            MAX_INSIGHTS_HOTSPOT_COMMITS,
+        )
+    }
+
+    fn load_repo_insights_with_hotspot_limit(
+        &self,
+        range: InsightsRange,
+        branch_scope: InsightsBranchScope,
+        author_filter: Option<&str>,
+        hotspot_limit: usize,
+    ) -> Result<RepoInsightsData> {
+        let head_oid = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|h| h.target())
+            .map(|o| o.to_string())
+            .unwrap_or_default();
+        let branch_name = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|h| h.shorthand().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let today = Local::now().date_naive();
+        let end_dow = today.weekday().num_days_from_sunday() as usize;
+        let grid_days = 52 * 7 + end_dow + 1;
+        let grid_start = today - ChronoDuration::days((grid_days - 1) as i64);
+
+        let mut heatmap_days: Vec<InsightsDayCell> = (0..grid_days)
+            .map(|i| {
+                let d = grid_start + ChronoDuration::days(i as i64);
+                InsightsDayCell {
+                    date: d.format("%Y-%m-%d").to_string(),
+                    month: d.month(),
+                    day: d.day(),
+                    weekday: d.weekday().num_days_from_sunday(),
+                    days_ago: grid_days - 1 - i,
+                    count: 0,
+                    commits: Vec::new(),
+                }
+            })
+            .collect();
+
+        let range_cutoff_days: Option<usize> = match range {
+            InsightsRange::Days90 => Some(90),
+            InsightsRange::Days365 => Some(365),
+            InsightsRange::All => None,
+        };
+
+        let mut revwalk = self.repo.revwalk()?;
+        revwalk.set_sorting(Sort::TIME)?;
+        match branch_scope {
+            InsightsBranchScope::AllBranches => {
+                let _ = revwalk.push_glob("refs/heads/*");
+                let _ = revwalk.push_glob("refs/remotes/*");
+                let _ = revwalk.push_head();
+            }
+            InsightsBranchScope::CurrentBranch => {
+                let _ = revwalk.push_head();
+            }
+        }
+
+        let mut total_commits = 0usize;
+        let mut active_dates: HashSet<NaiveDate> = HashSet::new();
+        let mut earliest_days_ago = 0usize;
+        let mut contributors_map: HashMap<String, InsightsContributor> = HashMap::new();
+        let mut hotspots_map: HashMap<String, InsightsHotspotFile> = HashMap::new();
+        let mut hotspot_commits_scanned = 0usize;
+        let mut hotspot_truncated = false;
+        let author_filter_lower = author_filter.map(|f| f.trim().to_lowercase());
+
+        for oid_res in revwalk {
+            let oid = oid_res?;
+            let commit = self.repo.find_commit(oid)?;
+            let ts = commit.time().seconds();
+            let commit_date = DateTime::from_timestamp(ts, 0)
+                .map(|dt| dt.with_timezone(&Local).date_naive())
+                .unwrap_or(today);
+            let days_ago_signed = (today - commit_date).num_days();
+            let in_grid = days_ago_signed >= 0 && (days_ago_signed as usize) < grid_days;
+            let in_range = match range_cutoff_days {
+                Some(limit) => days_ago_signed >= 0 && (days_ago_signed as usize) < limit,
+                None => true,
+            };
+
+            if !in_grid && !in_range {
+                if range_cutoff_days.is_some() && days_ago_signed > (grid_days as i64 + 14) {
+                    break;
+                }
+                continue;
+            }
+
+            let author_sig = commit.author();
+            let author_name = author_sig.name().unwrap_or("Unknown").to_string();
+            let author_email = author_sig.email().unwrap_or("").to_string();
+            let author_key = author_name.to_lowercase();
+            let author_matches =
+                author_filter_lower.as_deref().is_none_or(|f| author_key == f);
+
+            if in_range {
+                let entry = contributors_map
+                    .entry(author_key)
+                    .or_insert_with(|| InsightsContributor {
+                        name: author_name.clone(),
+                        email: author_email.clone(),
+                        commits: 0,
+                    });
+                entry.commits += 1;
+            }
+
+            if author_matches {
+                if in_range {
+                    total_commits += 1;
+                    if days_ago_signed >= 0 {
+                        active_dates.insert(commit_date);
+                        earliest_days_ago = earliest_days_ago.max(days_ago_signed as usize);
+                    }
+                }
+                if in_grid {
+                    let idx = grid_days - 1 - (days_ago_signed as usize);
+                    let cell = &mut heatmap_days[idx];
+                    cell.count += 1;
+                    if cell.commits.len() < 20 {
+                        let oid_str = oid.to_string();
+                        let short_oid: String = oid_str.chars().take(7).collect();
+                        let summary = commit.summary().unwrap_or("").to_string();
+                        cell.commits.push(InsightsDayCommit {
+                            oid: oid_str,
+                            short_oid,
+                            summary,
+                            author: author_name.clone(),
+                            timestamp: ts,
+                        });
+                    }
+                }
+            }
+
+            // 热点文件采样预算只消耗在当前作者筛选命中的非合并提交上，避免他人提交挤占名额
+            if in_range && author_matches && commit.parent_count() <= 1 {
+                if hotspot_commits_scanned < hotspot_limit {
+                    hotspot_commits_scanned += 1;
+                    let commit_tree = commit.tree()?;
+                    let parent_tree = if commit.parent_count() == 1 {
+                        Some(commit.parent(0)?.tree()?)
+                    } else {
+                        None
+                    };
+                    let mut opts = DiffOptions::new();
+                    opts.context_lines(0);
+                    let diff = self.repo.diff_tree_to_tree(
+                        parent_tree.as_ref(),
+                        Some(&commit_tree),
+                        Some(&mut opts),
+                    )?;
+                    let mut touched_in_commit: HashSet<String> = HashSet::new();
+                    let mut commit_file_lines: HashMap<String, (usize, usize)> = HashMap::new();
+                    diff.foreach(
+                        &mut |delta, _progress| {
+                            if let Some(p) =
+                                delta.new_file().path().or_else(|| delta.old_file().path())
+                            {
+                                let path_str = p.to_string_lossy().replace('\\', "/");
+                                touched_in_commit.insert(path_str);
+                            }
+                            true
+                        },
+                        None,
+                        None,
+                        Some(&mut |delta, _hunk, line| {
+                            let origin = line.origin();
+                            if (origin == '+' || origin == '-')
+                                && let Some(p) =
+                                    delta.new_file().path().or_else(|| delta.old_file().path())
+                            {
+                                let path_str = p.to_string_lossy().replace('\\', "/");
+                                let entry = commit_file_lines.entry(path_str).or_default();
+                                if origin == '+' {
+                                    entry.0 += 1;
+                                } else {
+                                    entry.1 += 1;
+                                }
+                            }
+                            true
+                        }),
+                    )?;
+                    for path_str in touched_in_commit {
+                        let (file_add, file_del) =
+                            commit_file_lines.remove(&path_str).unwrap_or((0, 0));
+                        let h = hotspots_map.entry(path_str.clone()).or_insert_with(|| {
+                            InsightsHotspotFile {
+                                path: path_str,
+                                touches: 0,
+                                additions: 0,
+                                deletions: 0,
+                                last_timestamp: ts,
+                            }
+                        });
+                        h.touches += 1;
+                        h.additions += file_add;
+                        h.deletions += file_del;
+                        if ts > h.last_timestamp {
+                            h.last_timestamp = ts;
+                        }
+                    }
+                } else {
+                    hotspot_truncated = true;
+                }
+            }
+        }
+
+        let daily_counts: Vec<usize> = heatmap_days.iter().map(|d| d.count).collect();
+        let (current_streak, longest_streak) = compute_streaks_from_daily_counts(&daily_counts);
+
+        let mut weekly_trend = Vec::with_capacity(12);
+        for w in (0..12usize).rev() {
+            let start_offset = w * 7;
+            let end_offset = start_offset + 6;
+            let mut sum = 0usize;
+            let start_d = today - ChronoDuration::days(end_offset as i64);
+            let end_d = today - ChronoDuration::days(start_offset as i64);
+            for cell in &heatmap_days {
+                if cell.days_ago >= start_offset && cell.days_ago <= end_offset {
+                    sum += cell.count;
+                }
+            }
+            weekly_trend.push(InsightsWeekPoint {
+                week_index: 11 - w,
+                weeks_ago: w,
+                start_label: start_d.format("%m-%d").to_string(),
+                end_label: end_d.format("%m-%d").to_string(),
+                count: sum,
+            });
+        }
+        let week_counts: Vec<usize> = weekly_trend.iter().map(|w| w.count).collect();
+        let (avg_weekly_12w, velocity_delta_pct) = compute_12w_velocity(&week_counts);
+
+        let mut contributors: Vec<InsightsContributor> = contributors_map.into_values().collect();
+        contributors.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.name.cmp(&b.name)));
+        let contributors_total_commits = contributors.iter().map(|c| c.commits).sum();
+        contributors.truncate(12);
+
+        let mut hotspots: Vec<InsightsHotspotFile> = hotspots_map.into_values().collect();
+        hotspots.sort_by(|a, b| {
+            b.touches
+                .cmp(&a.touches)
+                .then_with(|| (b.additions + b.deletions).cmp(&(a.additions + a.deletions)))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hotspots.truncate(15);
+
+        let window_days = match range {
+            InsightsRange::Days90 => 90,
+            InsightsRange::Days365 => 365,
+            InsightsRange::All => earliest_days_ago.saturating_add(1).max(1),
+        };
+
+        Ok(RepoInsightsData {
+            head_oid,
+            branch_name,
+            range,
+            branch_scope,
+            author_filter: author_filter.map(ToOwned::to_owned),
+            total_commits,
+            active_days: active_dates.len(),
+            window_days,
+            current_streak,
+            longest_streak,
+            avg_weekly_12w,
+            velocity_delta_pct,
+            heatmap_days,
+            weekly_trend,
+            contributors,
+            contributors_total_commits,
+            hotspots,
+            hotspot_commits_scanned,
+            hotspot_truncated,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,5 +2992,632 @@ mod tests {
         assert_eq!((bracket_cmp.additions, bracket_cmp.deletions), (3, 1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_insights_streaks_and_12w_velocity_helpers() {
+        // 今天有提交：连续 3 天；历史最长连续 4 天
+        let counts_today_active = [1, 1, 1, 1, 0, 2, 1, 3];
+        assert_eq!(
+            compute_streaks_from_daily_counts(&counts_today_active),
+            (3, 4)
+        );
+
+        // 今天未提交但昨天与前天连续：当前连续 2 天，历史最长 2 天
+        let counts_yesterday_active = [0, 1, 0, 2, 1, 0];
+        assert_eq!(
+            compute_streaks_from_daily_counts(&counts_yesterday_active),
+            (2, 2)
+        );
+
+        // 今天和昨天都为 0：当前连续断档为 0，历史最长 3 天
+        let counts_broken = [1, 2, 1, 0, 0];
+        assert_eq!(compute_streaks_from_daily_counts(&counts_broken), (0, 3));
+
+        // 近 12 周周均与最近 4 周对比前 4 周趋势（前 4 周共 8，最近 4 周共 12 => +50%）
+        let weekly = [0, 0, 0, 0, 2, 2, 2, 2, 3, 3, 3, 3];
+        let (avg, delta) = compute_12w_velocity(&weekly);
+        assert!((avg - (20.0 / 12.0)).abs() < 1e-6);
+        assert_eq!(delta, Some(50));
+
+        // 前 4 周为 0 且最近 4 周有提交 => +100%；双 0 => 0%；不足 8 周 => None
+        let weekly_zero_prev = [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1];
+        assert_eq!(compute_12w_velocity(&weekly_zero_prev).1, Some(100));
+        assert_eq!(compute_12w_velocity(&[0; 12]).1, Some(0));
+        assert_eq!(compute_12w_velocity(&[1, 2, 3]).1, None);
+    }
+
+    #[test]
+    fn test_load_repo_insights_heatmap_contributors_hotspots_and_author_filter() {
+        let dir = make_temp_dir("repo_insights");
+        let repo = Repository::init(&dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let day_secs = 86_400;
+
+        let commit_as = |file: &str,
+                         content: &str,
+                         msg: &str,
+                         author_name: &str,
+                         author_email: &str,
+                         parents: &[&git2::Commit],
+                         ts: i64|
+         -> Oid {
+            let full = dir.join(file);
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(&full, content).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new(file)).unwrap();
+            index.write().unwrap();
+            let tree_oid = index.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            let sig =
+                git2::Signature::new(author_name, author_email, &git2::Time::new(ts, 0)).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, parents)
+                .unwrap()
+        };
+
+        let c1_oid = commit_as(
+            "src/core.rs",
+            "fn a() {}\n",
+            "feat: init core",
+            "Alice",
+            "alice@example.com",
+            &[],
+            now - 2 * day_secs,
+        );
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        let c2_oid = commit_as(
+            "src/core.rs",
+            "fn a() {}\nfn b() {}\n",
+            "feat: extend core",
+            "Bob",
+            "bob@example.com",
+            &[&c1],
+            now - day_secs,
+        );
+        let c2 = repo.find_commit(c2_oid).unwrap();
+
+        let c3_oid = commit_as(
+            "src/core.rs",
+            "fn a() {}\nfn b() {}\nfn c() {}\n",
+            "fix: polish core",
+            "Alice",
+            "alice@example.com",
+            &[&c2],
+            now - 60,
+        );
+        let c3 = repo.find_commit(c3_oid).unwrap();
+
+        let _c4_oid = commit_as(
+            "README.md",
+            "# Demo\n",
+            "docs: add readme",
+            "Alice",
+            "alice@example.com",
+            &[&c3],
+            now - 30,
+        );
+
+        let reader = GitReader::open(&dir).unwrap();
+        let data = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::AllBranches,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(data.total_commits, 4);
+        assert_eq!(data.weekly_trend.len(), 12);
+        assert!(data.heatmap_days.len() >= 365);
+        assert!(data.current_streak >= 1);
+        assert_eq!(data.contributors.len(), 2);
+        assert_eq!(data.contributors[0].name, "Alice");
+        assert_eq!(data.contributors[0].commits, 3);
+        assert_eq!(data.contributors[1].name, "Bob");
+        assert_eq!(data.contributors[1].commits, 1);
+        assert_eq!(data.hotspots[0].path, "src/core.rs");
+        assert_eq!(data.hotspots[0].touches, 3);
+
+        // 按作者筛选 Bob：总提交为 1，但贡献者榜单仍保留全量用于切换
+        let filtered = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::AllBranches,
+                Some("Bob"),
+            )
+            .unwrap();
+        assert_eq!(filtered.total_commits, 1);
+        assert_eq!(filtered.contributors.len(), 2);
+        assert_eq!(filtered.hotspots.len(), 1);
+        assert_eq!(filtered.hotspots[0].path, "src/core.rs");
+        assert_eq!(filtered.hotspots[0].touches, 1);
+
+        drop(c1);
+        drop(c2);
+        drop(c3);
+        drop(repo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn insights_local_ts_days_ago(days_ago: i64) -> i64 {
+        let date = chrono::Local::now().date_naive() - chrono::Duration::days(days_ago);
+        <chrono::Local as chrono::TimeZone>::from_local_datetime(
+            &chrono::Local,
+            &date.and_hms_opt(12, 0, 0).unwrap(),
+        )
+        .single()
+        .unwrap()
+        .timestamp()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insights_commit_on_ref<'repo>(
+        repo: &'repo Repository,
+        dir: &Path,
+        ref_name: Option<&str>,
+        path: &str,
+        bytes: &[u8],
+        msg: &str,
+        author: &str,
+        email: &str,
+        parent: Option<&git2::Commit<'_>>,
+        ts: i64,
+    ) -> git2::Commit<'repo> {
+        let full = dir.join(path);
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(&full, bytes).unwrap();
+        let mut index = repo.index().unwrap();
+        if let Some(p) = parent {
+            let parent_tree = p.tree().unwrap();
+            index.read_tree(&parent_tree).unwrap();
+        } else {
+            index.clear().unwrap();
+        }
+        index.add_path(Path::new(path)).unwrap();
+        index.write().unwrap();
+        let tree_oid = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = git2::Signature::new(author, email, &git2::Time::new(ts, 0)).unwrap();
+        let parents: Vec<&git2::Commit> = parent.into_iter().collect();
+        let oid = repo
+            .commit(ref_name, &sig, &sig, msg, &tree, &parents)
+            .unwrap();
+        repo.find_commit(oid).unwrap()
+    }
+
+    #[test]
+    fn test_load_repo_insights_year_window_is_exact_365_days() {
+        let dir = make_temp_dir("repo_insights_year_window");
+        let repo = Repository::init(&dir).unwrap();
+
+        let c_old = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "old.txt",
+            b"old\n",
+            "old",
+            "Alice",
+            "alice@example.com",
+            None,
+            insights_local_ts_days_ago(365),
+        );
+        let c_edge = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "edge.txt",
+            b"edge\n",
+            "edge",
+            "Alice",
+            "alice@example.com",
+            Some(&c_old),
+            insights_local_ts_days_ago(364),
+        );
+
+        drop(c_edge);
+        drop(c_old);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let data = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(data.window_days, 365, "近 1 年窗口应为固定 365 天");
+        assert_eq!(data.total_commits, 1, "365 天前应排除，364 天前应计入");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_repo_insights_all_branches_includes_remote_branches() {
+        let dir = make_temp_dir("repo_insights_branch_scope");
+        let repo = Repository::init(&dir).unwrap();
+
+        let base = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "base.txt",
+            b"base\n",
+            "base",
+            "Alice",
+            "alice@example.com",
+            None,
+            insights_local_ts_days_ago(3),
+        );
+        let local = insights_commit_on_ref(
+            &repo,
+            &dir,
+            None,
+            "local.txt",
+            b"local\n",
+            "local branch",
+            "Alice",
+            "alice@example.com",
+            Some(&base),
+            insights_local_ts_days_ago(2),
+        );
+        let remote = insights_commit_on_ref(
+            &repo,
+            &dir,
+            None,
+            "remote.txt",
+            b"remote\n",
+            "remote branch",
+            "Bob",
+            "bob@example.com",
+            Some(&base),
+            insights_local_ts_days_ago(1),
+        );
+        repo.reference("refs/heads/topic-local", local.id(), true, "local")
+            .unwrap();
+        repo.reference("refs/remotes/origin/topic", remote.id(), true, "remote")
+            .unwrap();
+        drop(base);
+        drop(local);
+        drop(remote);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let current = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(current.total_commits, 1);
+
+        let all = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::AllBranches,
+                None,
+            )
+            .unwrap();
+        assert_eq!(all.total_commits, 3, "全部分支应包含本地其他分支与远端分支");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_repo_insights_author_case_insensitive_filter_and_grouping() {
+        let dir = make_temp_dir("repo_insights_author_binary");
+        let repo = Repository::init(&dir).unwrap();
+
+        let c1 = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "src/a.txt",
+            b"a\nb\nc\n",
+            "first",
+            "alice",
+            "alice@example.com",
+            None,
+            insights_local_ts_days_ago(2),
+        );
+        let c2 = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "src/a.txt",
+            b"a\nb\nc\nd\n",
+            "second",
+            "Alice",
+            "alice@example.com",
+            Some(&c1),
+            insights_local_ts_days_ago(1),
+        );
+
+        drop(c2);
+        drop(c1);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let all = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(all.contributors.len(), 1, "大小写不同的同一作者名应合并");
+        assert_eq!(all.contributors[0].commits, 2);
+
+        let filtered = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                Some("ALICE"),
+            )
+            .unwrap();
+        assert_eq!(
+            filtered.total_commits, 2,
+            "作者筛选应与 UI 一样不区分大小写"
+        );
+        assert_eq!(filtered.hotspots.len(), 1);
+        assert_eq!(filtered.hotspots[0].path, "src/a.txt");
+        assert_eq!(filtered.hotspots[0].touches, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // 非 ASCII 作者名的大小写分组与筛选归一化也必须一致
+        let dir2 = make_temp_dir("repo_insights_unicode_case");
+        let repo2 = Repository::init(&dir2).unwrap();
+        let u1 = insights_commit_on_ref(
+            &repo2,
+            &dir2,
+            Some("HEAD"),
+            "u.txt",
+            b"1\n",
+            "u1",
+            "Анна",
+            "anna@example.com",
+            None,
+            insights_local_ts_days_ago(2),
+        );
+        let u2 = insights_commit_on_ref(
+            &repo2,
+            &dir2,
+            Some("HEAD"),
+            "u.txt",
+            b"1\n2\n",
+            "u2",
+            "анна",
+            "anna@example.com",
+            Some(&u1),
+            insights_local_ts_days_ago(1),
+        );
+        drop(u2);
+        drop(u1);
+        drop(repo2);
+
+        let reader2 = GitReader::open(&dir2).unwrap();
+        let all_u = reader2
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(all_u.contributors.len(), 1);
+        assert_eq!(all_u.contributors[0].commits, 2);
+        let filtered_u = reader2
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                all_u.contributors.first().map(|c| c.name.as_str()),
+            )
+            .unwrap();
+        assert_eq!(filtered_u.total_commits, all_u.contributors[0].commits);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_load_repo_insights_hotspot_skips_binary_line_counts() {
+        let dir = make_temp_dir("repo_insights_binary_hotspot");
+        let repo = Repository::init(&dir).unwrap();
+
+        let c1 = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "src/a.txt",
+            b"a\nb\n",
+            "text",
+            "Alice",
+            "alice@example.com",
+            None,
+            insights_local_ts_days_ago(1),
+        );
+        let mut binary = Vec::new();
+        for i in 0..200u8 {
+            binary.extend_from_slice(&[0, b'\n', i]);
+        }
+        let c2 = insights_commit_on_ref(
+            &repo,
+            &dir,
+            Some("HEAD"),
+            "bin.dat",
+            &binary,
+            "binary",
+            "Bob",
+            "bob@example.com",
+            Some(&c1),
+            insights_local_ts_days_ago(0),
+        );
+        drop(c2);
+        drop(c1);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let bob = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                Some("Bob"),
+            )
+            .unwrap();
+        assert_eq!(bob.hotspots.len(), 1);
+        assert_eq!(bob.hotspots[0].touches, 1);
+        assert_eq!(
+            (bob.hotspots[0].additions, bob.hotspots[0].deletions),
+            (0, 0),
+            "二进制文件不应计入文本增删行"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_repo_insights_hotspot_budget_respects_author_filter() {
+        let dir = make_temp_dir("repo_insights_hotspot_budget");
+        let repo = Repository::init(&dir).unwrap();
+
+        let mut prev: Option<git2::Commit<'_>> = None;
+        for i in 0..6 {
+            let is_alice = i % 2 == 0;
+            let author = if is_alice { "Alice" } else { "Bob" };
+            let email = if is_alice {
+                "alice@example.com"
+            } else {
+                "bob@example.com"
+            };
+            let path = format!("file_{i}.txt");
+            let commit = insights_commit_on_ref(
+                &repo,
+                &dir,
+                Some("HEAD"),
+                &path,
+                format!("line {i}\n").as_bytes(),
+                &format!("commit {i}"),
+                author,
+                email,
+                prev.as_ref(),
+                insights_local_ts_days_ago(10 - i),
+            );
+            prev = Some(commit);
+        }
+        drop(prev);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let alice_limited = reader
+            .load_repo_insights_with_hotspot_limit(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                Some("Alice"),
+                2,
+            )
+            .unwrap();
+        assert_eq!(alice_limited.hotspot_commits_scanned, 2);
+        assert!(alice_limited.hotspot_truncated);
+        let mut alice_paths: Vec<&str> = alice_limited
+            .hotspots
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect();
+        alice_paths.sort_unstable();
+        assert_eq!(alice_paths, vec!["file_2.txt", "file_4.txt"]);
+
+        let all_limited = reader
+            .load_repo_insights_with_hotspot_limit(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(all_limited.hotspot_commits_scanned, 2);
+        assert!(all_limited.hotspot_truncated);
+        let mut all_paths: Vec<&str> = all_limited
+            .hotspots
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect();
+        all_paths.sort_unstable();
+        assert_eq!(all_paths, vec!["file_4.txt", "file_5.txt"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_repo_insights_contributor_total_commits_before_truncation() {
+        let dir = make_temp_dir("repo_insights_share_total");
+        let repo = Repository::init(&dir).unwrap();
+
+        let mut prev: Option<git2::Commit<'_>> = None;
+        for i in 0..16 {
+            let path = format!("u_{i}.txt");
+            let commit = insights_commit_on_ref(
+                &repo,
+                &dir,
+                Some("HEAD"),
+                &path,
+                b"x\n",
+                &format!("author {i}"),
+                &format!("user{i:02}"),
+                &format!("user{i}@example.com"),
+                prev.as_ref(),
+                insights_local_ts_days_ago(40 - i),
+            );
+            prev = Some(commit);
+        }
+        drop(prev);
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let data = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::CurrentBranch,
+                None,
+            )
+            .unwrap();
+        assert_eq!(data.contributors.len(), 12);
+        assert_eq!(data.contributors_total_commits, 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_repo_insights_unborn_head_returns_empty_head_oid() {
+        let dir = make_temp_dir("repo_insights_unborn");
+        let repo = Repository::init(&dir).unwrap();
+        drop(repo);
+
+        let reader = GitReader::open(&dir).unwrap();
+        let data = reader
+            .load_repo_insights(
+                InsightsRange::Days365,
+                InsightsBranchScope::AllBranches,
+                None,
+            )
+            .unwrap();
+        assert!(data.head_oid.is_empty());
+        assert_eq!(data.total_commits, 0);
+        assert!(data.contributors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_compute_insights_active_rate_pct_clamps_to_window() {
+        assert_eq!(compute_insights_active_rate_pct(0, 0), 0);
+        assert_eq!(compute_insights_active_rate_pct(45, 90), 50);
+        assert_eq!(compute_insights_active_rate_pct(3, 2), 100);
     }
 }

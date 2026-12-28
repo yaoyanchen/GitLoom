@@ -12,9 +12,9 @@ use crate::git::reader::GitReader;
 use crate::git::types::{
     BlameLine, BranchInfo, CommitDetail, CommitSummary, CompareDetail, CompareTarget,
     DateRangeFilter, DiffFile, DiffLoadOptions, DiffViewMode, FileChangeKind, FileHistoryEntry,
-    FileInspectorMode, FilePreviewContent, ImageDiffMode, MainViewMode, ReflogEntryInfo,
-    RepoOperationState, StashEntry, SubmoduleInfo, TagInfo, TreeDirEntry, WorkingTreeFile,
-    WorkingTreeStatus, WorktreeInfo,
+    FileInspectorMode, FilePreviewContent, ImageDiffMode, InsightsBranchScope, InsightsRange,
+    MainViewMode, ReflogEntryInfo, RepoInsightsData, RepoOperationState, StashEntry, SubmoduleInfo,
+    TagInfo, TreeDirEntry, WorkingTreeFile, WorkingTreeStatus, WorktreeInfo,
 };
 use crate::git::watcher::RepoWatcher;
 use crate::graph::layout::{GraphRow, compute_graph_rows};
@@ -102,6 +102,63 @@ pub fn compute_head_ancestors(commits: &[CommitSummary], head_oid: Option<&str>)
         }
     }
     visited
+}
+
+type InsightsCacheKey = (
+    Option<String>,
+    InsightsRange,
+    InsightsBranchScope,
+    Option<String>,
+);
+
+/// 提交搜索输入框需要同步到 Widget 的值（查询、作者、路径、代码）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchFilterInputValues {
+    pub query: String,
+    pub author: String,
+    pub path: String,
+    pub code: String,
+}
+
+/// 仓库统计缓存的引用签名：仅包含当前分支范围实际遍历的分支目标
+pub(crate) fn insights_refs_signature(
+    branches: &[BranchInfo],
+    head_oid: Option<&str>,
+    scope: InsightsBranchScope,
+) -> Option<String> {
+    match scope {
+        InsightsBranchScope::CurrentBranch => head_oid.map(str::to_owned),
+        InsightsBranchScope::AllBranches => {
+            let mut items: Vec<(bool, &str, &str)> = branches
+                .iter()
+                .map(|b| (b.is_remote, b.name.as_str(), b.target_oid.as_str()))
+                .collect();
+            items.sort_unstable();
+            let mut sig = String::from("all:");
+            if let Some(h) = head_oid {
+                sig.push_str("head=");
+                sig.push_str(h);
+                sig.push('\n');
+            }
+            for (is_remote, name, oid) in items {
+                sig.push_str(if is_remote { "R:" } else { "L:" });
+                sig.push_str(name);
+                sig.push('=');
+                sig.push_str(oid);
+                sig.push('\n');
+            }
+            Some(sig)
+        }
+    }
+}
+
+/// 从仓库统计跳转到提交时，目标不在当前已加载提交中且列表仅含当前分支时需要切换范围重载
+pub(crate) fn insights_jump_needs_branch_reload(
+    target_oid: &str,
+    commits: &[CommitSummary],
+    branch_scope: BranchScope,
+) -> bool {
+    branch_scope == BranchScope::CurrentBranch && !commits.iter().any(|c| c.oid == target_oid)
 }
 
 pub struct RepoState {
@@ -255,6 +312,19 @@ pub struct RepoState {
     pub reflog_entries: Vec<ReflogEntryInfo>,
     pub selected_reflog_index: Option<usize>,
     pub is_loading_reflog: bool,
+    // ---- 仓库统计 (Insights) ----
+    pub insights_data: Option<Arc<RepoInsightsData>>,
+    pub insights_range: InsightsRange,
+    pub insights_branch_scope: InsightsBranchScope,
+    pub insights_author_filter: Option<String>,
+    pub insights_selected_day: Option<String>,
+    pub insights_selected_week: Option<usize>,
+    pub is_loading_insights: bool,
+    pub insights_error: Option<String>,
+    insights_cache_key: Option<InsightsCacheKey>,
+    insights_load_gen: u64,
+    /// 代码侧修改搜索筛选后，由 WorkspaceView 同步到搜索输入框 Widget
+    pub pending_sync_search_filters: Option<SearchFilterInputValues>,
     pub is_loading: bool,
     pub is_loading_diff: bool,
     pub is_busy: bool,
@@ -262,6 +332,7 @@ pub struct RepoState {
     pub status_banner: Option<StatusBanner>,
     banner_seq: u64,
     pending_jump_to_head: bool,
+    pending_jump_oid: Option<String>,
     /// 上次后台自动抓取完成时间（本地 HH:MM）
     pub last_auto_fetch_time: Option<String>,
     /// 后台自动抓取前记录的 behind 基准（绑定分支名与重载代次，避免串用或失败残留）
@@ -306,6 +377,7 @@ pub struct RepoState {
     _compare_file_diff_task: Option<Task<()>>,
     pending_compare_file_diff: Option<(String, String, usize, String)>,
     _reflog_task: Option<Task<()>>,
+    _insights_task: Option<Task<()>>,
     _advanced_search_task: Option<Task<()>>,
     _action_task: Option<Task<()>>,
     _avatar_task: Option<Task<()>>,
@@ -441,6 +513,17 @@ impl RepoState {
             reflog_entries: Vec::new(),
             selected_reflog_index: None,
             is_loading_reflog: false,
+            insights_data: None,
+            insights_range: InsightsRange::Days365,
+            insights_branch_scope: InsightsBranchScope::AllBranches,
+            insights_author_filter: None,
+            insights_selected_day: None,
+            insights_selected_week: None,
+            is_loading_insights: false,
+            insights_error: None,
+            insights_cache_key: None,
+            insights_load_gen: 0,
+            pending_sync_search_filters: None,
             is_loading: false,
             is_loading_diff: false,
             is_busy: false,
@@ -448,6 +531,7 @@ impl RepoState {
             status_banner: None,
             banner_seq: 0,
             pending_jump_to_head: false,
+            pending_jump_oid: None,
             last_auto_fetch_time: None,
             pending_auto_fetch_check: None,
             pending_force_delete_branch: None,
@@ -485,6 +569,7 @@ impl RepoState {
             _compare_file_diff_task: None,
             pending_compare_file_diff: None,
             _reflog_task: None,
+            _insights_task: None,
             _advanced_search_task: None,
             _action_task: None,
             _avatar_task: None,
@@ -741,11 +826,13 @@ impl RepoState {
                         // 后台按去重邮箱预取真实头像
                         state.trigger_avatar_prefetch(cx);
 
+                        let pending_jump_oid = state.pending_jump_oid.take();
                         let should_jump_to_head = state.pending_jump_to_head;
                         state.pending_jump_to_head = false;
 
-                        if should_jump_to_head
-                            && let Some(head_oid) = state.head_oid.clone()
+                        if let Some(oid) = pending_jump_oid {
+                            state.jump_to_oid(oid, cx);
+                        } else if should_jump_to_head && let Some(head_oid) = state.head_oid.clone()
                         {
                             state.jump_to_oid(head_oid, cx);
                         } else {
@@ -815,8 +902,14 @@ impl RepoState {
                                 }
                             }
                         }
+
+                        // 若当前在「仓库统计」视图，按引用签名与筛选键按需重算
+                        if state.active_view == MainViewMode::Insights {
+                            state.ensure_insights_loaded(false, cx);
+                        }
                     }
                     Err(err) => {
+                        state.pending_jump_oid = None;
                         let _ = evaluate_auto_fetch_behind(
                             &mut state.pending_auto_fetch_check,
                             this_gen,
@@ -1907,7 +2000,7 @@ impl RepoState {
                 .as_ref()
                 .and_then(|d| d.files.get(self.selected_compare_file_index)),
             MainViewMode::FileInspector => self.selected_file_history_diff.as_deref(),
-            MainViewMode::Reflog => None,
+            MainViewMode::Reflog | MainViewMode::Insights => None,
         }
     }
 
@@ -2503,6 +2596,7 @@ impl RepoState {
         if target_row.is_none() && !self.search_query.is_empty() {
             self.search_query.clear();
             self.recompute_filtered_indices();
+            self.pending_sync_search_filters = Some(self.current_search_filter_inputs());
             target_row = self
                 .filtered_indices
                 .iter()
@@ -2521,6 +2615,8 @@ impl RepoState {
             self.active_view = view;
             if view == MainViewMode::Reflog {
                 self.load_reflog(cx);
+            } else if view == MainViewMode::Insights {
+                self.ensure_insights_loaded(false, cx);
             }
             cx.notify();
         }
@@ -3835,6 +3931,195 @@ impl RepoState {
     }
 
     // =========================================================================
+    // 仓库统计 (Insights)：按需异步计算并按 (引用签名, 时间范围, 分支范围, 作者) 缓存
+    // =========================================================================
+
+    pub fn ensure_insights_loaded(&mut self, force: bool, cx: &mut Context<Self>) {
+        let key = (
+            insights_refs_signature(
+                &self.branches,
+                self.head_oid.as_deref(),
+                self.insights_branch_scope,
+            ),
+            self.insights_range,
+            self.insights_branch_scope,
+            self.insights_author_filter.clone(),
+        );
+        if !force
+            && self.insights_cache_key.as_ref() == Some(&key)
+            && (self.insights_data.is_some() || self.is_loading_insights)
+        {
+            return;
+        }
+        let key_changed = self.insights_cache_key.as_ref() != Some(&key);
+        self.insights_load_gen = self.insights_load_gen.wrapping_add(1);
+        let this_gen = self.insights_load_gen;
+        self.is_loading_insights = true;
+        self.insights_error = None;
+        if key_changed {
+            // 筛选条件已变，不继续展示旧筛选条件下的数字，避免与筛选按钮/chip 不一致
+            self.insights_data = None;
+        }
+        self.insights_cache_key = Some(key);
+        cx.notify();
+
+        let repo_path = self.repo_path.clone();
+        let range = self.insights_range;
+        let scope = self.insights_branch_scope;
+        let author_filter = self.insights_author_filter.clone();
+        let bg = cx.background_executor().clone();
+
+        self._insights_task = Some(cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let reader = GitReader::open(&repo_path)?;
+                    reader.load_repo_insights(range, scope, author_filter.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.insights_load_gen != this_gen {
+                    return;
+                }
+                state.is_loading_insights = false;
+                match result {
+                    Ok(data) => {
+                        state.insights_error = None;
+                        if let Some(day) = state.insights_selected_day.as_deref()
+                            && !data.heatmap_days.iter().any(|c| c.date == day)
+                        {
+                            state.insights_selected_day = None;
+                        }
+                        if let Some(week) = state.insights_selected_week
+                            && week >= data.weekly_trend.len()
+                        {
+                            state.insights_selected_week = None;
+                        }
+                        state.insights_data = Some(Arc::new(data));
+                    }
+                    Err(err) => {
+                        state.insights_cache_key = None;
+                        let msg = err.to_string();
+                        state.insights_error = Some(msg.clone());
+                        state.show_feedback(
+                            StatusBannerKind::Error,
+                            crate::i18n::fmt1(crate::i18n::s().repo_err_load_insights_fmt, msg),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn set_insights_range(&mut self, range: InsightsRange, cx: &mut Context<Self>) {
+        if self.insights_range != range {
+            self.insights_range = range;
+            self.insights_selected_day = None;
+            self.ensure_insights_loaded(false, cx);
+        }
+    }
+
+    pub fn set_insights_branch_scope(
+        &mut self,
+        scope: InsightsBranchScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.insights_branch_scope != scope {
+            self.insights_branch_scope = scope;
+            self.insights_selected_day = None;
+            self.ensure_insights_loaded(false, cx);
+        }
+    }
+
+    pub fn toggle_insights_author_filter(&mut self, author: String, cx: &mut Context<Self>) {
+        let trimmed = author.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .insights_author_filter
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&trimmed))
+        {
+            self.insights_author_filter = None;
+        } else {
+            self.insights_author_filter = Some(trimmed);
+        }
+        self.insights_selected_day = None;
+        self.ensure_insights_loaded(false, cx);
+    }
+
+    pub fn clear_insights_author_filter(&mut self, cx: &mut Context<Self>) {
+        if self.insights_author_filter.is_some() {
+            self.insights_author_filter = None;
+            self.insights_selected_day = None;
+            self.ensure_insights_loaded(false, cx);
+        }
+    }
+
+    pub fn select_insights_day(&mut self, date: Option<String>, cx: &mut Context<Self>) {
+        if self.insights_selected_day == date {
+            self.insights_selected_day = None;
+        } else {
+            self.insights_selected_day = date;
+        }
+        cx.notify();
+    }
+
+    pub fn select_insights_week(&mut self, week_idx: Option<usize>, cx: &mut Context<Self>) {
+        if self.insights_selected_week == week_idx {
+            self.insights_selected_week = None;
+        } else {
+            self.insights_selected_week = week_idx;
+        }
+        cx.notify();
+    }
+
+    pub fn jump_from_insights_to_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        if oid.is_empty() {
+            return;
+        }
+        self.clear_all_search_filters(cx);
+        self.pending_sync_search_filters = Some(self.current_search_filter_inputs());
+        if insights_jump_needs_branch_reload(&oid, &self.commits, self.branch_scope) {
+            self.branch_scope = BranchScope::AllBranches;
+            self.pending_jump_oid = Some(oid);
+            self.reload(cx);
+        } else {
+            self.jump_to_oid(oid, cx);
+        }
+    }
+
+    pub fn jump_from_insights_to_author(&mut self, author: String, cx: &mut Context<Self>) {
+        let trimmed = author.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.clear_all_search_filters(cx);
+        self.active_view = MainViewMode::History;
+        self.search_advanced_open = true;
+        self.search_author_filter = trimmed;
+        self.recompute_filtered_indices();
+        self.pending_sync_search_filters = Some(self.current_search_filter_inputs());
+        if self.branch_scope != BranchScope::AllBranches {
+            self.branch_scope = BranchScope::AllBranches;
+            self.reload(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn current_search_filter_inputs(&self) -> SearchFilterInputValues {
+        SearchFilterInputValues {
+            query: self.search_query.clone(),
+            author: self.search_author_filter.clone(),
+            path: self.search_path_filter.clone(),
+            code: self.search_code_filter.clone(),
+        }
+    }
+
+    // =========================================================================
     // 第二阶段 2C：高级提交搜索（作者 / 路径 / 差异内容 -S / 时间范围 / 正则）
     // =========================================================================
 
@@ -4457,15 +4742,16 @@ fn push_blame_penetration(
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoFetchBehindCheck, EscapeMultiSelectionTarget, apply_shift_range_selection,
+        AutoFetchBehindCheck, BranchScope, EscapeMultiSelectionTarget, apply_shift_range_selection,
         compute_head_ancestors, compute_visible_wt_selection, escape_multi_selection_target,
-        evaluate_auto_fetch_behind, is_unmerged_branch_delete_error, ordered_selected_commits_from,
-        plan_multi_space_stage, should_clear_commit_draft, stash_then_checkout,
-        worktrees_fingerprint_fragment,
+        evaluate_auto_fetch_behind, insights_jump_needs_branch_reload, insights_refs_signature,
+        is_unmerged_branch_delete_error, ordered_selected_commits_from, plan_multi_space_stage,
+        should_clear_commit_draft, stash_then_checkout, worktrees_fingerprint_fragment,
     };
     use crate::git::cli;
     use crate::git::types::{
-        CommitSummary, FileChangeKind, MainViewMode, WorkingTreeFile, WorktreeInfo,
+        BranchInfo, CommitSummary, FileChangeKind, InsightsBranchScope, MainViewMode,
+        WorkingTreeFile, WorktreeInfo,
     };
     use std::collections::HashSet;
 
@@ -4476,6 +4762,97 @@ mod tests {
             additions: 0,
             deletions: 0,
         }
+    }
+
+    fn branch_info(name: &str, is_remote: bool, is_head: bool, oid: &str) -> BranchInfo {
+        BranchInfo {
+            name: name.to_string(),
+            is_remote,
+            is_head,
+            target_oid: oid.to_string(),
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            tip_time: None,
+            tip_summary: None,
+        }
+    }
+
+    fn commit_summary(oid: &str) -> CommitSummary {
+        CommitSummary {
+            oid: oid.to_string(),
+            short_oid: oid.chars().take(7).collect(),
+            parents: Vec::new(),
+            summary: "msg".to_string(),
+            author: "Alice".to_string(),
+            author_email: "alice@example.com".to_string(),
+            timestamp: 1_700_000_000,
+            refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_insights_refs_signature_tracks_relevant_branch_refs() {
+        let branches = vec![
+            branch_info("main", false, true, "aaa"),
+            branch_info("topic", false, false, "bbb"),
+            branch_info("origin/topic", true, false, "ccc"),
+        ];
+
+        let cur_a =
+            insights_refs_signature(&branches, Some("aaa"), InsightsBranchScope::CurrentBranch);
+        let mut other_moved = branches.clone();
+        other_moved[1].target_oid = "bbb2".to_string();
+        other_moved[2].target_oid = "ccc2".to_string();
+        assert_eq!(
+            cur_a,
+            insights_refs_signature(
+                &other_moved,
+                Some("aaa"),
+                InsightsBranchScope::CurrentBranch
+            ),
+            "仅当前分支变化才应影响 CurrentBranch 签名"
+        );
+
+        let all_a =
+            insights_refs_signature(&branches, Some("aaa"), InsightsBranchScope::AllBranches);
+        assert_ne!(
+            all_a,
+            insights_refs_signature(&other_moved, Some("aaa"), InsightsBranchScope::AllBranches),
+            "非 HEAD 本地分支或远端分支变化必须使 AllBranches 缓存失效"
+        );
+
+        let mut remote_only_moved = branches.clone();
+        remote_only_moved[2].target_oid = "ccc3".to_string();
+        assert_ne!(
+            all_a,
+            insights_refs_signature(
+                &remote_only_moved,
+                Some("aaa"),
+                InsightsBranchScope::AllBranches
+            ),
+            "远端分支更新必须使 AllBranches 缓存失效"
+        );
+    }
+
+    #[test]
+    fn test_insights_jump_needs_branch_reload_for_unloaded_target() {
+        let commits = vec![commit_summary("aaa1111")];
+        assert!(insights_jump_needs_branch_reload(
+            "bbb2222",
+            &commits,
+            BranchScope::CurrentBranch
+        ));
+        assert!(!insights_jump_needs_branch_reload(
+            "aaa1111",
+            &commits,
+            BranchScope::CurrentBranch
+        ));
+        assert!(!insights_jump_needs_branch_reload(
+            "bbb2222",
+            &commits,
+            BranchScope::AllBranches
+        ));
     }
 
     fn worktree_info(path: &str, branch: &str) -> WorktreeInfo {
