@@ -1,6 +1,7 @@
 use std::ops::Range;
 
-use gpui_kit::{HighlightStyle, Hsla, StyledText, rgb, rgba};
+use gpui_kit::base::SelectableText;
+use gpui_kit::{ElementId, HighlightStyle, Hsla, StyledText, rgb, rgba};
 
 /// 轻量词法高亮支持的语言族
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,28 +1047,8 @@ pub fn find_search_matches(line: &str, query: &str) -> Vec<Range<usize>> {
     matches
 }
 
-/// 将词法前景色、行内差异背景色、搜索命中背景色合并为 GPUI `StyledText`
-pub fn build_styled_line(
-    text: &str,
-    lang: SyntaxLang,
-    intraline_ranges: &[Range<usize>],
-    search_query: &str,
-    line_origin: char,
-    is_dark: bool,
-) -> StyledText {
-    build_styled_line_with_active_match(
-        text,
-        lang,
-        intraline_ranges,
-        search_query,
-        None,
-        line_origin,
-        is_dark,
-    )
-}
-
-/// 将词法前景色、行内差异背景色、搜索命中背景色合并为 GPUI `StyledText`（支持对当前激活命中项使用更醒目的高亮底色）
-pub fn build_styled_line_with_active_match(
+/// 计算合并后的词法前景色、行内差异背景色与搜索命中背景色高亮区间
+pub fn build_line_highlights_with_active_match(
     text: &str,
     lang: SyntaxLang,
     intraline_ranges: &[Range<usize>],
@@ -1075,16 +1056,16 @@ pub fn build_styled_line_with_active_match(
     active_match_in_line: Option<usize>,
     line_origin: char,
     is_dark: bool,
-) -> StyledText {
+) -> Vec<(Range<usize>, HighlightStyle)> {
     if text.is_empty() {
-        return StyledText::new(" ");
+        return Vec::new();
     }
 
     let syntax_spans = highlight_line(text, lang);
     let search_spans = find_search_matches(text, search_query);
 
     if syntax_spans.is_empty() && intraline_ranges.is_empty() && search_spans.is_empty() {
-        return StyledText::new(text.to_string());
+        return Vec::new();
     }
 
     let intraline_bg: Option<Hsla> = match line_origin {
@@ -1184,10 +1165,97 @@ pub fn build_styled_line_with_active_match(
         }
     }
 
+    highlights
+}
+
+/// 将词法前景色、行内差异背景色、搜索命中背景色合并为 GPUI `StyledText`（支持对当前激活命中项使用更醒目的高亮底色）
+pub fn build_styled_line_with_active_match(
+    text: &str,
+    lang: SyntaxLang,
+    intraline_ranges: &[Range<usize>],
+    search_query: &str,
+    active_match_in_line: Option<usize>,
+    line_origin: char,
+    is_dark: bool,
+) -> StyledText {
+    if text.is_empty() {
+        return StyledText::new(" ");
+    }
+
+    let highlights = build_line_highlights_with_active_match(
+        text,
+        lang,
+        intraline_ranges,
+        search_query,
+        active_match_in_line,
+        line_origin,
+        is_dark,
+    );
+
     if highlights.is_empty() {
         StyledText::new(text.to_string())
     } else {
         StyledText::new(text.to_string()).with_highlights(highlights)
+    }
+}
+
+/// 显式 `document_order` 的起始基数：避开框架为 `.in_paint_order()` 文本分配的连续小整数序号，
+/// 防止显式排序行与绘制序文本的序号区间互相穿插。
+pub(crate) const SELECTABLE_LINE_ORDER_BASE: u64 = 1 << 40;
+
+/// 构造支持鼠标拖拽划选与 Ctrl+C 复制的语法高亮代码行
+pub fn build_selectable_line(
+    id: impl Into<ElementId>,
+    text: &str,
+    lang: SyntaxLang,
+    intraline_ranges: &[Range<usize>],
+    search_query: &str,
+    line_origin: char,
+    is_dark: bool,
+) -> SelectableText {
+    build_selectable_line_with_active_match(
+        id,
+        text,
+        lang,
+        intraline_ranges,
+        search_query,
+        None,
+        line_origin,
+        is_dark,
+    )
+}
+
+/// 构造支持鼠标拖拽划选与 Ctrl+C 复制的语法高亮代码行（支持激活搜索命中底色）
+#[allow(clippy::too_many_arguments)]
+pub fn build_selectable_line_with_active_match(
+    id: impl Into<ElementId>,
+    text: &str,
+    lang: SyntaxLang,
+    intraline_ranges: &[Range<usize>],
+    search_query: &str,
+    active_match_in_line: Option<usize>,
+    line_origin: char,
+    is_dark: bool,
+) -> SelectableText {
+    if text.is_empty() {
+        return SelectableText::new(id, " ");
+    }
+
+    let highlights = build_line_highlights_with_active_match(
+        text,
+        lang,
+        intraline_ranges,
+        search_query,
+        active_match_in_line,
+        line_origin,
+        is_dark,
+    );
+
+    let el = SelectableText::new(id, text.to_string());
+    if highlights.is_empty() {
+        el
+    } else {
+        el.highlights(highlights)
     }
 }
 
@@ -1245,5 +1313,69 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(&line[hits[0].clone()], "Tine");
         assert_eq!(&line[hits[1].clone()], "TINE");
+    }
+
+    #[test]
+    fn merged_highlights_are_sorted_disjoint_and_utf8_aligned() {
+        let text = "let 变量 = \"中文\"; // tine";
+        let intraline = vec![4..13, 4..7];
+        let query = "tine";
+        let hits = find_search_matches(text, query);
+        assert_eq!(hits.len(), 1);
+
+        let highlights = build_line_highlights_with_active_match(
+            text,
+            SyntaxLang::Rust,
+            &intraline,
+            query,
+            Some(0),
+            '+',
+            true,
+        );
+        assert!(!highlights.is_empty());
+        let mut prev_end = 0;
+        for (range, _) in &highlights {
+            assert!(range.start < range.end && range.end <= text.len());
+            assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+            assert!(range.start >= prev_end, "高亮区间必须有序且不重叠");
+            prev_end = range.end;
+        }
+        assert!(highlights.iter().any(|(r, style)| {
+            r == &hits[0] && style.color.is_some() && style.background_color.is_some()
+        }));
+    }
+
+    #[test]
+    fn selectable_and_styled_builders_handle_empty_and_plain_text() {
+        let _empty_selectable = build_selectable_line("empty", "", SyntaxLang::Plain, &[], "", ' ', false);
+        let _empty_styled = build_styled_line_with_active_match(
+            "",
+            SyntaxLang::Plain,
+            &[],
+            "",
+            None,
+            ' ',
+            false,
+        );
+        let plain = "plain text without tokens";
+        let highlights = build_line_highlights_with_active_match(
+            plain,
+            SyntaxLang::Plain,
+            &[],
+            "",
+            None,
+            ' ',
+            false,
+        );
+        assert!(highlights.is_empty());
+        let _selectable = build_selectable_line(
+            "plain",
+            plain,
+            SyntaxLang::Plain,
+            &[],
+            "",
+            ' ',
+            false,
+        );
     }
 }

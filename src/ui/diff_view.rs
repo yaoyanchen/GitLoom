@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
@@ -23,9 +25,23 @@ use crate::ui::avatar::render_author_avatar;
 use crate::ui::commit_graph::render_ref_badge;
 use crate::ui::context_menu::{ConfirmModalKind, ContextMenuKind, UiOverlayState};
 use crate::ui::syntax::{
-    build_styled_line, build_styled_line_with_active_match, compute_intraline_diff,
-    detect_language, find_search_matches,
+    SELECTABLE_LINE_ORDER_BASE, build_selectable_line,
+    build_selectable_line_with_active_match, build_styled_line_with_active_match,
+    compute_intraline_diff, detect_language, find_search_matches,
 };
+
+/// 计算各段首行的显式 `document_order` 基准（从 `SELECTABLE_LINE_ORDER_BASE` 起按段长前缀累加，严格递增且互不重叠）。
+fn line_order_starts(lengths: &[usize]) -> Vec<u64> {
+    let mut next = SELECTABLE_LINE_ORDER_BASE;
+    lengths
+        .iter()
+        .map(|len| {
+            let start = next;
+            next += *len as u64;
+            start
+        })
+        .collect()
+}
 
 fn format_full_timestamp(ts: i64) -> String {
     DateTime::from_timestamp(ts, 0)
@@ -169,24 +185,45 @@ fn render_details_tab(
                                         )
                                         .child(
                                             div()
+                                                .cursor_text()
                                                 .text_size(px(13.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
-                                                .child(detail.author.clone()),
+                                                .child(
+                                                    SelectableText::new(
+                                                        "commit-meta-author",
+                                                        detail.author.clone(),
+                                                    )
+                                                    .in_paint_order(),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .cursor_text()
                                                 .text_size(px(12.5))
                                                 .text_color(theme.muted_foreground)
-                                                .child(format!("<{}>", detail.email)),
+                                                .child(
+                                                    SelectableText::new(
+                                                        "commit-meta-email",
+                                                        format!("<{}>", detail.email),
+                                                    )
+                                                    .in_paint_order(),
+                                                ),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .flex_none()
+                                        .cursor_text()
                                         .text_size(px(12.5))
                                         .text_color(theme.muted_foreground)
-                                        .child(format_full_timestamp(detail.timestamp)),
+                                        .child(
+                                            SelectableText::new(
+                                                "commit-meta-time",
+                                                format_full_timestamp(detail.timestamp),
+                                            )
+                                            .in_paint_order(),
+                                        ),
                                 ),
                         )
                         .when(!refs.is_empty(), |col| {
@@ -228,10 +265,17 @@ fn render_details_tab(
                                     div()
                                         .min_w_0()
                                         .truncate()
+                                        .cursor_text()
                                         .font_family(theme.mono_font_family.clone())
                                         .text_size(px(12.5))
                                         .text_color(theme.foreground)
-                                        .child(detail.oid.clone()),
+                                        .child(
+                                            SelectableText::new(
+                                                "commit-meta-sha",
+                                                detail.oid.clone(),
+                                            )
+                                            .in_paint_order(),
+                                        ),
                                 )
                                 .child(
                                     Button::new("btn-copy-sha")
@@ -354,10 +398,14 @@ fn render_details_tab(
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .cursor_text()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(title),
+                                .child(
+                                    SelectableText::new("commit-msg-title", title)
+                                        .in_paint_order(),
+                                ),
                         )
                         .child(
                             Button::new("btn-copy-commit-msg")
@@ -382,10 +430,13 @@ fn render_details_tab(
                     col.child(
                         div()
                             .w_full()
+                            .cursor_text()
                             .text_size(px(12.5))
                             .line_height(px(19.0))
                             .text_color(theme.muted_foreground)
-                            .child(body),
+                            .child(
+                                SelectableText::new("commit-msg-body", body).in_paint_order(),
+                            ),
                     )
                 }),
         );
@@ -1814,15 +1865,32 @@ fn render_unified_diff_impl(
                                     .unwrap_or_default();
                                 let intraline_ranges =
                                     compute_line_intraline_ranges(&hunk.lines, line_idx);
-                                let styled = build_styled_line_with_active_match(
-                                    &line.content,
-                                    lang,
-                                    &intraline_ranges,
-                                    &search_query_owned,
-                                    active_match_in_line,
-                                    line.origin,
-                                    is_dark,
-                                );
+                                let code_el: AnyElement = if is_interactive {
+                                    build_styled_line_with_active_match(
+                                        &line.content,
+                                        lang,
+                                        &intraline_ranges,
+                                        &search_query_owned,
+                                        active_match_in_line,
+                                        line.origin,
+                                        is_dark,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    let order = SELECTABLE_LINE_ORDER_BASE + idx as u64;
+                                    build_selectable_line_with_active_match(
+                                        ("unified-vdiff-code", order),
+                                        &line.content,
+                                        lang,
+                                        &intraline_ranges,
+                                        &search_query_owned,
+                                        active_match_in_line,
+                                        line.origin,
+                                        is_dark,
+                                    )
+                                    .document_order(order)
+                                    .into_any_element()
+                                };
                                 let repo_down = repo_v.clone();
                                 let repo_move = repo_v.clone();
                                 let repo_up = repo_v.clone();
@@ -1884,7 +1952,7 @@ fn render_unified_diff_impl(
                                                 repo_up.update(cx, |r, _| r.end_diff_line_drag());
                                             })
                                     })
-                                    .when(!is_selectable, |el| {
+                                    .when(is_interactive && !is_selectable, |el| {
                                         el.on_click(move |ev, _, cx| {
                                             if ev.click_count() >= 2 {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1897,7 +1965,7 @@ fn render_unified_diff_impl(
                                                         cx,
                                                     );
                                                 });
-                                            } else if is_interactive {
+                                            } else {
                                                 repo_click.update(cx, |r, cx| {
                                                     r.clear_selected_diff_lines(cx)
                                                 });
@@ -1939,8 +2007,9 @@ fn render_unified_diff_impl(
                                             .min_w_0()
                                             .overflow_x_hidden()
                                             .whitespace_nowrap()
+                                            .when(!is_interactive, |d| d.cursor_text())
                                             .text_color(fg)
-                                            .child(styled),
+                                            .child(code_el),
                                     )
                                     .into_any_element()
                             }
@@ -2179,6 +2248,7 @@ fn render_unified_diff_impl(
                     ),
             )
         })
+        .contain_text_selection("unified-diff-selection")
         .into_any_element()
 }
 
@@ -2216,6 +2286,8 @@ fn render_unified_diff_non_virtual(
     } else {
         (0.0, 0.0)
     };
+    let hunk_line_lengths: Vec<usize> = file.hunks.iter().map(|h| h.lines.len()).collect();
+    let hunk_order_starts = line_order_starts(&hunk_line_lengths);
     let hunk_elements: Vec<AnyElement> = file
         .hunks
         .iter()
@@ -2268,20 +2340,39 @@ fn render_unified_diff_non_virtual(
                     let repo_move = interactive.map(|ctx| ctx.repo.clone());
                     let repo_up = interactive.map(|ctx| ctx.repo.clone());
                     let repo_clear_ctx = interactive.map(|ctx| ctx.repo.clone());
+                    let is_interactive_line = interactive.is_some();
                     let repo_copy_line = copy_repo.cloned();
                     let line_text_copy = line.content.clone();
-                    let styled = build_styled_line_with_active_match(
-                        &line.content,
-                        lang,
-                        &intraline[line_idx],
-                        opts.search_query,
-                        active_match_in_line,
-                        line.origin,
-                        is_dark,
-                    );
+                    let line_key = hunk_idx * 100_000 + line_idx;
+                    let code_el: AnyElement = if is_interactive_line {
+                        build_styled_line_with_active_match(
+                            &line.content,
+                            lang,
+                            &intraline[line_idx],
+                            opts.search_query,
+                            active_match_in_line,
+                            line.origin,
+                            is_dark,
+                        )
+                        .into_any_element()
+                    } else {
+                        let order = hunk_order_starts[hunk_idx] + line_idx as u64;
+                        build_selectable_line_with_active_match(
+                            ("unified-diff-code", order),
+                            &line.content,
+                            lang,
+                            &intraline[line_idx],
+                            opts.search_query,
+                            active_match_in_line,
+                            line.origin,
+                            is_dark,
+                        )
+                        .document_order(order)
+                        .into_any_element()
+                    };
 
                     h_flex()
-                        .id(("unified-diff-line", hunk_idx * 100_000 + line_idx))
+                        .id(("unified-diff-line", line_key))
                         .w_full()
                         .px(px(6.0))
                         .when_some(bg, |el, color| el.bg(color))
@@ -2294,7 +2385,7 @@ fn render_unified_diff_non_virtual(
                         .when(!is_selected && is_active_search_line, |el| {
                             el.border_l_2().border_color(active_hit_border)
                         })
-                        .when(interactive.is_some(), |el| {
+                        .when(is_interactive_line, |el| {
                             el.on_mouse_move(move |ev, _, cx| {
                                 if ev.pressed_button == Some(MouseButton::Left) {
                                     if let Some(repo) = &repo_move {
@@ -2324,7 +2415,7 @@ fn render_unified_diff_non_virtual(
                                     }
                                 })
                         })
-                        .when(!is_selectable, |el| {
+                        .when(is_interactive_line && !is_selectable, |el| {
                             el.on_click(move |ev, _, cx| {
                                 if ev.click_count() >= 2 {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2378,8 +2469,9 @@ fn render_unified_diff_non_virtual(
                                 .flex_1()
                                 .when(opts.wrap_lines, |d| d.min_w_0())
                                 .when(!opts.wrap_lines, |d| d.whitespace_nowrap())
+                                .when(!is_interactive_line, |d| d.cursor_text())
                                 .text_color(theme.foreground)
-                                .child(styled),
+                                .child(code_el),
                         )
                 }));
 
@@ -2600,6 +2692,7 @@ fn render_split_diff_impl(
         if let Some(repo_entity) = copy_repo {
             let (rows_arc, cached_width) = ensure_split_virtual_diff_cache(file);
             let row_count = rows_arc.len();
+            let right_order_base = SELECTABLE_LINE_ORDER_BASE + row_count as u64;
             let (virtual_scroll_handle, horizontal_scroll_handle, hovered_hunk, selection_is_empty) = {
                 let s = repo_entity.read(cx);
                 (
@@ -2693,8 +2786,11 @@ fn render_split_diff_impl(
                                         right_idx,
                                         active_loc.filter(|loc| loc.hunk_idx == hunk_idx),
                                     );
+                                let left_order = SELECTABLE_LINE_ORDER_BASE + idx as u64;
+                                let right_order = right_order_base + idx as u64;
                                 let left_styled = left.map(|l| {
-                                    build_styled_line_with_active_match(
+                                    build_selectable_line_with_active_match(
+                                        ("split-vdiff-left", left_order),
                                         &l.content,
                                         lang,
                                         &old_ranges,
@@ -2703,9 +2799,11 @@ fn render_split_diff_impl(
                                         l.origin,
                                         is_dark,
                                     )
+                                    .document_order(left_order)
                                 });
                                 let right_styled = right.map(|r| {
-                                    build_styled_line_with_active_match(
+                                    build_selectable_line_with_active_match(
+                                        ("split-vdiff-right", right_order),
                                         &r.content,
                                         lang,
                                         &new_ranges,
@@ -2714,6 +2812,7 @@ fn render_split_diff_impl(
                                         r.origin,
                                         is_dark,
                                     )
+                                    .document_order(right_order)
                                 });
 
                                 let repo_hover = repo_v.clone();
@@ -2765,6 +2864,7 @@ fn render_split_diff_impl(
                                                     .min_w_0()
                                                     .overflow_x_hidden()
                                                     .whitespace_nowrap()
+                                                    .cursor_text()
                                                     .text_color(fg)
                                                     .when_some(left_styled, |d, st| d.child(st)),
                                             ),
@@ -2800,6 +2900,7 @@ fn render_split_diff_impl(
                                                     .min_w_0()
                                                     .overflow_x_hidden()
                                                     .whitespace_nowrap()
+                                                    .cursor_text()
                                                     .text_color(fg)
                                                     .when_some(right_styled, |d, st| d.child(st)),
                                             ),
@@ -2906,17 +3007,27 @@ fn render_split_diff_impl(
                         .mode(ScrollbarMode::Always)
                         .viewport_from_layout(),
                 )
+                .contain_text_selection("split-diff-selection")
                 .into_any_element();
         }
     }
 
     let hovered_hunk = copy_repo.and_then(|r| r.read(cx).hovered_diff_hunk);
+    let split_rows_by_hunk: Vec<Vec<SplitRow<'_>>> = file
+        .hunks
+        .iter()
+        .map(|h| build_split_rows(&h.lines))
+        .collect();
+    let split_row_lengths: Vec<usize> = split_rows_by_hunk.iter().map(Vec::len).collect();
+    let total_split_rows: usize = split_row_lengths.iter().sum();
+    let split_row_starts = line_order_starts(&split_row_lengths);
+    let split_right_order_base = SELECTABLE_LINE_ORDER_BASE + total_split_rows as u64;
     let hunk_elements: Vec<AnyElement> = file
         .hunks
         .iter()
         .enumerate()
-        .map(|(hunk_idx, hunk)| {
-            let split_rows = build_split_rows(&hunk.lines);
+        .zip(split_rows_by_hunk)
+        .map(|((hunk_idx, hunk), split_rows)| {
             let split_selection_count = interactive
                 .as_ref()
                 .map(|ctx| ctx.selected_lines.len())
@@ -2933,7 +3044,11 @@ fn render_split_diff_impl(
                 } else {
                     rgba(0x00000000)
                 })
-                .children(split_rows.into_iter().map(|row| {
+                .children(split_rows.into_iter().enumerate().map(|(row_idx, row)| {
+                    let row_offset =
+                        split_row_starts[hunk_idx] - SELECTABLE_LINE_ORDER_BASE + row_idx as u64;
+                    let left_order = SELECTABLE_LINE_ORDER_BASE + row_offset;
+                    let right_order = split_right_order_base + row_offset;
                     let left_bg = match row.left {
                         Some(l) if l.origin == '-' => Some(del_bg),
                         None => Some(empty_bg.into()),
@@ -2956,7 +3071,8 @@ fn render_split_diff_impl(
                         active_loc.filter(|loc| loc.hunk_idx == hunk_idx),
                     );
                     let left_styled = row.left.map(|l| {
-                        build_styled_line_with_active_match(
+                        build_selectable_line_with_active_match(
+                            ("split-diff-left", left_order),
                             &l.content,
                             lang,
                             &old_ranges,
@@ -2965,9 +3081,11 @@ fn render_split_diff_impl(
                             l.origin,
                             is_dark,
                         )
+                        .document_order(left_order)
                     });
                     let right_styled = row.right.map(|r| {
-                        build_styled_line_with_active_match(
+                        build_selectable_line_with_active_match(
+                            ("split-diff-right", right_order),
                             &r.content,
                             lang,
                             &new_ranges,
@@ -2976,6 +3094,7 @@ fn render_split_diff_impl(
                             r.origin,
                             is_dark,
                         )
+                        .document_order(right_order)
                     });
 
                     h_flex()
@@ -3012,6 +3131,7 @@ fn render_split_diff_impl(
                                         .when(!opts.wrap_lines, |d| {
                                             d.overflow_x_hidden().whitespace_nowrap()
                                         })
+                                        .cursor_text()
                                         .text_color(theme.foreground)
                                         .when_some(left_styled, |d, st| d.child(st)),
                                 ),
@@ -3046,6 +3166,7 @@ fn render_split_diff_impl(
                                         .when(!opts.wrap_lines, |d| {
                                             d.overflow_x_hidden().whitespace_nowrap()
                                         })
+                                        .cursor_text()
                                         .text_color(theme.foreground)
                                         .when_some(right_styled, |d, st| d.child(st)),
                                 ),
@@ -3109,6 +3230,7 @@ fn render_split_diff_impl(
             })
             .child(area)
             .child(Scrollbar::vertical(handle).mode(ScrollbarMode::Always))
+            .contain_text_selection("split-diff-selection")
             .into_any_element()
     } else {
         v_flex()
@@ -3119,6 +3241,7 @@ fn render_split_diff_impl(
             .text_size(px(11.5))
             .line_height(px(DIFF_VIRTUAL_ROW_HEIGHT))
             .children(hunk_elements)
+            .contain_text_selection("split-diff-selection")
             .into_any_element()
     }
 }
@@ -3564,14 +3687,17 @@ fn render_file_tree_tab(
                                                 range
                                                     .map(|idx| {
                                                         let content = &lines_v[idx];
-                                                        let styled = build_styled_line(
+                                                        let order = SELECTABLE_LINE_ORDER_BASE + idx as u64;
+                                                        let selectable = build_selectable_line(
+                                                            ("tree-preview-line", order),
                                                             content,
                                                             lang,
                                                             &[],
                                                             "",
                                                             ' ',
                                                             is_dark,
-                                                        );
+                                                        )
+                                                        .document_order(order);
                                                         h_flex()
                                                             .w_full()
                                                             .h(px(18.0))
@@ -3594,8 +3720,9 @@ fn render_file_tree_tab(
                                                                     .min_w_0()
                                                                     .overflow_hidden()
                                                                     .whitespace_nowrap()
+                                                                    .cursor_text()
                                                                     .text_color(theme.foreground)
-                                                                    .child(styled),
+                                                                    .child(selectable),
                                                             )
                                                     })
                                                     .collect()
@@ -3608,6 +3735,7 @@ fn render_file_tree_tab(
                                         Scrollbar::vertical(preview_scroll_handle)
                                             .mode(ScrollbarMode::Always),
                                     )
+                                    .contain_text_selection("tree-preview-selection")
                                     .into_any_element()
                             })
                             .into_any_element()
@@ -4206,6 +4334,36 @@ mod tests {
             ],
             image_diff: None,
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn test_line_order_starts_avoid_paint_order_and_band_collisions() {
+        use super::line_order_starts;
+        use crate::ui::syntax::SELECTABLE_LINE_ORDER_BASE;
+
+        let mut lengths = vec![100_005usize];
+        lengths.extend(std::iter::repeat_n(3usize, 120));
+        let starts = line_order_starts(&lengths);
+        assert_eq!(starts.len(), lengths.len());
+        assert_eq!(starts[0], SELECTABLE_LINE_ORDER_BASE);
+
+        let mut expected = SELECTABLE_LINE_ORDER_BASE;
+        for (start, len) in starts.iter().zip(&lengths) {
+            assert_eq!(*start, expected);
+            expected += *len as u64;
+        }
+
+        let total_rows: usize = lengths.iter().sum();
+        let left_orders: Vec<u64> = starts
+            .iter()
+            .zip(&lengths)
+            .flat_map(|(start, len)| (0..*len as u64).map(move |i| start + i))
+            .collect();
+        let right_base = SELECTABLE_LINE_ORDER_BASE + total_rows as u64;
+        assert!(left_orders.iter().all(|o| *o < right_base));
+        assert!(left_orders.windows(2).all(|w| w[0] < w[1]));
+        // 超过 100 个 hunk 或单 hunk 超过 10 万行时，右栏基准也不得与左栏序号重叠
+        assert!(right_base > *left_orders.last().unwrap());
     }
 
     #[core::prelude::v1::test]

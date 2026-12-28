@@ -1,3 +1,4 @@
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -211,27 +212,41 @@ pub fn render_activity_log_drawer(
                                     .flex_none()
                                     .max_w(px(360.0))
                                     .truncate()
+                                    .cursor_text()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child(entry.command),
+                                    .child(
+                                        SelectableText::new(
+                                            ("activity-log-cmd", row_id),
+                                            entry.command,
+                                        )
+                                        .in_paint_order(),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
+                                    .cursor_text()
                                     .text_size(px(11.0))
                                     .text_color(if entry.success {
                                         theme.muted_foreground
                                     } else {
                                         status_color
                                     })
-                                    .child(if one_line_output.is_empty() {
-                                        s().done.to_string()
-                                    } else {
-                                        one_line_output
-                                    }),
+                                    .child(
+                                        SelectableText::new(
+                                            ("activity-log-out", row_id),
+                                            if one_line_output.is_empty() {
+                                                s().done.to_string()
+                                            } else {
+                                                one_line_output
+                                            },
+                                        )
+                                        .in_paint_order(),
+                                    ),
                             )
                             .child(
                                 div()

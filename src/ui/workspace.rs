@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::Copy as BaseCopy;
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -1011,6 +1013,15 @@ impl Render for WorkspaceView {
         v_flex()
             .id("tine-workspace")
             .track_focus(&self.workspace_focus_handle)
+            // 覆盖框架 Root 默认会 trim 的 Copy：保留代码首行前导缩进，空选区继续传播给输入框等控件
+            .on_action(|_: &BaseCopy, window, cx| {
+                let text = TextSelection::selected_text(window, cx);
+                if text.is_empty() {
+                    cx.propagate();
+                    return;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            })
             .relative()
             .size_full()
             .bg(theme.background)
@@ -1559,9 +1570,16 @@ impl Render for WorkspaceView {
                         .border_color(rgba(0xEF444488))
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .text_size(px(12.5))
                         .text_color(rgb(0xEF4444))
-                        .child(err)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_text()
+                                .child(SelectableText::new("workspace-app-error", err).in_paint_order()),
+                        )
                         .child(
                             div()
                                 .id("dismiss-app-error")
@@ -1611,7 +1629,17 @@ impl Render for WorkspaceView {
                         .gap(px(10.0))
                         .text_size(px(12.5))
                         .text_color(fg)
-                        .child(div().flex_1().min_w_0().truncate().child(banner.text))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .cursor_text()
+                                .child(
+                                    SelectableText::new("workspace-repo-banner", banner.text)
+                                        .in_paint_order(),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("dismiss-repo-banner")

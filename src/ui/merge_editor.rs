@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
@@ -17,6 +19,7 @@ use crate::git::reader::GitReader;
 use crate::i18n::{fmt1, fmt2, s};
 use crate::state::repo_state::{RepoState, StatusBannerKind};
 use crate::ui::context_menu::UiOverlayState;
+use crate::ui::syntax::SELECTABLE_LINE_ORDER_BASE;
 
 /// 公共上下文段自动折叠阈值（超过该行数默认折叠中间未变更行，仅保留首尾上下文）
 pub(crate) const COMMON_FOLD_THRESHOLD: usize = 12;
@@ -265,7 +268,82 @@ fn format_bytes(bytes: Option<u64>) -> String {
     }
 }
 
+/// 三方对照一组代码行在三列中的 `document_order` 起始基准
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MergeColumnOrderBases {
+    ours: u64,
+    base: u64,
+    theirs: u64,
+}
+
+impl MergeColumnOrderBases {
+    /// 偏移 `delta` 行（用于折叠公共段中尾部切片接续头部切片的序号）
+    fn offset_lines(self, delta: u64) -> Self {
+        Self {
+            ours: self.ours + delta,
+            base: self.base + delta,
+            theirs: self.theirs + delta,
+        }
+    }
+}
+
+/// 计算三方对照各片段首行在三列中的绝对 `document_order` 基准。
+///
+/// 三列按「ours → base → theirs」列优先区间排列，区间内部按实际渲染的视觉行顺序递增，
+/// 保证在任意一栏纵向划选时不会串入其它栏或公共上下文；折叠公共段只为可见首尾行分配序号。
+fn merge_three_way_doc_bases(
+    segments: &[MergeSegment],
+    expanded_common: &HashSet<usize>,
+) -> Vec<MergeColumnOrderBases> {
+    let mut local_starts = Vec::with_capacity(segments.len());
+    let mut ours_total = 0u64;
+    let mut base_total = 0u64;
+    let mut theirs_total = 0u64;
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        local_starts.push(MergeColumnOrderBases {
+            ours: ours_total,
+            base: base_total,
+            theirs: theirs_total,
+        });
+        match seg {
+            MergeSegment::Common { lines, .. } => {
+                let visible = if lines.len() > COMMON_FOLD_THRESHOLD
+                    && !expanded_common.contains(&seg_idx)
+                {
+                    (COMMON_FOLD_EDGE_LINES * 2) as u64
+                } else {
+                    lines.len() as u64
+                };
+                ours_total += visible;
+                base_total += visible;
+                theirs_total += visible;
+            }
+            MergeSegment::Conflict(block) => {
+                ours_total += block.ours_lines.len() as u64;
+                base_total += block.base_lines.as_deref().map_or(0, |l| l.len()) as u64;
+                theirs_total += block.theirs_lines.len() as u64;
+            }
+        }
+    }
+
+    let band_ours = SELECTABLE_LINE_ORDER_BASE;
+    let band_base = band_ours + ours_total;
+    let band_theirs = band_base + base_total;
+    local_starts
+        .into_iter()
+        .map(|s| MergeColumnOrderBases {
+            ours: band_ours + s.ours,
+            base: band_base + s.base,
+            theirs: band_theirs + s.theirs,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_code_lines_column(
+    id_prefix: &'static str,
+    doc_order_base: u64,
     lines: &[String],
     bg: Option<Rgba>,
     gutter_bg: Option<Rgba>,
@@ -295,6 +373,12 @@ fn render_code_lines_column(
         .font_family(mono_font)
         .text_size(px(12.0))
         .children(lines.iter().enumerate().map(|(i, line)| {
+            let display_text = if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.clone()
+            };
+            let order = doc_order_base + i as u64;
             h_flex()
                 .w_full()
                 .items_start()
@@ -316,12 +400,12 @@ fn render_code_lines_column(
                         .min_w_0()
                         .px(px(8.0))
                         .py(px(1.5))
+                        .cursor_text()
                         .text_color(fg)
-                        .child(if line.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.clone()
-                        }),
+                        .child(
+                            SelectableText::new((id_prefix, order), display_text)
+                                .document_order(order),
+                        ),
                 )
         }))
         .into_any_element()
@@ -332,6 +416,7 @@ fn render_conflict_block(
     block: &ConflictBlock,
     is_active: bool,
     show_base: bool,
+    order_bases: MergeColumnOrderBases,
     overlay: &Entity<UiOverlayState>,
     is_dark: bool,
     mono_font: SharedString,
@@ -613,6 +698,8 @@ fn render_conflict_block(
                 .w_full()
                 .items_stretch()
                 .child(render_code_lines_column(
+                    "merge-blk-ours",
+                    order_bases.ours,
                     &block.ours_lines,
                     Some(ours_bg),
                     Some(ours_gutter),
@@ -625,6 +712,8 @@ fn render_conflict_block(
                 .when(show_base, |row| {
                     row.child(div().w(px(1.0)).bg(theme.border))
                         .child(render_code_lines_column(
+                            "merge-blk-base",
+                            order_bases.base,
                             block.base_lines.as_deref().unwrap_or(&[]),
                             Some(base_bg),
                             Some(base_gutter),
@@ -641,6 +730,8 @@ fn render_conflict_block(
                 })
                 .child(div().w(px(1.0)).bg(theme.border))
                 .child(render_code_lines_column(
+                    "merge-blk-theirs",
+                    order_bases.theirs,
                     &block.theirs_lines,
                     Some(theirs_bg),
                     Some(theirs_gutter),
@@ -839,6 +930,8 @@ pub fn render_merge_editor_overlay(
             render_special_conflict_view(data, repo, overlay, cx)
         } else {
             // 上半区：三方对照与按块选择；下半区：可实时编辑的合并结果代码编辑器
+            let segment_order_bases =
+                merge_three_way_doc_bases(&data.segments, &state.expanded_common_segments);
             let top_three_way = v_flex()
                 .size_full()
                 .min_h_0()
@@ -909,12 +1002,19 @@ pub fn render_merge_editor_overlay(
                         .gap(px(2.0))
                         .children(data.segments.iter().enumerate().map(|(seg_idx, seg)| match seg {
                             MergeSegment::Common { start_line, lines } => {
-                                let render_common_slice = |slice: &[String], slice_start: usize| {
+                                let seg_bases = segment_order_bases[seg_idx];
+                                let render_common_slice = |
+                                    slice: &[String],
+                                    slice_start: usize,
+                                    bases: MergeColumnOrderBases,
+                                | {
                                     h_flex()
                                         .w_full()
                                         .items_stretch()
                                         .opacity(0.82)
                                         .child(render_code_lines_column(
+                                            "merge-cmn-ours",
+                                            bases.ours,
                                             slice,
                                             None,
                                             None,
@@ -927,6 +1027,8 @@ pub fn render_merge_editor_overlay(
                                         .when(show_base, |row| {
                                             row.child(div().w(px(1.0)).bg(theme.border)).child(
                                                 render_code_lines_column(
+                                                    "merge-cmn-base",
+                                                    bases.base,
                                                     slice,
                                                     None,
                                                     None,
@@ -940,6 +1042,8 @@ pub fn render_merge_editor_overlay(
                                         })
                                         .child(div().w(px(1.0)).bg(theme.border))
                                         .child(render_code_lines_column(
+                                            "merge-cmn-theirs",
+                                            bases.theirs,
                                             slice,
                                             None,
                                             None,
@@ -956,12 +1060,13 @@ pub fn render_merge_editor_overlay(
                                     let head = &lines[..COMMON_FOLD_EDGE_LINES];
                                     let tail_offset = lines.len() - COMMON_FOLD_EDGE_LINES;
                                     let tail = &lines[tail_offset..];
+                                    let tail_bases = seg_bases.offset_lines(head.len() as u64);
                                     let hidden_count = lines.len() - COMMON_FOLD_EDGE_LINES * 2;
                                     let ov_expand = overlay.clone();
                                     v_flex()
                                         .id(("merge-common-seg", seg_idx))
                                         .w_full()
-                                        .child(render_common_slice(head, *start_line))
+                                        .child(render_common_slice(head, *start_line, seg_bases))
                                         .child(
                                             h_flex()
                                                 .id(("merge-common-fold-btn", seg_idx))
@@ -993,7 +1098,11 @@ pub fn render_merge_editor_overlay(
                                                 })
                                                 .child(fmt1(s().merge_folded_ctx_fmt, hidden_count)),
                                         )
-                                        .child(render_common_slice(tail, *start_line + tail_offset))
+                                        .child(render_common_slice(
+                                            tail,
+                                            *start_line + tail_offset,
+                                            tail_bases,
+                                        ))
                                         .into_any_element()
                                 } else if lines.len() > COMMON_FOLD_THRESHOLD {
                                     let ov_collapse = overlay.clone();
@@ -1029,10 +1138,10 @@ pub fn render_merge_editor_overlay(
                                                 })
                                                 .child(fmt1(s().merge_collapse_ctx_fmt, total)),
                                         )
-                                        .child(render_common_slice(lines, *start_line))
+                                        .child(render_common_slice(lines, *start_line, seg_bases))
                                         .into_any_element()
                                 } else {
-                                    render_common_slice(lines, *start_line)
+                                    render_common_slice(lines, *start_line, seg_bases)
                                         .id(("merge-common-seg", seg_idx))
                                         .into_any_element()
                                 }
@@ -1041,12 +1150,14 @@ pub fn render_merge_editor_overlay(
                                 block,
                                 block.id == active_conflict,
                                 show_base,
+                                segment_order_bases[seg_idx],
                                 overlay,
                                 is_dark,
                                 mono_font.clone(),
                                 cx,
                             ),
-                        })),
+                        }))
+                        .contain_text_selection("merge-three-way-selection"),
                 );
 
             let bottom_result = v_flex()
@@ -1162,6 +1273,7 @@ pub fn render_merge_editor_overlay(
             .items_center()
             .justify_center()
             .p(px(18.0))
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -1567,6 +1679,103 @@ pub fn render_merge_editor_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn merge_three_way_doc_bases_keep_columns_monotonic_and_disjoint() {
+        let big_lines: Vec<String> = (0..100_005).map(|i| format!("line {i}")).collect();
+        let segments = vec![
+            MergeSegment::Common {
+                start_line: 1,
+                lines: (0..30).map(|i| format!("c0-{i}")).collect(),
+            },
+            MergeSegment::Conflict(ConflictBlock {
+                id: 0,
+                ours_label: "ours".to_string(),
+                base_label: Some("base".to_string()),
+                theirs_label: "theirs".to_string(),
+                ours_lines: vec!["o1".into(), "o2".into(), "o3".into()],
+                base_lines: Some(vec!["b1".into(), "b2".into()]),
+                theirs_lines: vec!["t1".into(), "t2".into(), "t3".into(), "t4".into()],
+                resolution: ConflictResolution::Unresolved,
+            }),
+            MergeSegment::Common {
+                start_line: 40,
+                lines: big_lines,
+            },
+            MergeSegment::Conflict(ConflictBlock {
+                id: 1,
+                ours_label: "ours".to_string(),
+                base_label: None,
+                theirs_label: "theirs".to_string(),
+                ours_lines: vec!["o4".into(), "o5".into()],
+                base_lines: None,
+                theirs_lines: vec!["t5".into()],
+                resolution: ConflictResolution::Unresolved,
+            }),
+        ];
+        let expanded = HashSet::from([2usize]);
+        let bases = merge_three_way_doc_bases(&segments, &expanded);
+        assert_eq!(bases.len(), segments.len());
+
+        let mut col_orders: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let seg_base = bases[seg_idx];
+            match seg {
+                MergeSegment::Common { lines, .. } => {
+                    if lines.len() > COMMON_FOLD_THRESHOLD && !expanded.contains(&seg_idx) {
+                        let edge = COMMON_FOLD_EDGE_LINES as u64;
+                        let tail_base = seg_base.offset_lines(edge);
+                        let first_cols = [seg_base.ours, seg_base.base, seg_base.theirs];
+                        let tail_cols = [tail_base.ours, tail_base.base, tail_base.theirs];
+                        for col in 0..3 {
+                            for i in 0..COMMON_FOLD_EDGE_LINES {
+                                col_orders[col].push(first_cols[col] + i as u64);
+                            }
+                            for i in 0..COMMON_FOLD_EDGE_LINES {
+                                col_orders[col].push(tail_cols[col] + i as u64);
+                            }
+                        }
+                    } else {
+                        let first_cols = [seg_base.ours, seg_base.base, seg_base.theirs];
+                        for (col, orders) in col_orders.iter_mut().enumerate() {
+                            let first = first_cols[col];
+                            for i in 0..lines.len() {
+                                orders.push(first + i as u64);
+                            }
+                        }
+                    }
+                }
+                MergeSegment::Conflict(block) => {
+                    let lens = [
+                        block.ours_lines.len(),
+                        block.base_lines.as_deref().map_or(0, |l| l.len()),
+                        block.theirs_lines.len(),
+                    ];
+                    let first_cols = [seg_base.ours, seg_base.base, seg_base.theirs];
+                    for (col, len) in lens.into_iter().enumerate() {
+                        let first = first_cols[col];
+                        for i in 0..len {
+                            col_orders[col].push(first + i as u64);
+                        }
+                    }
+                }
+            }
+        }
+
+        for orders in &col_orders {
+            assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        }
+        let mut all = col_orders.concat();
+        let total = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), total, "任意两行的 document_order 不得重复");
+
+        // 各栏序号区间互不重叠（有序数组只需比较首尾即可证明任意栏内区间不含其它栏序号）
+        assert!(!col_orders[0].is_empty() && !col_orders[1].is_empty() && !col_orders[2].is_empty());
+        assert!(col_orders[0].last() < col_orders[1].first());
+        assert!(col_orders[1].last() < col_orders[2].first());
+    }
 
     fn sample_conflict_data() -> ConflictFileData {
         let segments = vec![

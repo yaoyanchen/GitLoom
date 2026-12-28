@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Local};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -17,7 +18,7 @@ use crate::ui::diff_view::{
     DiffRenderOptions, render_diff_controls, render_image_diff, render_split_diff_with_options,
     render_unified_diff_with_options,
 };
-use crate::ui::syntax::{build_styled_line, detect_language};
+use crate::ui::syntax::{SELECTABLE_LINE_ORDER_BASE, build_selectable_line, detect_language};
 
 const BLAME_ROW_HEIGHT: f32 = 20.0;
 
@@ -740,14 +741,17 @@ pub fn render_file_inspector_view(
                                                 let Some(bl) = blame_lines_for_list.get(idx) else {
                                                     continue;
                                                 };
-                                                let styled = build_styled_line(
+                                                let order = SELECTABLE_LINE_ORDER_BASE + idx as u64;
+                                                let selectable = build_selectable_line(
+                                                    ("blame-code-line", order),
                                                     &bl.content,
                                                     lang,
                                                     &[],
                                                     &code_highlight_query,
                                                     ' ',
                                                     is_dark,
-                                                );
+                                                )
+                                                .document_order(order);
                                                 let is_uncommitted = bl.is_uncommitted;
                                                 let can_jump = !is_uncommitted;
                                                 let heat_color = blame_age_heat_color(
@@ -984,8 +988,9 @@ pub fn render_file_inspector_view(
                                                                 .pr(px(16.0))
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
+                                                                .cursor_text()
                                                                 .text_color(theme.foreground)
-                                                                .child(styled),
+                                                                .child(selectable),
                                                         ),
                                                 );
                                             }
@@ -998,7 +1003,8 @@ pub fn render_file_inspector_view(
                                 .child(
                                     Scrollbar::vertical(&blame_scroll_handle)
                                         .mode(ScrollbarMode::Always),
-                                ),
+                                )
+                                .contain_text_selection("blame-code-selection"),
                         )
                         .when_some(selected_line_info, |root, info| {
                             let is_uncommitted = info.is_uncommitted;
